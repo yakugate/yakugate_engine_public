@@ -6,6 +6,7 @@ package redis
 //
 //	queues:<dep>:mt:<cid>:<sub>:ready    ZSET  the item, scored by its priority
 //	queues:<dep>:mt:<cid>:<sub>:delayed  ZSET  the item, scored by its pick time
+//	queues:<dep>:mt:<cid>:<sub>:retrying STRING how many of its items are retries
 //	queues:<dep>:mt:<cid>:list           SET   the vendor's sub-queues with items
 //	queues:<dep>:mt:<cid>:group:<g>      SET   the queued parts of one long message
 //	queues:<dep>:mt:vendors              SET   the vendors with queues here
@@ -27,6 +28,7 @@ import (
 	"github.com/oklog/ulid/v2"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/yakugate/yakugate/internal/dal"
 	"github.com/yakugate/yakugate/internal/model"
 	"github.com/yakugate/yakugate/internal/queueflow"
 	"github.com/yakugate/yakugate/internal/queues"
@@ -97,6 +99,9 @@ func addItem(ctx context.Context, pipe redis.Pipeliner, m model.Message, item st
 	} else {
 		pipe.ZAdd(ctx, queues.MTReady(sc, m.Vendor, sub), redis.Z{Score: float64(prio), Member: item})
 	}
+	if queues.Retrying(m.Attempts, m.SendRound) {
+		pipe.Incr(ctx, queues.MTRetrying(sc, m.Vendor, sub))
+	}
 	pipe.SAdd(ctx, queues.MTList(sc, m.Vendor), sub)
 	pipe.SAdd(ctx, queues.MTVendors(sc), m.Vendor)
 	if m.ConcatTotal > 1 {
@@ -165,7 +170,9 @@ func (s *Store) Return(ctx context.Context, ms ...model.Message) error {
 
 // prepScript moves a vendor's due items from delayed to ready and counts what
 // each of its sub-queues has ready (with ARGV[2] = 1, by priority as well).
-// A sub-queue with nothing left is taken off the vendor's list.
+// A sub-queue with nothing left is taken off the vendor's list, and its
+// retrying count goes with it (so a count a gateway of another version left
+// wrong is mended the next time the queue empties).
 //
 // ARGV: the highest due delayed score, 1 = count by priority, the vendor,
 // then the scopes. The answer: scope, sub, ready[, ready of priority 1…9],
@@ -196,6 +203,7 @@ for i = 4, #ARGV do
       end
     elseif redis.call('ZCARD', delayed) == 0 then
       redis.call('SREM', base .. ':list', sub)
+      redis.call('DEL', base .. ':' .. sub .. ':retrying')
     end
   end
 end
@@ -290,17 +298,58 @@ func (s *Store) ClaimSplit(ctx context.Context, vendor string, n int, mode queue
 			parted = append(parted, m)
 		}
 	}
-	if len(parted) > 0 {
-		// A part taken is no longer one of its group's queued parts.
+	retried := retryingTaken(out)
+	if len(parted) > 0 || len(retried) > 0 {
+		// A part taken is no longer one of its group's queued parts; a retry
+		// taken is no longer waiting to be retried.
 		pipe := s.c.Pipeline()
 		for _, m := range parted {
 			pipe.SRem(ctx, queues.MTGroup(queues.Scope(m.QueueOwner), vendor,
 				groupOf(m.AccountID, m.Sender, m.Destination, m.ConcatRef, m.ConcatTotal)), m.QueueItem)
 		}
+		for k, n := range retried {
+			pipe.DecrBy(ctx, k, n)
+		}
 		_, _ = pipe.Exec(ctx)
 	}
 	queueflow.Out(queueflow.MT, vendor, int64(len(out))) // monitoring: the queue's rate out (D-127)
 	return out, nil
+}
+
+// retryingKey is the retrying count of the queue m waits in (addItem's).
+func retryingKey(m model.Message) string {
+	return queues.MTRetrying(queues.Scope(m.QueueOwner), m.Vendor, subOf(m))
+}
+
+// retryingTaken is how many retries each queue's count loses with ms taken
+// off their queues: count key -> n.
+func retryingTaken(ms []model.Message) map[string]int64 {
+	var out map[string]int64
+	for _, m := range ms {
+		if !queues.Retrying(m.Attempts, m.SendRound) {
+			continue
+		}
+		if out == nil {
+			out = map[string]int64{}
+		}
+		out[retryingKey(m)]++
+	}
+	return out
+}
+
+// dropRetrying takes ms off their queues' retrying counts (a take that
+// leaves no other follow-up). Best effort: a count is read clamped to its
+// queue's size and mended when the queue empties.
+func (s *Store) dropRetrying(ctx context.Context, ms []model.Message) {
+	retried := retryingTaken(ms)
+	if len(retried) == 0 {
+		return
+	}
+	pipe := s.c.Pipeline()
+	for k, n := range retried {
+		pipe.DecrBy(ctx, k, n)
+	}
+	_, _ = pipe.Exec(ctx)
 }
 
 func boolArg(b bool) string {
@@ -375,6 +424,7 @@ func (s *Store) FetchConcatGroup(ctx context.Context, vendor string, accountID i
 			}
 		}
 	}
+	s.dropRetrying(ctx, out)
 	queueflow.Out(queueflow.MT, vendor, int64(len(out)))
 	sort.Slice(out, func(i, j int) bool { return out[i].ConcatSeq < out[j].ConcatSeq })
 	return out, nil
@@ -483,8 +533,47 @@ func (s *Store) MoveQueued(ctx context.Context, from string, m model.Message) (b
 	if err != nil || n == 0 {
 		return false, err
 	}
+	// Its retrying counts: off the old queue as it was, on the new as it is.
+	if was, ok := fromItem(old, from); ok && queues.Retrying(was.Attempts, was.SendRound) {
+		s.c.Decr(ctx, retryingKey(was))
+	}
+	if queues.Retrying(m.Attempts, m.SendRound) {
+		s.c.Incr(ctx, queues.MTRetrying(sc, m.Vendor, queues.Common))
+	}
 	queueflow.Out(queueflow.MT, from, 1) // it left one vendor's queue for another's (D-127)
 	queueflow.In(queueflow.MT, m.Vendor, 1)
+	return true, nil
+}
+
+var _ dal.QueueDropper = (*Store)(nil)
+
+// DropQueued takes one waiting message (as PeekMovable read it, QueueItem
+// set) off vendor's ready queue: the first half of a move to the other
+// store (dal.QueueDropper, pull vendors 23 Nov 2026). false = it was taken
+// or moved meanwhile.
+func (s *Store) DropQueued(ctx context.Context, vendor string, m model.Message) (bool, error) {
+	if m.QueueItem == "" {
+		return false, nil
+	}
+	was, ok := fromItem(m.QueueItem, vendor)
+	if !ok {
+		return false, nil
+	}
+	sc := queues.Scope(was.QueueOwner)
+	n, err := s.c.ZRem(ctx, queues.MTReady(sc, vendor, subOf(was)), m.QueueItem).Result()
+	if err != nil || n == 0 {
+		return false, err
+	}
+	// Its retrying count and its group, as a take leaves them.
+	pipe := s.c.Pipeline()
+	if queues.Retrying(was.Attempts, was.SendRound) {
+		pipe.Decr(ctx, retryingKey(was))
+	}
+	if was.ConcatTotal > 1 {
+		pipe.SRem(ctx, queues.MTGroup(sc, vendor, groupOf(was.AccountID, was.Sender, was.Destination, was.ConcatRef, was.ConcatTotal)), m.QueueItem)
+	}
+	_, _ = pipe.Exec(ctx)
+	queueflow.Out(queueflow.MT, vendor, 1) // it left the vendor's queue (D-127)
 	return true, nil
 }
 
@@ -553,8 +642,9 @@ func (s *Store) FindQueued(ctx context.Context, msgID string, accountID int64, v
 }
 
 // depthScript reads every vendor's queues in the scopes ARGV: for each vendor
-// its ready and delayed counts and the oldest ready item's id (the oldest of
-// each priority's first).
+// its ready and delayed counts, the oldest ready item's id (the oldest of
+// each priority's first) and how many are retries (each sub-queue's count,
+// never more than that sub-queue holds).
 var depthScript = redis.NewScript(`
 local out = {}
 for i = 1, #ARGV do
@@ -562,11 +652,15 @@ for i = 1, #ARGV do
   for _, v in ipairs(vendors) do
     local base = 'queues:' .. ARGV[i] .. ':mt:' .. v
     local subs = redis.call('SMEMBERS', base .. ':list')
-    local ready, delayed, oldest = 0, 0, ''
+    local ready, delayed, retrying, oldest = 0, 0, 0, ''
     for _, sub in ipairs(subs) do
       local r = redis.call('ZCARD', base .. ':' .. sub .. ':ready')
+      local d = redis.call('ZCARD', base .. ':' .. sub .. ':delayed')
       ready = ready + r
-      delayed = delayed + redis.call('ZCARD', base .. ':' .. sub .. ':delayed')
+      delayed = delayed + d
+      local t = tonumber(redis.call('GET', base .. ':' .. sub .. ':retrying') or '0') or 0
+      if t > r + d then t = r + d end
+      if t > 0 then retrying = retrying + t end
       if r > 0 then
         for p = 1, 9 do
           local h = redis.call('ZRANGEBYSCORE', base .. ':' .. sub .. ':ready', p, p, 'LIMIT', 0, 1)
@@ -581,6 +675,7 @@ for i = 1, #ARGV do
     out[#out+1] = ready
     out[#out+1] = delayed
     out[#out+1] = oldest
+    out[#out+1] = retrying
   end
 end
 return out
@@ -588,7 +683,8 @@ return out
 
 // queueDepths is every vendor's queues in this process's scopes: Ready may be
 // taken now, Held waits for its pick time, OldestAgeSec is how long the
-// oldest ready message has waited since it was accepted.
+// oldest ready message has waited since it was accepted, Tried are retries
+// (queues.Retrying), ready or waiting for their gap.
 func (s *Store) queueDepths(ctx context.Context) (map[string]store.VendorQueueStat, error) {
 	args := []any{}
 	for _, sc := range s.scopes() {
@@ -600,12 +696,13 @@ func (s *Store) queueDepths(ctx context.Context) (map[string]store.VendorQueueSt
 	}
 	now := time.Now()
 	out := map[string]store.VendorQueueStat{}
-	for i := 0; i+3 < len(raw); i += 4 {
+	for i := 0; i+4 < len(raw); i += 5 {
 		v, _ := raw[i].(string)
 		st := out[v]
 		st.Ready += toInt(raw[i+1])
 		st.Held += toInt(raw[i+2])
 		st.Depth = st.Ready + st.Held
+		st.Tried += toInt(raw[i+4])
 		if id, _ := raw[i+3].(string); id != "" {
 			if u, err := ulid.ParseStrict(id); err == nil {
 				if age := int64(now.Sub(ulid.Time(u.Time())) / time.Second); age > st.OldestAgeSec {

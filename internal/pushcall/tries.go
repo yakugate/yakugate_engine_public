@@ -107,3 +107,20 @@ func Seal(ctx context.Context, seal Sealer, t dal.ClientTry) dal.ClientTry {
 	}
 	return t
 }
+
+// The gateway's give-up codes for a client's webhook, on the final row of an
+// MO or a receipt it stopped trying (Saleem 7 Nov 2026: a webhook that
+// answered 400 was filed WEBHOOK_UNREACHABLE, which says it never answered).
+const (
+	CodeUnreachable = "WEBHOOK_UNREACHABLE" // the last try had no answer: refused connection, timeout, no call made
+	CodeRefused     = "WEBHOOK_REFUSED"     // the last try was answered, with a status the client does not accept
+)
+
+// GiveUpCode is the code for giving up after a try whose webhook answered
+// httpStatus (0 = no answer).
+func GiveUpCode(httpStatus int) string {
+	if httpStatus > 0 {
+		return CodeRefused
+	}
+	return CodeUnreachable
+}

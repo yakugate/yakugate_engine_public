@@ -34,8 +34,6 @@ type VendorQueue interface {
 	// HandInQueued adds a message moved in from another store unless it is
 	// already held; false = it was there.
 	HandInQueued(ctx context.Context, m model.Message) (bool, error)
-	MaxAttempts(vendor string) int
-	SetAttemptCap(global int, perVendor map[string]int)
 	SetQueueOwner(owner string)
 }
 

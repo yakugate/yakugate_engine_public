@@ -12,9 +12,11 @@ import (
 	"context"
 	"errors"
 	"github.com/yakugate/yakugate/internal/billing"
+	"github.com/yakugate/yakugate/internal/giveup"
 	"github.com/yakugate/yakugate/internal/queuecheck"
 	"github.com/yakugate/yakugate/internal/receiptfacts"
 	"github.com/yakugate/yakugate/internal/recordq"
+	"github.com/yakugate/yakugate/internal/throttlectl"
 	"os"
 	"strconv"
 	"sync"
@@ -39,6 +41,7 @@ import (
 	"github.com/yakugate/yakugate/internal/vendorhealth"
 	"github.com/yakugate/yakugate/internal/vendors/httpadapter"
 	"github.com/yakugate/yakugate/internal/vendorstatus"
+	"github.com/yakugate/yakugate/internal/wire"
 )
 
 // vendorAdapter is one loaded HTTP vendor: its cid + a built adapter.
@@ -46,6 +49,10 @@ type vendorAdapter struct {
 	id  int64
 	cid string
 	ad  *httpadapter.Adapter
+	// login is our login at the vendor, shown in Monitoring (LoginOf), and
+	// where it was read (shown on hover).
+	login     string
+	loginFrom httpadapter.LoginFrom
 	// split is how the vendor's rate is shared between its queues (issue
 	// 22): fair (the zero value) or priority.
 	split queues.Mode
@@ -64,6 +71,11 @@ type vendorAdapter struct {
 	// PER PROCESS by ruling (PO 2026-09-09): N running http-vendor processes
 	// send N times this rate.
 	submitTPS int
+	// throttle is what a throttle row does for this vendor (25 Nov 2026,
+	// internal/throttlectl): hold its sends for throttle_pause_sec (0 = no
+	// hold), or lower its rate (reduce); ctl is its controller here.
+	throttle throttlectl.Settings
+	ctl      *throttlectl.Controller
 	// batch and concurrency are the send endpoint's rate_limit and
 	// submit_concurrency (D-088): how many messages one claim takes, and how
 	// many vendor calls may be in flight at once. 50 and 1 — the fixed values
@@ -100,11 +112,14 @@ type Process struct {
 	mt queuecheck.Check
 	// facts is where the messages waiting for a receipt are filed when Redis
 	// is set (receipt facts and waiting sets, D-136); nil = open_msgs.
-	facts  *receiptfacts.Store
-	cfg    config.Config
-	log    *logging.Logger
-	queue  vendorQueue // per-vendor queue (Claim/Ack/FetchConcatGroup)
-	mysqlQ dal.Queues  // the queue database's own handle (dal.OpenSQLQueues), opened beside the queues as before
+	facts *receiptfacts.Store
+	// throttles are each vendor's throttle controllers, by cid (throttle.go).
+	throttleMu sync.Mutex
+	throttles  map[string]*throttleEntry
+	cfg        config.Config
+	log        *logging.Logger
+	queue      vendorQueue // per-vendor queue (Claim/Ack/FetchConcatGroup)
+	mysqlQ     dal.Queues  // the queue database's own handle (dal.OpenSQLQueues), opened beside the queues as before
 	// sessions holds the vendors' shared login sessions (vendor_sessions):
 	// the HLR store, YAKU_HLR_DSN, else the queue database (D-124) — not a queue.
 	sessions dal.VendorSessions
@@ -133,6 +148,10 @@ type Process struct {
 	// groups is which vendors are one carrier (vendorgroup), for matching
 	// receipts. Loaded with the vendors.
 	groups *vendorgroup.Groups
+	// retries is every routing rule's retries, read with the vendors: how
+	// many times a message is sent and how long it waits between, by its
+	// rule (giveup.Retries; Saleem 16 Nov 2026: "rule always").
+	retries giveup.Retries
 	// vendors is replaced by every reload while the per-vendor workers read
 	// it, hence vmu. lanes holds each running worker's stop function.
 	vmu     sync.Mutex
@@ -180,6 +199,9 @@ type Process struct {
 	// rateShared: rate is the shared limiter (every process of the
 	// deployment draws from one bucket), not this process's own.
 	rateShared bool
+	// owed is the packets a round sent past its grant (its messages' parts
+	// were known only once taken), paid out of the next budget (budget.go).
+	owed ratelimit.Owed
 
 	loadedAt time.Time
 	reload   time.Duration // vendor reload cadence (YAKU_VENDOR_RELOAD_SEC, default 30s — same knob as P3)
@@ -243,7 +265,7 @@ func New(cfg config.Config) worker.Worker {
 	var qredis *redisstore.Store // the receipts' write-behind needs the Redis queue itself
 	if q, on, err := dal.OpenQueues(cfg); err == nil {
 		qs, p.queue = q, q
-		if qredis, _ = q.(*redisstore.Store); qredis != nil {
+		if qredis, _ = dal.InstallQueues(q).(*redisstore.Store); qredis != nil {
 			if err := qredis.Ping(context.Background()); err != nil {
 				p.log.Printf("REDIS UNREACHABLE at %s: %v — vendor claims will fail until it returns", cfg.ForQueueRedis().RedisWhere(), err)
 			}
@@ -274,6 +296,7 @@ func New(cfg config.Config) worker.Worker {
 	if h, err := dal.OpenRecordStore(cfg); err == nil {
 		p.hot = h
 		p.recs, p.recQ = recordq.ForRole(context.Background(), cfg, h, p.log.Printf)
+		wire.Use(p.recs, p.log.Printf) // the wire log (12 Nov 2026)
 		var pusher dlrsvc.ClientPusher
 		if qredis != nil && p.recQ != nil {
 			// With the DB worker, a receipt's database work is a task on the
@@ -351,6 +374,9 @@ func New(cfg config.Config) worker.Worker {
 	if cs, err := dal.OpenDataKeys(cfg); err == nil {
 		if c, err := crypto.FromEnv(context.Background(), cs, config.Secrets); err == nil {
 			p.cry = c
+			if c != nil {
+				wire.UseSealer(c)
+			}
 			if c != nil && p.svc != nil {
 				// Receipts of encrypted messages keep their text: part
 				// encrypted (PO 2026-09-13).

@@ -108,6 +108,33 @@ func (r *Rerouter) RetryFor(m model.Message) sendplan.Retry {
 	return sendplan.DefaultRetry
 }
 
+// OnlyVendor says whether from is the one vendor the rule m was routed by
+// has for m's network (Saleem, 14 Nov 2026: "if next is set for single vendor
+// rule, rtry on the same"): a "next vendor" answer then tries the same vendor
+// again after its gap instead of waiting out a round.
+func (r *Rerouter) OnlyVendor(m model.Message, from string) bool {
+	if r == nil || r.stage.ref == nil || from == "" {
+		return false
+	}
+	rt := r.stage.ref.RouteByID(m.RouteID)
+	if rt == nil {
+		return false
+	}
+	levels, _ := rt.LevelsFor(m.MCC, m.MNC)
+	seen := map[string]bool{}
+	for _, lv := range levels {
+		for _, v := range lv.Vendors {
+			if v != nil && v.VendorCID != "" {
+				seen[v.VendorCID] = true
+			}
+		}
+	}
+	if len(seen) == 0 && rt.VendorCID != "" { // a rule of one vendor, as old rules were
+		seen[rt.VendorCID] = true
+	}
+	return len(seen) == 1 && seen[from]
+}
+
 func (r *Rerouter) reroute(ctx context.Context, m model.Message, plainBody, plainOrigBody string, fresh bool) (out model.Message, why string, ok bool) {
 	if r == nil || r.stage.ref == nil {
 		return m, "no routing data", false

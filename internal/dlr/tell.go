@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/yakugate/yakugate/internal/billing"
+	"github.com/yakugate/yakugate/internal/dal"
 	"github.com/yakugate/yakugate/internal/model"
 	"github.com/yakugate/yakugate/internal/platform/logging"
 	"github.com/yakugate/yakugate/internal/receiptpolicy"
@@ -16,7 +17,7 @@ import (
 // "told once": what a message's client has been told is kept.
 
 // Teller is an optional Store capability: record what the client was told
-// about a message, and read it back (record_index.told_*, hot/0044).
+// about a message, and read it back (told_once, hot/0091; dal.ToldOnce).
 //
 // SetTold reports whether THIS caller is the one that decided. The vendor
 // role, a receipt arriving on another instance and the no-receipt sweep can
@@ -28,9 +29,16 @@ type Teller interface {
 }
 
 // teller is where "told once" is kept without the receipt facts in Redis: the
-// store, if it can. With the facts it is the facts themselves (Facts.Told, and
-// their GETDEL): MarkTold and TellOnce.
+// store, if it can (the SQL record stores' told_once, hot/0091, MIG-F7: from
+// the day tables of 27 Oct to 24 Nov 2026 no store could, and a gateway with
+// no Redis never told a no_receipt answer). With the facts it is the facts
+// themselves (Facts.Told, and their GETDEL): MarkTold and TellOnce. Never
+// both: on a gateway with Redis (dal.OpenMessagesInSQL false) the store is
+// not asked, as before, so the facts stay the one place.
 func (s *Service) teller() (Teller, bool) {
+	if s.HasFacts() || !dal.OpenMessagesInSQL() {
+		return nil, false
+	}
 	t, ok := s.store.(Teller)
 	return t, ok
 }
@@ -153,6 +161,9 @@ func (s *Service) Tell(ctx context.Context, t Told, o receiptpolicy.Outcome) {
 	e := entry{Direction: "smsc", Status: string(o.Status), Stat: string(stat), ErrorCode: o.Err,
 		Raw: "policy:" + o.Rule, At: time.Now().UTC().Format(time.RFC3339), Charge: charge}
 	e.SellRate, e.BuyRate = billing.BookedRates(bs)
+	if bm := bundleMarkOf(bs); bm != nil {
+		e.BundleID, e.BundleUnits, e.BundleLeft = bm.ID, bm.Units, bm.Left
+	}
 	b, _ := json.Marshal(e)
 	if err := s.appendRaw(ctx, t.ref(), string(b)); err != nil {
 		log.Printf("[dlr] receipt policy: %s told %s (%s) but the receipt row was not written: %v",
@@ -185,6 +196,7 @@ func (s *Service) Tell(ctx context.Context, t Told, o receiptpolicy.Outcome) {
 		Src: t.Src, Dst: t.Dst, BindSlot: t.BindSlot, Delay: o.Delay, Owner: owner,
 	}); err != nil {
 		log.Printf("[dlr] receipt policy: %s told %s but the receipt was not queued: %v", t.MsgID, o.Status, err)
+		s.giveBackUnbooked(ctx, bs) // not booked: the bundle units it took go back
 		return
 	}
 	s.book(ctx, t.CompanyID, bs)
@@ -249,7 +261,7 @@ func (s *Service) closeForTell(ctx context.Context, t Told) (bool, error) {
 		if f.Parts > 1 {
 			if pm, ok := s.facts.(PartMarker); ok {
 				// Any part failed closes it: the counter's first close is ours.
-				_, ready, _, perr := pm.MarkPart(ctx, f.MsgID, f.Parts, model.StatusFailed, f.Wait)
+				_, ready, _, perr := pm.MarkPart(ctx, f.MsgID, 0, f.Parts, model.StatusFailed, f.Wait)
 				if perr != nil {
 					return false, perr
 				}

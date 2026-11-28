@@ -31,6 +31,48 @@ type ReferenceData interface {
 	Accounts(ctx context.Context) ([]AccountRef, error)
 	// ApprovedSenders is every approved sender ID assigned to an account.
 	ApprovedSenders(ctx context.Context) ([]ApprovedSender, error)
+	// PromotionalSenders is every sender stored as promotional
+	// (sender_msg_types, config/0183); the rest are transactional. A store
+	// without the table answers its error (MissingTable).
+	PromotionalSenders(ctx context.Context) ([]ApprovedSender, error)
+	// PromoCards are the accounts' Promotional selling cards
+	// (default_mt_promo_rate_card_id, default_mo_promo_rate_card_id,
+	// config/0186), the accounts that have one. A store without the columns
+	// answers its error (the caller then has none).
+	PromoCards(ctx context.Context) ([]PromoCardRef, error)
+	// BundleUses is how each account pays (bundle_use, config/0192), the
+	// accounts that do not pay bundle first. A store without the column
+	// answers its error (the caller then has every account bundle first).
+	BundleUses(ctx context.Context) ([]BundleUseRef, error)
+	// AccountCampaigns are the accounts' Campaigns tabs and opt-out
+	// switches (campaign_config, opt_out_company, config/0195), the accounts
+	// that set either. A store without the columns answers its error (the
+	// caller then has every account at the defaults).
+	AccountCampaigns(ctx context.Context) ([]AccountCampaignRef, error)
+	// CompanyCampaigns are the companies' campaign approval levels and
+	// credit limits (config/0196), the companies that set either. A store
+	// without the columns answers its error (the caller then has none).
+	CompanyCampaigns(ctx context.Context) ([]CompanyCampaignRef, error)
+	// RulePromoCards are the rules' Promotional selling cards
+	// (routes.promo_selling_rate_card_id, config/0186), the rules that have one.
+	RulePromoCards(ctx context.Context) ([]CardOfRef, error)
+	// RateSenders are the open rate rows that name a short code
+	// (rate_card_rates.match_sender, config/0186). Retired 19 Nov 2026:
+	// such a row prices nothing, and the cache reads them only to leave
+	// them out.
+	RateSenders(ctx context.Context) ([]RateSenderRef, error)
+	// SenderRateCards are the accounts' cards per short code
+	// (sender_rate_cards, config/0194): an MT and an MO selling card (0 =
+	// none). A store without the table answers its error (MissingTable).
+	SenderRateCards(ctx context.Context) ([]SenderCardRef, error)
+	// RouteSenderRateCards are the rules' cards per short code
+	// (route_sender_rate_cards, config/0194). A store without the table
+	// answers its error (MissingTable).
+	RouteSenderRateCards(ctx context.Context) ([]RouteSenderCardRef, error)
+	// VendorSenderRateCards are the vendors' buying cards per short code
+	// (vendor_sender_rate_cards, config/0194; AccountID is the vendor's id).
+	// A store without the table answers its error (MissingTable).
+	VendorSenderRateCards(ctx context.Context) ([]SenderCardRef, error)
 	// HLRDefaultSettings is the gateway's HLR defaults as written
 	// (hlr_default_order, hlr_default_cache_ttl_days); a row that cannot be
 	// read is left out. Read on the write instance.
@@ -73,6 +115,11 @@ type HLRNumbers interface {
 	// Lookup is one number from its shard (hlr_<shard>, hlr.Shard); false =
 	// not there (or deleted).
 	Lookup(shard, msisdn string) (HLRRow, bool)
+	// LookupMany reads many numbers of one shard in one go (a bulk
+	// prepare's batch, 20 Nov 2026): the numbers found, as Lookup finds
+	// each (deleted ones left out). A shard with no table answers none
+	// and no error, as Lookup misses there.
+	LookupMany(ctx context.Context, shard string, msisdns []string) (map[string]HLRRow, error)
 	// Prepare upgrades every shard to the cache's shape (once; a shard
 	// already right is left alone).
 	Prepare(ctx context.Context) error
@@ -201,6 +248,63 @@ type AccountRef struct {
 	Deployments                     string
 	DefaultSender                   string
 	CompanyCountryQuota             NullString
+}
+
+// AccountCampaignRef is one account's Campaigns tab as stored (Config not
+// Valid = NULL) and its opt-out switch.
+type AccountCampaignRef struct {
+	AccountID     int64
+	Config        NullString
+	OptOutCompany bool
+}
+
+// CompanyCampaignRef is one company's campaign approval level and credit
+// limit settings (amounts in millionths of its currency).
+type CompanyCampaignRef struct {
+	CompanyID        int64
+	CampaignApproval string
+	CreditOn         bool
+	CreditLimitMicro int64
+	CreditOnLimit    string
+	CreditWarnPct    int
+}
+
+// BundleUseRef is how one account pays (bundle_only, balance_only).
+type BundleUseRef struct {
+	AccountID int64
+	Use       string
+}
+
+// PromoCardRef is one account's Promotional selling cards (0 = none).
+type PromoCardRef struct {
+	AccountID, MT, MO int64
+}
+
+// CardOfRef is one row's card: a rule's Promotional selling card.
+type CardOfRef struct {
+	ID, Card int64
+}
+
+// RateSenderRef is one rate row's short code.
+type RateSenderRef struct {
+	ID     int64
+	Sender string
+}
+
+// SenderCardRef is one short code of an account and its selling cards
+// (sender_rate_cards, config/0194; 0 = none).
+type SenderCardRef struct {
+	AccountID int64
+	Sender    string
+	MT, MO    int64
+}
+
+// RouteSenderCardRef is one short code of a rule and its selling card
+// (route_sender_rate_cards, config/0194).
+type RouteSenderCardRef struct {
+	RouteID int64
+	Sender  string
+	Card    int64
 }
 
 // ApprovedSender is one approved sender ID of an account.

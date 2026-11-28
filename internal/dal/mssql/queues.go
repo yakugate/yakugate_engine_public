@@ -69,10 +69,6 @@ type QueueStore struct {
 	depthMu   sync.Mutex
 	depthLast map[string]store.VendorQueueStat
 
-	// The most times a message may be sent (attemptcap).
-	capMu     sync.RWMutex
-	capGlobal int
-	capVendor map[string]int
 }
 
 // openQueues opens the queue family on the queue store's one pool a process.
@@ -94,24 +90,6 @@ func NewQueueStore(dsn string) (*QueueStore, error) {
 
 // Close does nothing: the pool is the process's (Get).
 func (s *QueueStore) Close() error { return nil }
-
-// SetAttemptCap sets the most times a message is sent: global for every
-// queue, perVendor (by vendor cid) where a vendor has its own. 0 = no cap.
-func (s *QueueStore) SetAttemptCap(global int, perVendor map[string]int) {
-	s.capMu.Lock()
-	s.capGlobal, s.capVendor = global, perVendor
-	s.capMu.Unlock()
-}
-
-// MaxAttempts is the most times a vendor's message may be sent (0 = no cap).
-func (s *QueueStore) MaxAttempts(vendor string) int {
-	s.capMu.RLock()
-	defer s.capMu.RUnlock()
-	if v, ok := s.capVendor[vendor]; ok && v > 0 {
-		return v
-	}
-	return s.capGlobal
-}
 
 // SetQueueOwner points the store at another deployment's queues (tests).
 func (s *QueueStore) SetQueueOwner(owner string) { s.owner = owner }
@@ -137,10 +115,8 @@ func (s *QueueStore) ownArgs() []any {
 
 var qIdentRe = regexp.MustCompile(`[^a-zA-Z0-9_]`)
 
-// qTable is a vendor's queue table, as MySQL names it.
-func qTable(vendor string) string {
-	return "queue_" + strings.ToLower(qIdentRe.ReplaceAllString(vendor, "_"))
-}
+// qTable is a vendor's queue table (dal.QueueTableName, the one mapping).
+func qTable(vendor string) string { return dal.QueueTableName(vendor) }
 
 // ensureTable makes a vendor's queue table from queue_template once (GW-01:
 // a vendor added after the seed has none until its first message).
@@ -194,6 +170,16 @@ func (s *QueueStore) Enqueue(ctx context.Context, m model.Message) error {
 		queueflow.In(queueflow.MT, m.Vendor, 1) // monitoring: the queue's rate in (D-127)
 	}
 	return s.forgetIfMissing(err, t)
+}
+
+// qMsgType is a message's transaction type as a queue row keeps it
+// (queue/0053; MySQL's queueMsgType): its stamp, "T" or "P"; "" when it has
+// none (accepted by an older engine), so it comes back out as it went in.
+func qMsgType(m model.Message) string {
+	if m.MsgType == model.MsgTransactional || m.MsgType == model.MsgPromotional {
+		return m.MsgType
+	}
+	return ""
 }
 
 // qQueueErrorTextMax is the size of a queue row's error_text.
@@ -257,6 +243,8 @@ func qEnqueueArgs(m model.Message) []any {
 		int64(m.SendRound), int64(m.RouteLevel), qText(tried),
 		qText(m.BillingModel), qText(m.QueueOwner), qText(m.Quote), m.CompanyID,
 		qText(m.HLRSource), b(m.HLRPorted), qText(errText), qText(m.IPAddress), qText(m.ShortCode),
+		qText(qMsgType(m)),
+		m.BulkID,
 	}
 	// When it may be taken: until NextAttemptAt (a scheduled send, a retry
 	// after its gap), else at once; and next_attempt_at, kept as MySQL
@@ -312,11 +300,14 @@ func qScanRow(scan func(dest ...any) error, vendor string, extra ...any) (model.
 		&sendRound, &routeLevel, &tried,
 		&m.BillingModel, &m.QueueOwner, &m.Quote, &company,
 		&m.HLRSource, &hlrPorted, &m.ErrorText, &m.IPAddress, &m.ShortCode,
+		&m.MsgType,
+		&m.BulkID,
 	}
 	if err := scan(append(targets, extra...)...); err != nil {
 		return model.Message{}, 0, err
 	}
 	m.ID = strings.TrimRight(m.ID, " ")
+	m.MsgType = strings.TrimRight(m.MsgType, " ") // NCHAR(1): '' is stored as ' '
 	m.CampaignHash = strings.TrimRight(m.CampaignHash, " ")
 	m.RouteID, m.TemplateID, m.CompanyID = route, templateID, company
 	m.ConcatRef, m.ConcatTotal, m.ConcatSeq = int(ref), int(total), int(seq)

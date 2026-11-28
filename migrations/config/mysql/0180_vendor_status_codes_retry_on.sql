@@ -1,0 +1,12 @@
+-- Where a vendor code's "retry" sends the message (Saleem, 14 Nov 2026: "for
+-- retries ask operator to choose weather to send to next vendor or try the
+-- same. if next is set for single vendor rule, rtry on the same."). The twin
+-- of migrations/config/mssql/0180_vendor_status_codes_retry_on.sql.
+--
+-- next = the next vendor of the message's routing rule; when the rule has no
+--        other vendor, the same vendor again after the gap.
+-- same = the same vendor again after the gap, its session (SMPP) or worker
+--        (HTTP) paused first.
+-- NULL = as before: 0x58 (throttled) the same vendor, any other code the next.
+-- Read only for action "retry". An engine older than this ignores the column.
+ALTER TABLE vendor_status_codes ADD COLUMN retry_on VARCHAR(8) NULL;

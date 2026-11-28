@@ -142,7 +142,85 @@ func inWord(s string, i, j int) bool {
 	if i > 1 && (s[i-1] == '-' || s[i-1] == '_') && isASCIILetter(s[i-2]) {
 		return true
 	}
+	if i > 1 && s[i-1] == '_' && underscoreName(s, i-1) {
+		return true
+	}
+	if countOf(s, i, j) {
+		return true
+	}
 	return i > 1 && s[i-1] == '.' && isASCIIDigit(s[i-2])
+}
+
+// underscoreName reports whether the '_' at s[u] joins a name that began
+// with a letter: letters, digits and '_' back to the start of the name, a
+// letter among them ("mt_3_20261123", "rejects_150_20261123" — a day
+// table's name, <kind>_<company>_<YYYYMMDD>; MIG2-F2, RETEST-F3, 24 Nov
+// 2026: the day was masked as "mt_3_********"). A number is never written
+// after an underscore inside a name.
+func underscoreName(s string, u int) bool {
+	for k := u - 1; k >= 0; k-- {
+		c := s[k]
+		switch {
+		case isASCIILetter(c):
+			return true
+		case isASCIIDigit(c) || c == '_':
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// countUnits are the words that, right after a number and one space, make it
+// a size or a count the engine logs about itself ("2108736 bytes", "4398
+// row(s)"; NEWC-F5, 24 Nov 2026: a day backup's byte count was masked). Only
+// words no one writes after a phone number: not "message", "part" or
+// "record", which a line may say after a destination.
+var countUnits = []string{"bytes", "byte", "rows", "row", "entries", "items", "files", "lines", "units", "tasks", "keys", "ms", "micro"}
+
+// countKeys are the names that, right before '=' or ':', make the number
+// after them a size, a count or a sum ("bytes=2108736", "rows=1200000",
+// "spent_micro=12000000"). A name ending in one of countSuffixes counts too.
+var countKeys = map[string]bool{"bytes": true, "size": true, "rows": true, "records": true, "units": true, "total": true,
+	"sum": true, "micro": true, "ms": true}
+
+var countSuffixes = []string{"_micro", "_bytes", "_rows", "_ms", "_size"}
+
+// countOf reports whether the digits s[i:j] are a count by what is written
+// beside them: a unit word after one space (countUnits), or a count's name
+// before '=' or ':' (countKeys). A phone number keeps its mask: "to=…",
+// "msisdn=…", "923001234567 message …".
+func countOf(s string, i, j int) bool {
+	if j+1 < len(s) && s[j] == ' ' {
+		rest := s[j+1:]
+		for _, u := range countUnits {
+			// The word ends the line or a phrase ("2108736 bytes", "4398
+			// row(s),"); "… bytes=10" is a name, not this number's unit.
+			if strings.HasPrefix(rest, u) && (len(rest) == len(u) || strings.IndexByte(" ,;.()\t\n", rest[len(u)]) >= 0) {
+				return true
+			}
+		}
+	}
+	if i > 1 && (s[i-1] == '=' || s[i-1] == ':') {
+		end := i - 1
+		if s[i-1] == ':' && end > 0 && s[end-1] == '"' {
+			end-- // a JSON name: "bytes":2108736
+		}
+		k := end
+		for k > 0 && (isASCIILetter(s[k-1]) || s[k-1] == '_') {
+			k--
+		}
+		key := strings.ToLower(s[k:end])
+		if countKeys[key] {
+			return true
+		}
+		for _, suf := range countSuffixes {
+			if strings.HasSuffix(key, suf) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isASCIIDigit(c byte) bool  { return c >= '0' && c <= '9' }

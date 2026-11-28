@@ -161,21 +161,23 @@ func (s *Store) WriteLookups(ctx context.Context, rows []LookupRow, once bool) e
 					return nil
 				}
 			}
-			vals := strings.TrimSuffix(strings.Repeat("(NULL,?,?,?,?,?,?,FROM_UNIXTIME(CAST(? AS DECIMAL(17,3))),?,?,?"+
+			vals := strings.TrimSuffix(strings.Repeat("(NULL,?,?,?,?,?,?,?,?,?,FROM_UNIXTIME(CAST(? AS DECIMAL(17,3))),?,?,?"+
 				strings.Repeat(",?", len(dal.LookupCallCols))+"),", len(rs)), ",")
-			args := make([]any, 0, len(rs)*(10+len(dal.LookupCallCols)))
+			args := make([]any, 0, len(rs)*(13+len(dal.LookupCallCols)))
 			d := newSums()
 			for _, r := range rs {
+				rate, fx, base := lookupRowRates(r)
 				args = append(args, nz(r.AccountID), r.Destination, r.Source, nsStr(r.MCC), nsStr(r.MNC), boolInt(r.Ported),
-					ackAtArg(r.At), nsStr(deployment.ID()), nsStr(r.OperatorName), nsStr(r.CCC))
+					rate, fx, base, ackAtArg(r.At), nsStr(deployment.ID()), nsStr(r.OperatorName), nsStr(r.CCC))
 				args = append(args, dal.LookupCallArgs(r.Call)...) // the provider's call (hot/0080)
 				// Counted in summary_lookup as a message's lookup is (D-136),
-				// with no vendor and no charge.
-				d.addLookup(mtRow{key: mtKey{bucket: bucketOf(r.At.Unix()), account: r.AccountID, mcc: r.MCC, mnc: r.MNC},
-					hlrSource: r.Source, ported: r.Ported})
+				// with no vendor; charged when it carries its price (a bulk
+				// campaign's prepare, under the campaign).
+				d.addLookup(mtRow{key: mtKey{bucket: bucketOf(r.At.Unix()), account: r.AccountID, mcc: r.MCC, mnc: r.MNC,
+					sender: r.Sender, msgType: r.MsgType, bulk: r.BulkID}, hlrSource: r.Source, ported: r.Ported, quote: r.Quote})
 			}
 			if _, err := tx.ExecContext(ctx, "INSERT INTO "+table+
-				" (msg_id,account_id,destination,source,mcc,mnc,ported,looked_up_at,deployment_id,operator_name,ccc,"+
+				" (msg_id,account_id,destination,source,mcc,mnc,ported,sell_rate_id,fx_rate,base_rate,looked_up_at,deployment_id,operator_name,ccc,"+
 				strings.Join(dal.LookupCallCols, ",")+") VALUES "+vals, args...); err != nil {
 				return err
 			}

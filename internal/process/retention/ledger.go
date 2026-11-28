@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/yakugate/yakugate/internal/billingstore"
+	"github.com/yakugate/yakugate/internal/dal"
 )
 
 // maxRollupDaysPerStep bounds one sweep's rollup work so a large backlog
@@ -31,6 +32,35 @@ func (p *Process) ledgerUpkeep(ctx context.Context, now time.Time) {
 	}
 	p.rollupPaidPeriods(ctx)
 	p.pruneUsageBatches(ctx)
+	p.pruneUsageOnce(ctx)
+}
+
+// usageOnceKeepDays is how long a campaign message's "usage booked" row is
+// kept (usage_once, config/0204; RETEST-F1): a row a stopped bulk-run left
+// sending is settled within minutes by the next owner.
+const usageOnceKeepDays = 7
+
+// pruneUsageOnce removes old usage_once rows, up to 100 rounds of 5,000 a
+// sweep (one row a campaign message).
+func (p *Process) pruneUsageOnce(ctx context.Context) {
+	pr, ok := p.upkeep.(dal.UsageOncePruner)
+	if !ok {
+		return
+	}
+	var all int64
+	for i := 0; i < 100; i++ {
+		n, err := pr.PruneUsageOnce(ctx, usageOnceKeepDays)
+		if err != nil || n == 0 {
+			break // a store before config/0204 has no such table: nothing to do
+		}
+		all += n
+		if n < 5000 {
+			break
+		}
+	}
+	if all > 0 {
+		p.log.Printf("campaign usage marks: %d row(s) older than %d days removed", all, usageOnceKeepDays)
+	}
 }
 
 // usageBatchKeepDays is how long a billing batch's guard row is kept

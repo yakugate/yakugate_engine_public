@@ -81,9 +81,46 @@ func (s *Service) finalBill(note, msgID string, company, account, vendor int64, 
 		return nil, ""
 	}
 	n = n.WithTerms(s.biller.Terms().Account(account))
-	bs := billing.FinalEvents(billing.Final{MsgID: msgID, Company: company, Account: account, Vendor: vendor, Note: n,
-		Status: string(st), ToClient: toClient, FromVendor: fromVendor})
+	f := billing.Final{MsgID: msgID, Company: company, Account: account, Vendor: vendor, Note: n,
+		Status: string(st), ToClient: toClient, FromVendor: fromVendor}
+	// SMS bundles (18 Nov 2026): a message charged on delivery is paid for
+	// by the bundles that cover it now, as far as they go. The units are
+	// taken here; bookings that are not booked give them back
+	// (giveBackUnbooked).
+	if bc, ok := s.biller.(BundleCoverer); ok {
+		bc.CoverFinal(context.Background(), &f)
+	}
+	bs := billing.FinalEvents(f)
 	return bs, chargeOf(bs, n.Model)
+}
+
+// BundleCoverer is an optional Biller capability (billing.Moments): what SMS
+// bundles pay for at a message's final, and giving back the units of
+// bookings worked out and never booked.
+type BundleCoverer interface {
+	CoverFinal(ctx context.Context, f *billing.Final)
+	GiveBackUnbooked(ctx context.Context, bs []billing.Booking)
+}
+
+// giveBackUnbooked gives back the bundle units of bookings that will not be
+// booked (a receipt that did not close its message).
+func (s *Service) giveBackUnbooked(ctx context.Context, bs []billing.Booking) {
+	if bc, ok := s.biller.(BundleCoverer); ok && len(bs) > 0 {
+		bc.GiveBackUnbooked(ctx, bs)
+	}
+}
+
+// bundleMarkOf is the record's bundle mark of what bookings took (nil =
+// none): the receipt row that delivered a message charged on delivery.
+func bundleMarkOf(bs []billing.Booking) *model.BundleMark {
+	for _, b := range bs {
+		for _, e := range b.Events {
+			if e.Kind == billing.EventMT && len(e.Bundles) > 0 {
+				return billing.MarkOf(e.Bundles, model.BundleAtDelivery)
+			}
+		}
+	}
+	return nil
 }
 
 // noticeBill is the fee of a progress receipt the client is sent.
@@ -131,7 +168,8 @@ func chargeOf(bs []billing.Booking, mdl string) string {
 // (issue 16), and the charge an older reader may still look for.
 func withCharge(entryJSON, charge string, bs []billing.Booking) string {
 	sell, buy := billing.BookedRates(bs)
-	if charge == "" && sell == 0 && buy == 0 {
+	bm := bundleMarkOf(bs)
+	if charge == "" && sell == 0 && buy == 0 && bm == nil {
 		return entryJSON
 	}
 	var e entry
@@ -139,6 +177,9 @@ func withCharge(entryJSON, charge string, bs []billing.Booking) string {
 		return entryJSON
 	}
 	e.Charge, e.SellRate, e.BuyRate = charge, sell, buy
+	if bm != nil {
+		e.BundleID, e.BundleUnits, e.BundleLeft = bm.ID, bm.Units, bm.Left
+	}
 	b, err := json.Marshal(e)
 	if err != nil {
 		return entryJSON
@@ -162,6 +203,9 @@ func noteOfMessage(m model.Message) string {
 		parts = m.Segments
 	}
 	n := billing.NoteFor(m.BillingModel, q, true, billing.AccountTerms{}, parts, "", nil, nil)
+	n.Sender = billing.SenderOf(m.Sender)
+	n.MsgType = model.MsgTypeOf(m.MsgType)
+	n.AcctSender, n.Net = m.AccountSender(), billing.NetOf(m.MCC, m.MNC)
 	return n.String()
 }
 

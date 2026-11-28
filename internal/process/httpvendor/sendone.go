@@ -130,7 +130,9 @@ func (p *Process) deliverOne(ctx context.Context, v vendorAdapter, lead model.Me
 	// figure is the VENDOR's latency and not ours — decryption, capture
 	// writes and record keeping all sit outside it, and an operator asking
 	// "is this vendor slow" wants the vendor's number, not the sum.
-	p.stats.noteSubmit(v.cid, v.ad.SubmitURL(), lead.Encoding, 1)
+	// Counted in packets (11 Nov 2026): a long message is its parts.
+	packets := int64(packetsOf(cover))
+	p.stats.noteSubmit(v.cid, v.ad.SubmitURL(), lead.Encoding, packets)
 	startedAt := time.Now()
 	// The call as it went is kept with the answer (hot/0077, vendorcall.go).
 	callCtx, calls := httpadapter.WithCallRecorder(ctx)
@@ -138,11 +140,12 @@ func (p *Process) deliverOne(ctx context.Context, v vendorAdapter, lead model.Me
 	took := time.Since(startedAt).Milliseconds()
 	answeredAt := time.Now()
 	sent := p.sendFactsOf(ctx, calls, cover, startedAt, answeredAt)
+	p.wireCall(v, calls, cover) // the wire log (12 Nov 2026)
 	p.noteHealth(v, sendErr)
 	if sendErr != nil {
-		p.stats.noteResult(v.cid, false, took, sendErr.Error(), 1)
+		p.stats.noteResult(v.cid, false, took, sendErr.Error(), packets)
 	} else {
-		p.stats.noteResult(v.cid, true, took, "", 1)
+		p.stats.noteResult(v.cid, true, took, "", packets)
 	}
 	if acctCapOn || vendCapOn {
 		f := logging.Fields{"messageId": lead.ID, "vendor": v.cid, "vendorMsgId": vmid}
@@ -160,6 +163,17 @@ func (p *Process) deliverOne(ctx context.Context, v vendorAdapter, lead model.Me
 	// The vendor has answered: from here a record that cannot be written is
 	// tried again until this time, never left to the lease at once.
 	recordUntil := time.Now().Add(recordRetryFor)
+	if sendErr != nil {
+		// The vendor's own Status Codes first (14 Nov 2026, codeactions.go):
+		// a row for this code decides; none, the call's reading stands.
+		callErr := sendErr
+		var done bool
+		if sendErr, done = p.byCode(ctx, v, cover, callErr, func() []model.SubmitAnswer {
+			return httpAnswers(v, cover, nil, callErr, sent)
+		}); done {
+			return
+		}
+	}
 	if sendErr != nil {
 		// GW-15: a response the profile classifies as PERMANENT (non-success
 		// code outside retryableStatusCodes) will never improve — finalize as
@@ -256,10 +270,20 @@ func (p *Process) deliverOne(ctx context.Context, v vendorAdapter, lead model.Me
 		if len(cover) > 1 {
 			group = dlrsvc.GroupParts
 		}
-		p.noteSent(ctx, v.id, vmid, m, group)
+		// A client owed a submit notice: the facts after the notice is
+		// queued, so the final cannot be queued first (LOAD-F5b, 24 Nov 2026,
+		// as fileChunk does).
+		_, _, owed := p.submitNotice(v, m)
+		owed = owed && p.svc != nil && p.svc.Pusher() != nil
+		if !owed {
+			p.noteSent(ctx, v.id, vmid, m, group)
+		}
 		acked, e := p.recordWrite(ctx, v.cid, m, recordUntil, httpAnswer(v, m, vmid, nil, sent))
 		if e != nil {
 			p.log.ForVendor(v.cid).Errorf("record", "record write %s: %v (the vendor took it; it has NO RECORD)", m.ID, e)
+			if owed {
+				p.noteSent(ctx, v.id, vmid, m, group) // no notice goes, but its receipt still finds it
+			}
 			continue
 		}
 		if !acked { // with the DB worker the ack was made with the record, in one step
@@ -277,6 +301,9 @@ func (p *Process) deliverOne(ctx context.Context, v vendorAdapter, lead model.Me
 				p.svc.PushNotice(ctx, m, st, d)
 			}
 		}
+		if owed {
+			p.noteSent(ctx, v.id, vmid, m, group)
+		}
 		if told.outcome != nil && p.svc != nil {
 			p.svc.Tell(ctx, dlrsvc.TellFor(m), *told.outcome)
 		}
@@ -287,6 +314,9 @@ func (p *Process) deliverOne(ctx context.Context, v vendorAdapter, lead model.Me
 // message: the account's progress receipt, else the gateway's own ACCEPTD
 // (dlr.SubmitNotice — the one rule both vendor roles apply).
 func (p *Process) submitNotice(v vendorAdapter, m model.Message) (dlrsvc.Stat, time.Duration, bool) {
+	if dlrsvc.CampaignSilent(m) {
+		return "", 0, false // a campaign whose receipts are not pushed
+	}
 	return dlrsvc.SubmitNotice(p.levels(m.AccountID), p.policies.For(m.AccountID),
 		m.WantsIntermediateReceipt(), v.ownIntermediateDLR)
 }

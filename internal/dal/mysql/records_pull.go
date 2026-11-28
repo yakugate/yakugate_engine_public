@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/yakugate/yakugate/internal/billingstore"
+	"github.com/yakugate/yakugate/internal/dal"
 	"github.com/yakugate/yakugate/internal/model"
 )
 
@@ -199,6 +200,106 @@ func (s *Store) tableExists(ctx context.Context, db *sql.DB, table string) bool 
 	var n int
 	err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?", table).Scan(&n)
 	return err == nil && n > 0
+}
+
+// ReceiptMessagesFor reads what a receipt's webhook may tell of each message
+// (dal.ReceiptMessage): one read of the mt_ table and one of the sub_ table
+// a day. A day table without msg_type (before hot/0086, not synced) is read
+// with none; a day with no sub_ table leaves the vendor unknown.
+func (s *Store) ReceiptMessagesFor(ctx context.Context, refs []model.RecordRef) (map[string]dal.ReceiptMessage, error) {
+	byTable := map[string][]any{}
+	var order []string
+	for _, r := range refs {
+		t := mtOf(r)
+		if _, ok := byTable[t]; !ok {
+			order = append(order, t)
+		}
+		byTable[t] = append(byTable[t], r.MsgID)
+	}
+	out := map[string]dal.ReceiptMessage{}
+	for _, table := range order {
+		ids := byTable[table]
+		if err := s.receiptMTRows(ctx, table, ids, out); err != nil {
+			return nil, err
+		}
+		if err := s.receiptVendors(ctx, billingstore.SwapKind(table, billingstore.KindSub), ids, out); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// receiptMTRows reads the messages' mt_ rows into out.
+func (s *Store) receiptMTRows(ctx context.Context, table string, ids []any, out map[string]dal.ReceiptMessage) error {
+	typed := true
+	for {
+		msgType := "msg_type"
+		if !typed {
+			msgType = "''"
+		}
+		rows, err := s.db.QueryContext(ctx,
+			"SELECT msg_id, COALESCE(client_ref,''), COALESCE(account_id,0), COALESCE(mcc,''), COALESCE(mnc,''),"+
+				" COALESCE(hlr_source,''), COALESCE(hlr_ported,0), COALESCE(segments,0), COALESCE(encoding,''), "+msgType+","+
+				" COALESCE(priority,0), COALESCE(client_protocol,'')"+
+				" FROM "+table+" WHERE msg_id IN ("+placeholders(len(ids))+")", ids...)
+		if isNoSuchTable(err) {
+			return nil
+		}
+		if typed && noTypeColumn(err) {
+			typed = false
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id string
+			var m dal.ReceiptMessage
+			var ported int
+			if err := rows.Scan(&id, &m.Reference, &m.AccountID, &m.MCC, &m.MNC, &m.HLRSource, &ported,
+				&m.Segments, &m.Encoding, &m.MsgType, &m.Priority, &m.Channel); err != nil {
+				rows.Close()
+				return err
+			}
+			m.Ported = ported != 0
+			out[id] = m
+		}
+		err = rows.Err()
+		rows.Close()
+		return err
+	}
+}
+
+// receiptVendors puts on each message of out the vendor of its sub_ rows: the
+// latest accepted, else the last tried.
+func (s *Store) receiptVendors(ctx context.Context, sub string, ids []any, out map[string]dal.ReceiptMessage) error {
+	rows, err := s.db.QueryContext(ctx,
+		"SELECT msg_id, vendor_id FROM "+sub+" WHERE vendor_id IS NOT NULL AND msg_id IN ("+placeholders(len(ids))+")"+
+			" ORDER BY msg_id, result = 'accepted' DESC, id DESC", ids...)
+	if isNoSuchTable(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	seen := map[string]bool{}
+	for rows.Next() {
+		var id string
+		var vendor int64
+		if err := rows.Scan(&id, &vendor); err != nil {
+			return err
+		}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		if m, ok := out[id]; ok {
+			m.VendorID = vendor
+			out[id] = m
+		}
+	}
+	return rows.Err()
 }
 
 // ClientRefsFor maps our message ids to the ids their CLIENTS gave them, one

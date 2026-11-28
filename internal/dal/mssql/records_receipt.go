@@ -40,6 +40,9 @@ type recEntry struct {
 	SellRateID   int64   `json:"sell_rate,omitempty"`
 	BuyRateID    int64   `json:"buy_rate,omitempty"`
 	FX           float64 `json:"fx,omitempty"`
+	BundleID     int64   `json:"bundle_id,omitempty"`
+	BundleUnits  int64   `json:"bundle_units,omitempty"`
+	BundleLeft   int64   `json:"bundle_left,omitempty"`
 	Charge       string  `json:"charge,omitempty"`
 }
 
@@ -64,12 +67,43 @@ func recDoneDate(s string) any {
 type recMessage struct {
 	found, rejected bool
 	account, vendor int64
-	row             mtRow
+	// sender is the message's sender (its first 20 characters), counted
+	// with its receipts in summary_dlr (hot/0085): the MT row's, else the
+	// refusal's.
+	sender string
+	// msgType is the message's transaction type as its row keeps it
+	// (hot/0086): its receipts are counted under it in summary_dlr.
+	msgType string
+	// bulk is the message's bulk campaign as its row keeps it (hot/0088):
+	// its receipts are counted under it in summary_dlr.
+	bulk int64
+	// mcc, mnc are the message's network as its row keeps it (hot/0094,
+	// 25 Nov 2026): its receipts are counted under it in summary_dlr.
+	mcc, mnc string
+	row      mtRow
+}
+
+// recMessageOfRow is what a receipt needs of a message whose MT row was read.
+func recMessageOfRow(r mtRow) recMessage {
+	return recMessage{found: true, account: r.key.account, vendor: r.key.vendor, sender: r.key.sender, msgType: r.key.msgType,
+		bulk: r.key.bulk, mcc: r.key.mcc, mnc: r.key.mnc, row: r}
+}
+
+// recRefusedSQL reads what a receipt needs of a refusal at submission ("" for
+// the type with typed false: a day table made before hot/0086; 0 for the
+// campaign with bulked false: one made before hot/0088), and its network
+// (hot/0094; every rejects_ day has it).
+func recRefusedSQL(typed, bulked bool) string {
+	return "SELECT COALESCE(account_id, 0), COALESCE(vendor_id, 0), LEFT(COALESCE(sender_id, N''), 20), " +
+		recTypeCol("msg_type", typed) + ", " + recBulkCol("bulk_id", typed && bulked) +
+		", COALESCE(mcc, N''), COALESCE(mnc, N'') FROM {rej} WHERE msg_id = @p1"
 }
 
 var (
-	stRecRefused = RecordStmts.Add("record.rejects.of", "SELECT COALESCE(account_id, 0), COALESCE(vendor_id, 0) FROM {rej} WHERE msg_id = @p1", true)
-	stRecOnce    = RecordStmts.Add("record.dlr.once", `SELECT COUNT(*) FROM {dlr} WHERE msg_id = @p1 AND COALESCE(status, N'') = @p2
+	stRecRefused        = RecordStmts.Add("record.rejects.of", recRefusedSQL(true, true), true)
+	stRecRefusedNoBulk  = RecordStmts.Add("record.rejects.of_no_bulk", recRefusedSQL(true, false), true)
+	stRecRefusedUntyped = RecordStmts.Add("record.rejects.of_untyped", recRefusedSQL(false, false), true)
+	stRecOnce           = RecordStmts.Add("record.dlr.once", `SELECT COUNT(*) FROM {dlr} WHERE msg_id = @p1 AND COALESCE(status, N'') = @p2
 		AND COALESCE(error_code, N'') = @p3 AND COALESCE(raw, N'') = @p4`, true)
 )
 
@@ -81,10 +115,21 @@ func recReadMessage(ctx context.Context, x Querier, ref model.RecordRef) (recMes
 		return recMessage{}, err
 	}
 	if r, ok := got[ref.MsgID]; ok {
-		return recMessage{found: true, account: r.key.account, vendor: r.key.vendor, row: r}, nil
+		return recMessageOfRow(r), nil
 	}
 	var m recMessage
-	err = rRow(ctx, x, stRecRefused, rOn(stRecRefused.SQL, "rej", recRej(ref)), Varchar(ref.MsgID)).Scan(&m.account, &m.vendor)
+	st, typed, bulked := stRecRefused, true, true
+	err = rRow(ctx, x, st, rOn(st.SQL, "rej", recRej(ref)), Varchar(ref.MsgID)).Scan(&m.account, &m.vendor, &m.sender, &m.msgType, &m.bulk, &m.mcc, &m.mnc)
+	for try := 0; try < 2 && recDropMissingCol(err, &typed, &bulked); try++ {
+		st = stRecRefusedNoBulk
+		if !typed {
+			st = stRecRefusedUntyped
+		}
+		err = rRow(ctx, x, st, rOn(st.SQL, "rej", recRej(ref)), Varchar(ref.MsgID)).
+			Scan(&m.account, &m.vendor, &m.sender, &m.msgType, &m.bulk, &m.mcc, &m.mnc)
+	}
+	m.msgType = rTrim(m.msgType)
+	m.mcc, m.mnc = rTrim(m.mcc), rTrim(m.mnc)
 	if err == sql.ErrNoRows || MissingTable(err) {
 		return recMessage{}, nil
 	}
@@ -223,9 +268,21 @@ func (s *RecordStore) appendReceipt(ctx context.Context, ref model.RecordRef, e 
 
 // recReceiptRow is one receipt's row in recDLRCols' order.
 func recReceiptRow(msgID string, account int64, e recEntry, vendor int64, status string, final any, dep string, sell, buy int64, fx float64, at time.Time) []any {
+	// What SMS bundles paid for the message, on the row that closed it
+	// (hot/0087).
+	bid, bunits, bleft := recBundleArgs(final != nil, e.BundleID, e.BundleUnits, e.BundleLeft)
 	return []any{msgID, account, recReceiptSource(e.Source, e.Raw), rNZ(vendor), rStr(e.VendorMsgID), rNZi(e.Part), nil,
 		rStr(status), rStr(e.Stat), rStr(rTrunc(e.ErrorCode, 32)), rStr(rTrunc(e.Raw, 512)), final, rStr(dep), recDoneDate(e.DoneAt),
-		rNZ(sell), rNZ(buy), rDec(fx), rTimeText(at)}
+		rNZ(sell), rNZ(buy), rDec(fx), bid, bunits, bleft, rTimeText(at)}
+}
+
+// recBundleArgs are a receipt row's bundle columns: only on the row that
+// closed (and booked) its message.
+func recBundleArgs(closing bool, id, units, left int64) (any, any, any) {
+	if !closing || id == 0 || units <= 0 {
+		return nil, nil, nil
+	}
+	return id, units, left
 }
 
 // recInsertReceiptTx writes one receipt's row in tx, with what it adds to
@@ -264,14 +321,14 @@ func recInsertReceiptTx(ctx context.Context, tx *sql.Tx, ref model.RecordRef, ta
 			return false, err
 		}
 	}
-	d.addReceipt(recArrivedAt(e), msg.account, vendor, e.Stat, e.ErrorCode)
+	d.addReceipt(recArrivedAt(e), msg.account, vendor, msg.mcc, msg.mnc, msg.sender, msg.msgType, msg.bulk, e.Stat, e.ErrorCode)
 	if mine && msg.row.msgID != "" {
 		r := msg.row
 		r.status = e.Status
 		if fs := e.FinalStatus; fs != "" {
 			r.status = fs
 		}
-		d.addMT(r.key, r.outcome())
+		d.addMT(r.key, r.closeCounts(recCloseUnits(e.BundleID, e.BundleUnits)))
 		if err := closeOpen(ctx, tx, ref.MsgID); err != nil {
 			return mine, err
 		}
@@ -440,13 +497,22 @@ func recStatusText(withDLR, withSub bool) string {
 }
 
 var (
-	stRecStatus         = RecordStmts.Add("record.status", recStatusText(true, true)+" WHERE m.msg_id = @p1", true)
-	stRecStatusNoSub    = RecordStmts.Add("record.status.no_sub", recStatusText(true, false)+" WHERE m.msg_id = @p1", true)
-	stRecStatusNoDLR    = RecordStmts.Add("record.status.no_dlr", recStatusText(false, true)+" WHERE m.msg_id = @p1", true)
-	stRecStatusAlone    = RecordStmts.Add("record.status.alone", recStatusText(false, false)+" WHERE m.msg_id = @p1", true)
-	stRecStatusByRef    = RecordStmts.Add("record.status.by_reference", "SELECT TOP (1) t.msg_id, t.request_id, t.status, t.vendor_msg_id, t.client_ref, t.account_id FROM ("+recStatusText(true, true)+" WHERE m.account_id = @a AND m.client_ref = @r) AS t ORDER BY t.msg_id DESC", false)
-	stRecCompanyTables  = RecordStmts.Add("record.company_tables", "SELECT TOP (5000) name FROM sys.tables WHERE name LIKE @p1 OR name LIKE @p2 OR name LIKE @p3", false)
-	stRecClientRefs     = RecordStmts.Add("record.client_refs", "SELECT TOP (500) t.msg_id, t.client_ref FROM "+rIDsFrom+"{mt} AS t ON t.msg_id = j.v WHERE t.client_ref IS NOT NULL", true)
+	stRecStatus        = RecordStmts.Add("record.status", recStatusText(true, true)+" WHERE m.msg_id = @p1", true)
+	stRecStatusNoSub   = RecordStmts.Add("record.status.no_sub", recStatusText(true, false)+" WHERE m.msg_id = @p1", true)
+	stRecStatusNoDLR   = RecordStmts.Add("record.status.no_dlr", recStatusText(false, true)+" WHERE m.msg_id = @p1", true)
+	stRecStatusAlone   = RecordStmts.Add("record.status.alone", recStatusText(false, false)+" WHERE m.msg_id = @p1", true)
+	stRecStatusByRef   = RecordStmts.Add("record.status.by_reference", "SELECT TOP (1) t.msg_id, t.request_id, t.status, t.vendor_msg_id, t.client_ref, t.account_id FROM ("+recStatusText(true, true)+" WHERE m.account_id = @a AND m.client_ref = @r) AS t ORDER BY t.msg_id DESC", false)
+	stRecCompanyTables = RecordStmts.Add("record.company_tables", "SELECT TOP (5000) name FROM sys.tables WHERE name LIKE @p1 OR name LIKE @p2 OR name LIKE @p3", false)
+	stRecClientRefs    = RecordStmts.Add("record.client_refs", "SELECT TOP (500) t.msg_id, t.client_ref FROM "+rIDsFrom+"{mt} AS t ON t.msg_id = j.v WHERE t.client_ref IS NOT NULL", true)
+	// What a receipt's webhook may tell of its message (24 Nov 2026,
+	// MySQL's ReceiptMessagesFor): its mt_ row, and the vendor of its sub_
+	// rows — the latest accepted, else the last tried.
+	stRecReceiptMsgs       = RecordStmts.Add("record.receipt_messages", recReceiptMsgsText("t.msg_type"), true)
+	stRecReceiptMsgsNoType = RecordStmts.Add("record.receipt_messages.no_type", recReceiptMsgsText("N''"), true)
+	stRecReceiptVendors    = RecordStmts.Add("record.receipt_vendors",
+		"SELECT TOP (500) j.v, x.vendor_id FROM OPENJSON(@p1) WITH (v CHAR(26) COLLATE Latin1_General_100_BIN2 '$') AS j"+
+			" CROSS APPLY (SELECT TOP (1) s.vendor_id FROM {sub} AS s WHERE s.msg_id = j.v AND s.vendor_id IS NOT NULL"+
+			" ORDER BY CASE WHEN s.result = 'accepted' THEN 0 ELSE 1 END, s.id DESC) AS x", true)
 	recStatusDays       = 90
 	recStatusPerStmtMax = 31
 )
@@ -571,6 +637,103 @@ func (s *RecordStore) companyTables(ctx context.Context, db *sql.DB, companyID i
 		out[name] = true
 	}
 	return out, rows.Err()
+}
+
+// recReceiptMsgsText is the mt_ read of ReceiptMessagesFor, with the
+// msg_type column or, for a day table made before hot/0086, a blank.
+func recReceiptMsgsText(msgType string) string {
+	return "SELECT TOP (500) t.msg_id, COALESCE(t.client_ref, N''), COALESCE(t.account_id, 0), COALESCE(t.mcc, N''), COALESCE(t.mnc, N'')," +
+		" t.hlr_source, CAST(t.hlr_ported AS INT), COALESCE(t.segments, 0), COALESCE(t.encoding, ''), " + msgType + "," +
+		" COALESCE(t.priority, 0), COALESCE(t.client_protocol, '') FROM " + rIDsFrom + "{mt} AS t ON t.msg_id = j.v"
+}
+
+// ReceiptMessagesFor reads what a receipt's webhook may tell of each message
+// (dal.ReceiptMessage), one read of the mt_ table and one of the sub_ table a
+// day (MySQL's). A day table without msg_type is read with none; a day with
+// no sub_ table leaves the vendor unknown.
+func (s *RecordStore) ReceiptMessagesFor(ctx context.Context, refs []model.RecordRef) (map[string]dal.ReceiptMessage, error) {
+	byTable := map[string][]string{}
+	var order []string
+	for _, r := range refs {
+		t := recMT(r)
+		if _, ok := byTable[t]; !ok {
+			order = append(order, t)
+		}
+		byTable[t] = append(byTable[t], r.MsgID)
+	}
+	out := map[string]dal.ReceiptMessage{}
+	for _, table := range order {
+		ids := byTable[table]
+		sub := billingstore.SwapKind(table, billingstore.KindSub)
+		for from := 0; from < len(ids); from += rChunk {
+			chunk := ids[from:min(from+rChunk, len(ids))]
+			if err := s.receiptMTRows(ctx, table, chunk, out); err != nil {
+				return nil, err
+			}
+			if err := s.receiptVendors(ctx, sub, chunk, out); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return out, nil
+}
+
+// receiptMTRows reads the messages' mt_ rows into out.
+func (s *RecordStore) receiptMTRows(ctx context.Context, table string, ids []string, out map[string]dal.ReceiptMessage) error {
+	st := stRecReceiptMsgs
+	for {
+		rows, err := rQuery(ctx, s.db, st, rOn(st.SQL, "mt", table), rIDs(ids))
+		if MissingTable(err) {
+			return nil
+		}
+		if st == stRecReceiptMsgs && recNoTypeColumn(err) {
+			st = stRecReceiptMsgsNoType
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id string
+			var m dal.ReceiptMessage
+			var ported int64
+			if err := rows.Scan(&id, &m.Reference, &m.AccountID, &m.MCC, &m.MNC, &m.HLRSource, &ported,
+				&m.Segments, &m.Encoding, &m.MsgType, &m.Priority, &m.Channel); err != nil {
+				rows.Close()
+				return err
+			}
+			m.Ported = ported != 0
+			out[rTrim(id)] = m
+		}
+		err = rows.Err()
+		rows.Close()
+		return err
+	}
+}
+
+// receiptVendors puts on each message of out the vendor of its sub_ rows.
+func (s *RecordStore) receiptVendors(ctx context.Context, sub string, ids []string, out map[string]dal.ReceiptMessage) error {
+	rows, err := rQuery(ctx, s.db, stRecReceiptVendors, rOn(stRecReceiptVendors.SQL, "sub", sub), rIDs(ids))
+	if MissingTable(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var vendor int64
+		if err := rows.Scan(&id, &vendor); err != nil {
+			return err
+		}
+		id = rTrim(id)
+		if m, ok := out[id]; ok {
+			m.VendorID = vendor
+			out[id] = m
+		}
+	}
+	return rows.Err()
 }
 
 // ClientRefsFor maps our message ids to the ids their CLIENTS gave them, one

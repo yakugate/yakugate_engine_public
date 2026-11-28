@@ -436,7 +436,16 @@ func (s *Store) MarkFirstPart(ctx context.Context, msgID string, life time.Durat
 // part closes the message failed; the part that brings the delivered ones to
 // the number of parts closes it delivered; every part after the close is
 // told so. [dlr.PartMarker]
-func (s *Store) MarkPart(ctx context.Context, msgID string, parts int, st model.Status, life time.Duration) (agg model.Status, ready, finalAlready bool, err error) {
+//
+// part (1-based) is which part the receipt is for: each part counts once
+// (a set rfp:<msg id>:s beside the counter, the same one call). A long
+// message sent again whole has its parts' receipts come twice, once a try;
+// counted as receipts, try 1's parts 1 and 3 and try 2's part 1 made three
+// and closed it delivered while part 2 was still out, then part 2's failure
+// closed it a second time (NEWC-F3, 23 Nov 2026). A repeat of a part is
+// recorded only: finalAlready when the message is closed, else nothing.
+// part 0 (a part not named: the gateway's own answer) counts as before.
+func (s *Store) MarkPart(ctx context.Context, msgID string, part, parts int, st model.Status, life time.Duration) (agg model.Status, ready, finalAlready bool, err error) {
 	add := int64(1)
 	if st != model.StatusDelivered {
 		add = partBad
@@ -445,15 +454,37 @@ func (s *Store) MarkPart(ctx context.Context, msgID string, parts int, st model.
 	if life <= 0 {
 		life = OpenFor
 	}
-	// One INCRBY; an EXPIRE as well when it made the counter (it lives as
-	// long as the message's facts).
-	n, err := s.f.CountPart(ctx, k, add, life)
-	if err != nil {
-		return "", false, false, err
+	var n int64
+	if part > 0 {
+		var counted bool
+		n, counted, err = s.f.CountPartOnce(ctx, k, k+":s", part, add, life)
+		if err != nil {
+			return "", false, false, err
+		}
+		if !counted {
+			switch {
+			case n >= partBad:
+				return model.StatusFailed, false, true, nil
+			case n >= int64(parts):
+				return model.StatusDelivered, false, true, nil
+			}
+			return "", false, false, nil // this part counted already; the message is still open
+		}
+	} else {
+		// One INCRBY; an EXPIRE as well when it made the counter (it lives
+		// as long as the message's facts).
+		if n, err = s.f.CountPart(ctx, k, add, life); err != nil {
+			return "", false, false, err
+		}
 	}
 	if add == partBad {
+		// The first failed part closes it — unless every part was delivered
+		// before it came: the message is closed delivered already.
+		if n < 2*partBad && n-partBad < int64(parts) {
+			return model.StatusFailed, true, false, nil
+		}
 		if n < 2*partBad {
-			return model.StatusFailed, true, false, nil // the first failed part
+			return model.StatusDelivered, false, true, nil
 		}
 		return model.StatusFailed, false, true, nil
 	}

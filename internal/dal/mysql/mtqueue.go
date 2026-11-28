@@ -261,20 +261,11 @@ func (s *Store) FetchConcatGroup(ctx context.Context, vendor string, accountID i
 	return out, nil
 }
 
-// MaxAttempts is the most times a vendor's message may be sent (0 = no cap).
-func (s *Store) MaxAttempts(vendor string) int {
-	s.capMu.RLock()
-	defer s.capMu.RUnlock()
-	if v, ok := s.capVendor[vendor]; ok && v > 0 {
-		return v
-	}
-	return s.capGlobal
-}
-
 // queueStat reads one queue table: this deployment's rows and the shared ones
 // (D-121 — another deployment's backlog is not ours to report, nor to steer
 // Least busy routing by). Ready may be taken now, Held waits for its pick
-// time, Tried has been sent before (-1: not counted, a large queue).
+// time, Tried are retries — tried before or in a later round, as
+// queues.Retrying says (-1: not counted, a large queue).
 // OldestAgeSec is how long the oldest ready message has been ready, worked
 // out by MySQL on its own clock (pick_at is written relative to NOW(3)).
 func (s *Store) queueStat(ctx context.Context, t string) (store.VendorQueueStat, error) {
@@ -301,7 +292,7 @@ func (s *Store) queueStat(ctx context.Context, t string) (store.VendorQueueStat,
 	if st.Depth <= triedReadMax {
 		var tried sql.NullInt64
 		if err := s.db.QueryRowContext(ctx, fmt.Sprintf(
-			"SELECT COUNT(*) FROM `%s` WHERE attempts>0%s", t, own), ownArgs...).Scan(&tried); err != nil {
+			"SELECT COUNT(*) FROM `%s` WHERE (attempts>0 OR send_round>0)%s", t, own), ownArgs...).Scan(&tried); err != nil {
 			return st, err
 		}
 		st.Tried = tried.Int64

@@ -344,7 +344,8 @@ func (s *QueueStore) StageMO(ctx context.Context, m model.Message) error {
 			qText(enc), seg, qText(m.MCC), qText(m.MNC),
 			qText(m.QueueOwner), // the deployment that delivers it (queue/0037, D-121)
 			m.CompanyID,         // whose record table it is (queue/0039, D-136)
-			qText(priced))       // its price, for a record its delivery writes (queue/0048)
+			qText(priced),       // its price, for a record its delivery writes (queue/0048)
+			qText(qMsgType(m)))  // its short code's type, for that record (queue/0053)
 		return err
 	})
 	observe(stQMOStage, start, 1)
@@ -402,9 +403,10 @@ func (s *QueueStore) claimMO(ctx context.Context, claims []model.MOClaim, minAge
 			var seg, rowID int64
 			if err := rows.Scan(&m.ID, &m.VendorID, &m.AccountID, &m.RouteID, &m.Sender, &m.Destination,
 				&m.Body, &m.Encoding, &seg, &m.MCC, &m.MNC, &m.Attempts, &m.CreatedAt, &m.QueueOwner,
-				&m.CompanyID, &priced, &rowID); err != nil {
+				&m.CompanyID, &priced, &rowID, &m.MsgType); err != nil {
 				return err
 			}
+			m.MsgType = strings.TrimSpace(m.MsgType)
 			rowIDs = append(rowIDs, rowID)
 			m.ID = strings.TrimRight(m.ID, " ")
 			m.Segments = int(seg)

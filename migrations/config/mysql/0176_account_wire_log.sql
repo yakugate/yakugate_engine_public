@@ -1,0 +1,14 @@
+-- An account keeps its wire log (Saleem, 12 Nov 2026: "i need to see pdu of
+-- an sms on smpp and request/response on http for both incoming and outgoing
+-- and also dlrs, also in rejected … setting for it in accounts and vendors …
+-- default is off"). The twin of migrations/config/mssql/0176_account_wire_log.sql.
+--
+-- 1 = every SMPP PDU and HTTP exchange between this account's client and us
+-- is kept in wire_<company>_<day> (hot/0084): its submits and our answers,
+-- its refused submits, the receipts and MO we give it and its answers.
+-- 0 (the default) = none. Operators only, at both doors. The vendor side is
+-- the vendor's own switch (config/0177).
+--
+-- A NOT NULL column with a default at the end: MySQL 8 adds it in place
+-- (INSTANT), no table copy.
+ALTER TABLE sms_service_config ADD COLUMN wire_log TINYINT(1) NOT NULL DEFAULT 0;

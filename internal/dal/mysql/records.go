@@ -153,5 +153,48 @@ func closeOpen(ctx context.Context, x dbtx, msgIDs ...string) error {
 type messageOf struct {
 	found, rejected bool
 	account, vendor int64
-	row             mtRow
+	// sender is the message's sender (its first 20 characters), counted
+	// with its receipts in summary_dlr (hot/0085): the MT row's, else the
+	// refusal's.
+	sender string
+	// msgType is the message's transaction type as its row keeps it
+	// (hot/0086): its receipts are counted under it in summary_dlr.
+	msgType string
+	// bulk is the message's bulk campaign as its row keeps it (hot/0088):
+	// its receipts are counted under it in summary_dlr.
+	bulk int64
+	// mcc, mnc are the message's network as its row keeps it (hot/0094,
+	// 25 Nov 2026): its receipts are counted under it in summary_dlr.
+	mcc, mnc string
+	row      mtRow
+}
+
+// messageOfRow is what a receipt needs of a message whose MT row was read.
+func messageOfRow(r mtRow) messageOf {
+	return messageOf{found: true, account: r.key.account, vendor: r.key.vendor, sender: r.key.sender,
+		msgType: r.key.msgType, bulk: r.key.bulk, mcc: r.key.mcc, mnc: r.key.mnc, row: r}
+}
+
+// refusedSQL reads what a receipt needs of a refusal at submission: its
+// account, vendor, sender, transaction type ("" with typed false: a day
+// table made before hot/0086), bulk campaign (0 with bulked false: one
+// made before hot/0088) and network (hot/0094; every rejects_ day has it).
+func refusedSQL(table string, typed, bulked bool) string {
+	return "SELECT COALESCE(account_id,0), COALESCE(vendor_id,0), LEFT(COALESCE(sender_id,''),20), " +
+		typeCol("msg_type", typed) + ", " + bulkCol("bulk_id", bulked) + ", COALESCE(mcc,''), COALESCE(mnc,'') FROM " + table + " WHERE msg_id=?"
+}
+
+// readRefusal reads a refusal's row for a receipt (refusedSQL), in x. It
+// answers what QueryRow does (sql.ErrNoRows: none).
+func readRefusal(ctx context.Context, x dbtx, table, msgID string) (messageOf, error) {
+	var m messageOf
+	typed, bulked := true, true
+	read := func() error {
+		return x.QueryRowContext(ctx, refusedSQL(table, typed, bulked), msgID).Scan(&m.account, &m.vendor, &m.sender, &m.msgType, &m.bulk, &m.mcc, &m.mnc)
+	}
+	err := read()
+	for try := 0; try < 2 && dropMissingCol(err, &typed, &bulked); try++ {
+		err = read()
+	}
+	return m, err
 }

@@ -5,7 +5,7 @@ package billingstore
 //
 // A record is filed by its CUSTOMER company and its day:
 // <kind>_<company>_<YYYYMMDD>, kind one of mt, sub, dlr, dlr_sub, mo, mo_sub,
-// mo_out, hlr, rejects, orphans. Company 0 holds what has no customer company (refusals
+// mo_out, hlr, rejects, orphans, wire. Company 0 holds what has no customer company (refusals
 // before login, every orphan). The day of an mt, sub, dlr, mo or mo_out row is
 // its message id's UTC day (a ULID carries its time): a receipt, a vendor's
 // answer and an MO's outcome are filed with their message. Retention reads the
@@ -40,24 +40,33 @@ const (
 	// by their message's day. mo_out is no longer written (its days are read).
 	KindMOSub  = "mo_sub"
 	KindDLRSub = "dlr_sub"
+	// KindWire is the wire log: every SMPP PDU and HTTP exchange of a
+	// message whose account or vendor keeps one (hot/0084, Saleem 12 Nov
+	// 2026), filed by its message's day.
+	KindWire = "wire"
+	// KindDoorRejects is every call a vendor's door (dlr, mo, pull) refused
+	// before it was read (hot/0093, Saleem 24 Nov 2026), company 0, filed by
+	// the day it came.
+	KindDoorRejects = "door_rejects"
 )
 
 // Kinds lists every kind, in the order a reader lists them.
-var Kinds = []string{KindMT, KindSub, KindDLR, KindMO, KindMOOut, KindHLR, KindRejects, KindOrphans, KindMOSub, KindDLRSub}
+var Kinds = []string{KindMT, KindSub, KindDLR, KindMO, KindMOOut, KindHLR, KindRejects, KindOrphans, KindMOSub, KindDLRSub, KindWire, KindDoorRejects}
 
 // Templates names the template each kind is made from (hot/0066):
 // tpl_day_<kind>, so no LIKE pattern of a family matches its template.
 var Templates = map[string]string{
 	KindMT: "tpl_day_mt", KindSub: "tpl_day_sub", KindDLR: "tpl_day_dlr", KindMO: "tpl_day_mo",
 	KindMOOut: "tpl_day_mo_out", KindHLR: "tpl_day_hlr", KindRejects: "tpl_day_rejects", KindOrphans: "tpl_day_orphans",
-	KindMOSub: "tpl_day_mo_sub", KindDLRSub: "tpl_day_dlr_sub",
+	KindMOSub: "tpl_day_mo_sub", KindDLRSub: "tpl_day_dlr_sub", KindWire: "tpl_day_wire",
+	KindDoorRejects: "tpl_day_door_rejects",
 }
 
 // RecordTableRe matches a log table's name: kind, company, year, month, day.
 // mo_out and mo_sub come before mo, dlr_sub before dlr, so mo_out_5_20261027
 // is never read as kind mo (a company is digits only, so the order is also
 // what keeps the names apart).
-var RecordTableRe = regexp.MustCompile(`^(mt|sub|dlr_sub|dlr|mo_out|mo_sub|mo|hlr|rejects|orphans)_(\d{1,19})_(\d{4})(\d{2})(\d{2})$`)
+var RecordTableRe = regexp.MustCompile(`^(door_rejects|mt|sub|dlr_sub|dlr|mo_out|mo_sub|mo|hlr|rejects|orphans|wire)_(\d{1,19})_(\d{4})(\d{2})(\d{2})$`)
 
 // dayLayout is how a day is written in a table's name.
 const dayLayout = "20060102"

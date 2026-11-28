@@ -67,11 +67,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yakugate/yakugate/internal/blockhist"
 	"github.com/yakugate/yakugate/internal/callbackmap"
 
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/yakugate/yakugate/internal/auth"
+	"github.com/yakugate/yakugate/internal/lockout"
 	"github.com/yakugate/yakugate/internal/refdata"
 	"github.com/yakugate/yakugate/internal/seclog"
 	"github.com/yakugate/yakugate/internal/webhookauth"
@@ -81,6 +83,10 @@ import (
 const (
 	KindDLR = "dlr"
 	KindMO  = "mo"
+	// KindPull is a pull vendor's door (config/0200, 23 Nov 2026): the
+	// vendor fetches its messages there, on the pull-vendor role. Not in
+	// Kinds(): no legacy door is made for it.
+	KindPull = "pull"
 )
 
 // Kinds lists them, for the Admin API, the portal and the console.
@@ -140,11 +146,21 @@ type Endpoint struct {
 	// callback to it is for whichever of that dialect's doors its credentials
 	// name (Guard.Identify).
 	DialectURL string
+	// Pull is a pull door's dialect as stored (kind 'pull', config/0200):
+	// its request_format, request_wrapper, request_map and response_map,
+	// read by internal/pulldialect in the pull-vendor role.
+	Pull PullDialect
+
 	// PathNote says, for the log, why a stored path of this door is not used
 	// (its own path or its dialect's URL does not read), or that another door
 	// on its dialect's URL has the same token or username. The door's
 	// reading is not touched by it (MappingErr is that).
 	PathNote string
+}
+
+// PullDialect is a pull door's dialect columns as stored; all "" = none.
+type PullDialect struct {
+	Format, Wrapper, RequestMap, ResponseMap string
 }
 
 // Exists reports whether this is a door someone set up: a row of its own, or
@@ -180,12 +196,15 @@ type Result struct {
 	// Identity is what was tried, safe to write down (seclog.SafeIdentity
 	// applied), for the security event and the log line.
 	Identity string
+	// Code is why, as a reason code of door_rejects (24 Nov 2026; the
+	// dal.Door* names, kept as text here so this package needs no store).
+	Code string
 }
 
 func ok() Result { return Result{OK: true} }
 
-func refuse(status int, reason string) Result {
-	return Result{Status: status, Reason: reason}
+func refuse(status int, code, reason string) Result {
+	return Result{Status: status, Code: code, Reason: reason}
 }
 
 // Locker is the brute-force ladder — satisfied by lockout.Ladder and
@@ -283,7 +302,7 @@ func (g *Guard) Check(r *http.Request, body []byte, e Endpoint, urlToken string)
 		if locked, retry := g.ipLock.Locked("ip:" + ip); locked {
 			g.event(seclog.EventIPThrottled, e, ip, door, "address is throttled for repeated inbound failures", retry, 0)
 			return Result{Status: http.StatusTooManyRequests, Reason: "address throttled",
-				RetryAfter: secs(retry), Identity: door}
+				RetryAfter: secs(retry), Identity: door, Code: "IP_THROTTLED"}
 		}
 	}
 	// 2. Spray: one address trying many different doors.
@@ -291,7 +310,7 @@ func (g *Guard) Check(r *http.Request, body []byte, e Endpoint, urlToken string)
 		if locked, retry := g.spray.Locked(ip); locked {
 			g.event(seclog.EventSprayBlocked, e, ip, door, "address is blocked for probing many vendors", retry, 0)
 			return Result{Status: http.StatusTooManyRequests, Reason: "address blocked",
-				RetryAfter: secs(retry), Identity: door}
+				RetryAfter: secs(retry), Identity: door, Code: "SPRAY_BLOCKED"}
 		}
 	}
 	// 3. The door's own ladder.
@@ -299,21 +318,23 @@ func (g *Guard) Check(r *http.Request, body []byte, e Endpoint, urlToken string)
 		if locked, retry := g.lock.Locked(door); locked {
 			g.event(seclog.EventAuthLocked, e, ip, door, "this inbound endpoint is locked after repeated failures", retry, 0)
 			return Result{Status: http.StatusTooManyRequests, Reason: "endpoint locked",
-				RetryAfter: secs(retry), Identity: door}
+				RetryAfter: secs(retry), Identity: door, Code: "DOOR_LOCKED"}
 		}
 	}
 	if e.Disabled {
 		// Not a credential failure: nothing to lock, nothing to learn from.
-		return refuse(http.StatusForbidden, "this inbound endpoint is switched off")
+		return refuse(http.StatusForbidden, "DOOR_OFF", "this inbound endpoint is switched off")
 	}
 	if !e.Configured() {
-		return refuse(http.StatusForbidden,
+		return refuse(http.StatusForbidden, "NOT_CONFIGURED",
 			"vendor has no inbound security configured — set a token, password, JWT or IP allow-list on this endpoint")
 	}
 	// 4. IP allow-list: a condition, not an alternative.
 	if len(e.AllowedIPs) > 0 && !webhookauth.IPAllowed(ip, e.AllowedIPs) {
 		g.event(seclog.EventIPNotAllowed, e, ip, door, "source address is not in this endpoint's allow-list", 0, 0)
-		return g.fail(e, ip, door, "source address "+ip+" is not in the allow-list")
+		r := g.fail(e, ip, door, "source address "+ip+" is not in the allow-list")
+		r.Code = "IP_NOT_ALLOWED"
+		return r
 	}
 	// 5. Credentials — alternatives, as for an account.
 	if e.HasCredential() {
@@ -332,7 +353,7 @@ func (g *Guard) Check(r *http.Request, body []byte, e Endpoint, urlToken string)
 	if g.grant != nil && e.MaxThroughput > 0 {
 		if g.grant.Grant("inrate:"+e.VendorCID+":"+e.Kind, e.MaxThroughput, 1) < 1 {
 			return Result{Status: http.StatusTooManyRequests,
-				Reason: "over this endpoint's callbacks-per-second limit", RetryAfter: 1, Identity: door}
+				Reason: "over this endpoint's callbacks-per-second limit", RetryAfter: 1, Identity: door, Code: "RATE_LIMITED"}
 		}
 	}
 	if g.lock != nil {
@@ -346,11 +367,17 @@ func (g *Guard) Check(r *http.Request, body []byte, e Endpoint, urlToken string)
 func (g *Guard) fail(e Endpoint, ip, door, reason string) Result {
 	rung := 0
 	var retry time.Duration
+	// The login block history (12 Nov 2026): each block this failure starts.
+	at := blockhist.Context{Address: ip, Door: e.Kind, Vendor: e.VendorCID}
+	blockhist.Failed(ip, door)
 	if g.lock != nil {
-		_, retry, rung = g.lock.Fail(door)
+		var locked bool
+		locked, retry, rung = g.lock.Fail(door)
+		blockhist.Trip(door, locked, retry, rung, lockout.Shares(g.lock), at)
 	}
 	if g.spray != nil {
-		g.spray.Observe(ip, door)
+		tripped, sRetry, sLevel := g.spray.Observe(ip, door)
+		blockhist.Trip(ip, tripped, sRetry, sLevel, lockout.Shares(g.spray), at)
 	}
 	g.event(seclog.EventAuthFail, e, ip, door, reason, retry, rung)
 	if rung >= 3 {
@@ -358,7 +385,7 @@ func (g *Guard) fail(e Endpoint, ip, door, reason string) Result {
 	}
 	// Always the same answer, whatever failed: naming the check that refused
 	// tells a guesser which one to work on next.
-	return Result{Status: http.StatusForbidden, Reason: reason, Identity: door}
+	return Result{Status: http.StatusForbidden, Reason: reason, Identity: door, Code: "AUTH_FAILED"}
 }
 
 func (g *Guard) event(typ string, e Endpoint, ip, door, reason string, retry time.Duration, rung int) {
@@ -368,6 +395,10 @@ func (g *Guard) event(typ string, e Endpoint, ip, door, reason string, retry tim
 	g.report(seclog.Event{Type: typ, Identity: door, IP: ip, Reason: reason,
 		Rung: rung, RetryAfter: retry})
 }
+
+// ClientIP is the caller's address as the guard judges it (a refused call's
+// row says the same address the check saw).
+func (g *Guard) ClientIP(r *http.Request) string { return g.clientIP(r) }
 
 func (g *Guard) clientIP(r *http.Request) string {
 	if g.ip != nil {

@@ -6,12 +6,13 @@
 // dev box), with nothing seeded:
 //
 //	yakugate --config gen.config migrate          # YAKU_AUTO_SEED unset
-//	cd p13-backend && DATABASE_HOST=… DATABASE_NAME=<config db> JWT_SECRET=x npm run migrate
+//	cd <portal repo>/p13-backend && DATABASE_HOST=… DATABASE_NAME=<config db> JWT_SECRET=x npm run migrate
 //
 // then, from the repository root:
 //
 //	go run ./scripts/mssql/genbase -mysql 'root:pw@tcp(127.0.0.1:15506)/' \
-//	    -db config=g_config,queue=g_queue,hot=g_hot,hlr=g_hlr
+//	    -db config=g_config,queue=g_queue,hot=g_hot,hlr=g_hlr \
+//	    -admin ../yakugate_portal_private/p13-backend/migrations
 //
 // Each base records the MySQL migration it equals (and, for config, the
 // Admin API's). A migration added after that is written for both databases;
@@ -38,6 +39,7 @@ func main() {
 	server := flag.String("mysql", "", "MySQL server DSN without a database, e.g. root:pw@tcp(127.0.0.1:3306)/")
 	dbs := flag.String("db", "config=yakugate_config,queue=yakugate_queue,hot=yakugate_hot,hlr=yakugate_hlr", "store=database pairs to read")
 	root := flag.String("root", ".", "the repository root")
+	admin := flag.String("admin", "", "the Admin API's migrations folder (p13-backend/migrations in the portal repo); needed for the config store")
 	flag.Parse()
 	if *server == "" {
 		fmt.Fprintln(os.Stderr, "genbase: -mysql is required")
@@ -51,14 +53,14 @@ func main() {
 			fmt.Fprintf(os.Stderr, "genbase: %q is not store=database\n", pair)
 			os.Exit(2)
 		}
-		if err := one(ctx, *root, *server, store, name); err != nil {
+		if err := one(ctx, *root, *admin, *server, store, name); err != nil {
 			fmt.Fprintf(os.Stderr, "genbase: %s: %v\n", store, err)
 			os.Exit(1)
 		}
 	}
 }
 
-func one(ctx context.Context, root, server, store, database string) error {
+func one(ctx context.Context, root, admin, server, store, database string) error {
 	db, err := sql.Open("mysql", server+database+"?parseTime=false")
 	if err != nil {
 		return err
@@ -74,7 +76,10 @@ func one(ctx context.Context, root, server, store, database string) error {
 	}
 	o := schemagen.Options{Store: store, MySQLHead: head, Skip: map[string]bool{"schema_migrations": true}}
 	if store == "config" {
-		if o.AdminHead, err = lastFile(filepath.Join(root, "p13-backend", "migrations")); err != nil {
+		if admin == "" {
+			return fmt.Errorf("config: name the Admin API's migrations folder with -admin (it is in the portal repo since 17 Nov 2026)")
+		}
+		if o.AdminHead, err = lastFile(admin); err != nil {
 			return err
 		}
 	}

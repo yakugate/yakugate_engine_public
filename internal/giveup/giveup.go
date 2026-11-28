@@ -17,15 +17,24 @@
 //
 // A record that cannot be written puts the message back on its queue for a
 // little later, so nothing is lost while the record store is away.
+//
+// How many tries a message has, and how long it waits between them, is its
+// routing rule's (Saleem, 16 Nov 2026: "there should not be any max attempts
+// for messages with vendor, rule always"; model.Retry): each try that
+// failed is a round (SendRound), and the message is written off when its
+// rule's retries are used up. The vendors' max_attempts and
+// YAKU_MAX_ATTEMPTS no longer cap a message.
 package giveup
 
 import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/yakugate/yakugate/internal/billing"
+	"github.com/yakugate/yakugate/internal/dal"
 	dlrsvc "github.com/yakugate/yakugate/internal/dlr"
 	"github.com/yakugate/yakugate/internal/model"
 	"github.com/yakugate/yakugate/internal/receiptpolicy"
@@ -45,7 +54,69 @@ type Deps struct {
 	Bill     *billing.Moments                           // nil = nothing is booked
 	Policies *receiptpolicy.Cache                       // nil = the standard words
 	Requeue  func(context.Context, model.Message) error // the message's queue (Enqueue)
+	Retries  *Retries                                   // each rule's retries; nil = the gateway's default
 	Logf     func(string, ...any)
+}
+
+// Retries is every routing rule's retries, kept by a vendor role and read
+// again with its vendors (the role holds no routing data otherwise). A
+// message's are its rule's (Message.RouteID); a rule not known here, or a
+// message with none, has the gateway's default (model.DefaultRetry).
+type Retries struct {
+	mu      sync.RWMutex
+	byRoute map[int64]model.Retry
+}
+
+// RetrySource reads every rule's retries (dal.VendorSendSettings).
+type RetrySource interface {
+	RouteRetries(ctx context.Context) ([]dal.RouteRetryRow, error)
+}
+
+// Load reads every rule's retries. A read that fails keeps what was read
+// last; a rule whose retries do not validate has the default, logged.
+func (r *Retries) Load(ctx context.Context, src RetrySource, logf func(string, ...any)) error {
+	if r == nil || src == nil {
+		return nil
+	}
+	rows, err := src.RouteRetries(ctx)
+	if err != nil {
+		return err
+	}
+	by := make(map[int64]model.Retry, len(rows))
+	for _, row := range rows {
+		rt, verr := model.RuleRetry(row.Rounds.IntPtr(), row.FirstSec.IntPtr(), row.Backoff.Ptr(), row.MaxWaitSec.IntPtr())
+		if verr != nil && logf != nil {
+			logf("route %d: %v — its messages have the gateway's default retries", row.RouteID, verr)
+		}
+		by[row.RouteID] = rt
+	}
+	r.mu.Lock()
+	r.byRoute = by
+	r.mu.Unlock()
+	return nil
+}
+
+// Set gives one rule's retries (tests, and a role told of a rule directly).
+func (r *Retries) Set(routeID int64, rt model.Retry) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.byRoute == nil {
+		r.byRoute = map[int64]model.Retry{}
+	}
+	r.byRoute[routeID] = rt
+}
+
+// For is message m's retries: its rule's, else the gateway's default.
+func (r *Retries) For(m model.Message) model.Retry {
+	if r == nil {
+		return model.DefaultRetry
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if rt, ok := r.byRoute[m.RouteID]; ok {
+		return rt
+	}
+	return model.DefaultRetry
 }
 
 // writeAgainAfter is how long a message whose refusal could not be written
@@ -53,14 +124,16 @@ type Deps struct {
 const writeAgainAfter = 30 * time.Second
 
 // Sort splits messages just taken: those to send, those past their validity
-// and those whose tries ran out (attempt at or over maxAttempts; 0 = no cap).
-// Past its validity wins over out of tries.
-func Sort(ms []model.Message, now time.Time, maxAttempts int) (send, expired, exhausted []model.Message) {
+// and those whose tries ran out (more rounds failed than its rule allows
+// retries: its rule was given fewer while it waited — Again writes off the
+// others before they are put back). Past its validity wins over out of tries.
+func Sort(ms []model.Message, now time.Time, retries *Retries) (send, expired, exhausted []model.Message) {
 	for _, m := range ms {
+		m = OldTries(m)
 		switch {
 		case !m.ValidUntil.IsZero() && m.ValidUntil.Before(now):
 			expired = append(expired, m)
-		case maxAttempts > 0 && m.Attempts >= maxAttempts:
+		case m.SendRound > retries.For(m).Rounds:
 			exhausted = append(exhausted, m)
 		default:
 			send = append(send, m)
@@ -82,11 +155,22 @@ func (d Deps) Expired(ctx context.Context, m model.Message) {
 	d.refuse(ctx, m, receiptpolicy.CodeValidityExpired, "expired")
 }
 
-// Exhausted refuses a message whose tries ran out.
+// Exhausted refuses a message taken whose tries ran out (Sort): it was put
+// back after its last try, counted (Attempts), so its record names that try.
 func (d Deps) Exhausted(ctx context.Context, m model.Message) {
+	if m.Attempts > 0 {
+		m.Attempts--
+	}
+	d.writtenOff(ctx, m)
+}
+
+// writtenOff refuses a message whose try just made (model.TryOf) was its
+// last: its rule allows no more retries.
+func (d Deps) writtenOff(ctx context.Context, m model.Message) {
+	rt := d.Retries.For(m)
 	m.Status = model.StatusFailed
 	m.ErrorCode = receiptpolicy.CodeMaxAttempts
-	m.ErrorText = fmt.Sprintf("written off after %d send attempt(s): the most this message may have", m.Attempts)
+	m.ErrorText = fmt.Sprintf("written off after %d try(s): its routing rule allows %d retr%s", model.TryOf(m), rt.Rounds, map[bool]string{true: "y", false: "ies"}[rt.Rounds == 1])
 	d.refuse(ctx, m, receiptpolicy.CodeMaxAttempts, "failed")
 }
 
@@ -116,7 +200,7 @@ func (d Deps) refuse(ctx context.Context, m model.Message, code, verdict string)
 		d.Bill.GiveBackRefused(ctx, m)
 	}
 	vendorquality.Note(m.VendorID, m.MCC, m.MNC, verdict)
-	d.logf("refused msg=%s at the take: %s (attempts=%d)", m.ID, code, m.Attempts)
+	d.logf("refused msg=%s: %s (try %d)", m.ID, code, model.TryOf(m))
 	if d.Push == nil || !ans.Wanted(m, d.levels(m.AccountID)) {
 		return
 	}
@@ -155,28 +239,49 @@ func ExpiredText(m model.Message) string {
 	return "its validity ended at " + m.ValidUntil.UTC().Format("2006-01-02 15:04:05") + " UTC, before it could be sent"
 }
 
-// Again counts one more try of a message its vendor did not take now (a "try
-// again" answer, a call that failed, a submit never answered) and puts it
-// back on its queue after its gap — or refuses it when its tries are used up
-// (maxAttempts; 0 = no cap). A take leaves no lease (issue 22), so this is
-// the only way such a message is sent again.
-func (d Deps) Again(ctx context.Context, m model.Message, maxAttempts int) {
+// Again is a try its vendor did not take (a "try again" answer, a call that
+// failed, a submit never answered, a bind lost before the answer): a round
+// failed. With retries left in its rule it is counted (Attempts, SendRound)
+// and put back on its queue for the rule's wait (Saleem, 16 Nov 2026: "rule
+// always"); with none it is written off (MAX_ATTEMPTS_REACHED). A take leaves
+// no lease (issue 22), so this is the only way such a message is sent again.
+func (d Deps) Again(ctx context.Context, m model.Message) {
 	ctx = context.WithoutCancel(ctx)
-	m.Attempts++
-	if maxAttempts > 0 && m.Attempts >= maxAttempts {
-		d.Exhausted(ctx, m)
+	m = OldTries(m)
+	rt := d.Retries.For(m)
+	if !rt.TriesLeft(m) {
+		d.writtenOff(ctx, m)
 		return
 	}
-	m.NextAttemptAt = time.Now().Add(RetryGap(m.Attempts))
+	m.Attempts++
+	m.SendRound++
+	m.NextAttemptAt = time.Now().Add(rt.Wait(m.SendRound))
 	d.put(ctx, m)
 }
 
 // HasTriesLeft says a message a vendor refused may be sent once more
 // (Saleem, 27 Oct 2026: "if it has retries then retry else fails it"): its
-// vendor has a cap (maxAttempts; 0 = none set, and a refusal is then final)
-// and this try was not its last.
-func HasTriesLeft(m model.Message, maxAttempts int) bool {
-	return maxAttempts > 0 && m.Attempts+1 < maxAttempts
+// rule allows more retries than the rounds it has already failed. A rule of
+// no retries makes a refusal final.
+func HasTriesLeft(m model.Message, retries *Retries) bool {
+	return retries.For(m).TriesLeft(OldTries(m))
+}
+
+// OldTries counts the tries a build before the rule's retries made as rounds
+// used (MIG2-F1, 24 Nov 2026). 1.2.1 counted a message's tries on one vendor
+// in Attempts only and left SendRound for the moves to another vendor, so a
+// message it queued for a retry came to 1.3.0 as "no round failed yet" and
+// got its rule's retries again (rule 15, 3 retries: 8 tries). Since 1.3.0 a
+// try again on the same vendor counts both (Again, the re-route inbox) and a
+// move to another vendor starts Attempts at 0, so Attempts is never above
+// SendRound; when it is, the message was put back by an older build, and
+// its tries there are rounds failed. Idempotent: once counted, Attempts is
+// no longer above SendRound.
+func OldTries(m model.Message) model.Message {
+	if m.Attempts > m.SendRound {
+		m.SendRound += m.Attempts
+	}
+	return m
 }
 
 // Later puts a message back on its queue for `after`, its attempt as it was:
@@ -198,22 +303,4 @@ func (d Deps) put(ctx context.Context, m model.Message) {
 	if err := d.Requeue(cctx, m); err != nil {
 		d.logf("LOST: %s could not be put back on its queue: %v", m.ID, err)
 	}
-}
-
-// RetryGap is how long a message waits after its try number `attempts`: 30 s
-// after the first, doubling, at most 30 minutes — the old lease's backoff
-// (D-027).
-func RetryGap(attempts int) time.Duration {
-	n := attempts - 1
-	if n < 0 {
-		n = 0
-	}
-	if n > 10 {
-		n = 10
-	}
-	d := 30 * time.Second << n
-	if d > 30*time.Minute {
-		d = 30 * time.Minute
-	}
-	return d
 }

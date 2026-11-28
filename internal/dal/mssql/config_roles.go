@@ -63,7 +63,8 @@ const (
 		WHERE transport='smpp' AND service_status='active' AND `
 	httpVendorsHead = `SELECT ` + wholeTable + ` id, cid, COALESCE(adapter_config,'{}'), COALESCE(deployments,''),
 		        COALESCE(down_after_sec,30), COALESCE(recheck_after_sec,60),
-		        COALESCE(own_intermediate_dlr,0), COALESCE(dlr_config,'{}') FROM vendors
+		        COALESCE(own_intermediate_dlr,0), COALESCE(dlr_config,'{}'),
+		        COALESCE(throttle_pause_sec,0), COALESCE(protocol_config,'{}') FROM vendors
 		 WHERE transport IN ('http','soap') AND service_status='active' AND `
 )
 
@@ -130,7 +131,8 @@ var (
 		        COALESCE(a.deployments,''),
 		        COALESCE(e.name,''), COALESCE(e.method,'POST'), COALESCE(e.headers,''), COALESCE(e.auth,''),
 		        COALESCE(e.body_template,''), COALESCE(e.tls,''), COALESCE(e.config,''),
-		        COALESCE(d.response_map,''), COALESCE(a.company_id,0), COALESCE(a.dlr_max_attempts,0)
+		        COALESCE(d.response_map,''), COALESCE(a.company_id,0), COALESCE(a.dlr_max_attempts,0),
+		        COALESCE(a.username,'')
 		 FROM sms_service_config a
 		 JOIN http_endpoints e ON e.id = a.dlr_webhook_id
 		 LEFT JOIN sms_service_dialects d ON d.id = a.dialect_id
@@ -154,11 +156,10 @@ var (
 		       COALESCE(body_template,''), COALESCE(tls,''), COALESCE(config,'')
 		  FROM http_endpoints WHERE id=? AND type IN ('dlr','mo')`)
 
-	// As on MySQL this names a table "accounts", which no schema has had
-	// since config/0006: the lookup answers "Invalid object name" (MySQL
-	// 1146) until it is pointed at sms_service_config.
+	// The account table is sms_service_config (it named "accounts", which no
+	// schema has had since config/0006: MIG-F7, 23 Nov 2026).
 	stAccountCompany = addTraffic("accounts.company",
-		"SELECT COALESCE(company_id,0) FROM accounts WHERE id = ?")
+		"SELECT COALESCE(company_id,0) FROM sms_service_config WHERE id = ?")
 	stDefaultSellCard = addTraffic("accounts.default_sell_card",
 		`SELECT COALESCE(default_mt_rate_card_id,0) FROM sms_service_config WHERE id=?`)
 
@@ -224,7 +225,8 @@ func (c *trafficRoleParts) HTTPVendors(ctx context.Context, dep string, each fun
 	defer rows.Close()
 	for rows.Next() {
 		var v dal.HTTPVendorRow
-		err := rows.Scan(&v.ID, &v.CID, &v.AdapterConfig, &v.Deployments, &v.DownAfterSec, &v.RecheckAfterSec, &v.OwnIntermediate, &v.DLRConfig)
+		err := rows.Scan(&v.ID, &v.CID, &v.AdapterConfig, &v.Deployments, &v.DownAfterSec, &v.RecheckAfterSec, &v.OwnIntermediate, &v.DLRConfig,
+			&v.ThrottlePauseSec, &v.ProtocolConfig)
 		each(v, err)
 	}
 	return nil
@@ -330,7 +332,8 @@ func (c *trafficRoleParts) DLRWebhooks(ctx context.Context, each func(dal.Webhoo
 	for rows.Next() {
 		var w dal.WebhookRow
 		err := rows.Scan(&w.ID, &w.AccountID, &w.URL, &w.Retry, &w.Channel, &w.BindAttempts, &w.RateLimit, &w.Concurrency, &w.TimeoutMS, &w.Deployments,
-			&w.Name, &w.Method, &w.Headers, &w.Auth, &w.BodyTemplate, &w.TLS, &w.Config, &w.ResponseMap, &w.CompanyID, &w.MaxAttempts)
+			&w.Name, &w.Method, &w.Headers, &w.Auth, &w.BodyTemplate, &w.TLS, &w.Config, &w.ResponseMap, &w.CompanyID, &w.MaxAttempts,
+			&w.Username)
 		each(w, err)
 	}
 	return nil

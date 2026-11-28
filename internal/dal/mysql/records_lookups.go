@@ -33,6 +33,29 @@ func quoteLookup(q string) (float64, string) {
 	return v.HLR.Charge, v.HLR.Currency
 }
 
+// lookupApart says the quote's lookup was logged, counted and charged on
+// its own before the message was sent (billing.Quote.LookupApart: a bulk
+// campaign's prepare): the message's record does neither again.
+func lookupApart(q string) bool {
+	if q == "" || !strings.Contains(q, `"la"`) {
+		return false
+	}
+	var v struct {
+		Apart bool `json:"la"`
+	}
+	return json.Unmarshal([]byte(q), &v) == nil && v.Apart
+}
+
+// lookupRowRates is the rate id, the conversion and the base rate of a lookup
+// that carries its price (LookupRow.Quote); NULLs when it carries none.
+func lookupRowRates(r LookupRow) (rate, fx, base any) {
+	q, ok := billing.ParseQuote(r.Quote)
+	if !ok || q.HLR == nil || q.HLR.Charge <= 0 {
+		return nil, nil, nil
+	}
+	return nz(billing.RateIDOf(q.HLR.Detail, "sell")), nsFx(q.HLR.FX), nsFx(q.HLR.B)
+}
+
 // hlrLogged is Saleem's rule for the lookup log (2026-10-14): every lookup an
 // HLR provider answered is logged; one answered from our own data only when
 // it was charged.
@@ -42,6 +65,9 @@ func quoteLookup(q string) (float64, string) {
 func refusedLookupLogged(source string) bool { return source == "dip" || source == "dip_miss" }
 
 func hlrLogged(source, quote string) bool {
+	if lookupApart(quote) {
+		return false // logged when the campaign was prepared
+	}
 	switch source {
 	case "dip", "dip_miss":
 		return true

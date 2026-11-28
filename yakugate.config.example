@@ -43,12 +43,10 @@
 #
 # SQL Server 2022 instead of MySQL: write every DSN in this group as
 #   sqlserver://USER:PASSWORD@HOST:1433?database=yakugate_queue
-# (a # in the password is written %23). A store whose DSN is written so is
-# on SQL Server; the type lines below need not be set. All the databases of
-# one install are of ONE type: MySQL settings with records on SQL Server are
-# refused at start. Redis is not a database here and goes with either.
-# This build does not run on SQL Server yet: a role started on it is
-# refused and names what it cannot serve.
+# (a # in the password is written %23). The gateway reads which database it
+# is from the DSN: no setting names MySQL or SQL Server. All the databases of
+# one install are of ONE type: settings on MySQL with records on SQL Server
+# are refused at start. Redis is not a database here and goes with either.
 
 # The queue database: outgoing messages, incoming messages, receipts waiting for clients.
 YAKU_QUEUE_DSN=root:yourpassword@tcp(127.0.0.1:3306)/yakugate_queue?parseTime=true
@@ -65,17 +63,27 @@ YAKU_COLD_DSN=root:yourpassword@tcp(127.0.0.1:3306)/yakugate_cold?parseTime=true
 # A database of their own for HLR data and vendor sessions. Unset = they live in the queue database.
 # YAKU_HLR_DSN=
 
-# Where the queues run: mysql, mssql (SQL Server), or redis (Redis only, no copy in a database; needs the Redis lines below).
-# YAKU_QUEUE_BACKEND=mysql
+# The campaign database: bulk campaigns' uploaded, prepared and dropped rows. Any server, of the same type as the others. Unset = campaigns are off on this gateway.
+# YAKU_CAMPAIGN_DSN=
 
-# The settings database's type: mysql or mssql. Unset = from its DSN.
-# YAKU_CONFIG_BACKEND=mysql
+# The store lines below say sqldatabase: the SQL database of its DSN above,
+# MySQL or SQL Server. sqldatabase is the default, so they need not be set.
+# (The old words mysql and mssql are still read, so an older file works.)
 
-# The record database's type: mysql or mssql. Unset = from its DSN.
-# YAKU_HOT_BACKEND=mysql
+# Where the queues run: sqldatabase, or redis (Redis only, no copy in a database; needs the Redis lines below).
+# YAKU_QUEUE_BACKEND=sqldatabase
 
-# The HLR database's type, when YAKU_HLR_DSN is set: mysql or mssql. Unset = from its DSN.
-# YAKU_HLR_BACKEND=
+# The settings database.
+# YAKU_CONFIG_BACKEND=sqldatabase
+
+# The record database.
+# YAKU_HOT_BACKEND=sqldatabase
+
+# The HLR database, when YAKU_HLR_DSN is set.
+# YAKU_HLR_BACKEND=sqldatabase
+
+# The campaign database, when YAKU_CAMPAIGN_DSN is set.
+# YAKU_CAMPAIGN_BACKEND=sqldatabase
 
 # Create and upgrade the databases at start.
 # YAKU_AUTO_MIGRATE=true
@@ -113,6 +121,9 @@ YAKU_COLD_DSN=root:yourpassword@tcp(127.0.0.1:3306)/yakugate_cold?parseTime=true
 
 # Read DSN of the HLR database, when YAKU_HLR_DSN is set: HLR lookups.
 # YAKU_HLR_READ_DSN=
+
+# Read DSN of the campaign database, when YAKU_CAMPAIGN_DSN is set: campaign progress and previews.
+# YAKU_CAMPAIGN_READ_DSN=
 
 
 # --- Redis (optional) ---
@@ -193,16 +204,44 @@ YAKU_COLD_DSN=root:yourpassword@tcp(127.0.0.1:3306)/yakugate_cold?parseTime=true
 
 # --- Where long-message parts wait ---
 # The parts of a long message wait until they are all in, then go on as one
-# message. mysql: the queue database. redis: the main Redis, shared by every
-# gateway, so the gateway that gets the last part joins it. memory: this
-# process's own memory, shared by its sessions; lost if it restarts.
-# Unset: redis when a Redis is set, else mysql.
+# message. sqldatabase: the queue database, MySQL or SQL Server, whichever
+# this install uses (the old word mysql is still read the same way). redis:
+# the main Redis, shared by every gateway, so the gateway that gets the last
+# part joins it. memory: this process's own memory, shared by its sessions;
+# lost if it restarts. Unset: redis when a Redis is set, else sqldatabase.
 
-# A client's long message over SMPP (smpp-server): mysql, redis or memory.
+# A client's long message over SMPP (smpp-server): sqldatabase, redis or memory.
 # YAKU_CONCAT_MT_STORE=
 
-# A vendor's long incoming message (smpp-vendor): mysql, redis or memory.
+# A vendor's long incoming message (smpp-vendor): sqldatabase, redis or memory.
 # YAKU_CONCAT_MO_STORE=
+
+# Seconds a client's long message waits for all its parts; then it is
+# recorded expired and dropped (smpp-server).
+# YAKU_CONCAT_MT_TIMEOUT_SEC=60
+
+# Seconds a vendor's long incoming message waits for all its parts; then it
+# is recorded expired and dropped (smpp-vendor).
+# YAKU_CONCAT_MO_TIMEOUT_SEC=60
+
+# --- A vendor's refused parts of a long message (smpp-vendor) ---
+# Some parts taken and the rest refused with a code that may be tried again:
+# only the refused parts are sent again, after this many seconds.
+# YAKU_SMPP_PART_RESEND_SEC=3
+
+# Most times one refused part is sent again alone. Then (or at once when 0)
+# the whole message is tried again with the vendor's own tries and waits, as
+# any message. A message with no tries left sends no part again: it is refused.
+# YAKU_SMPP_PART_RESEND_MAX=3
+
+# Where those parts are kept while they wait. memory: the session's memory
+# only; a session that ends hands them to another live session of the vendor
+# in this process, else the whole message goes back on its queue; a process
+# that dies loses them (the vendor's own copy of the parts it took stays).
+# redis (the main Redis) or sqldatabase (the queue database): kept there as
+# well, so when a gateway stops or dies a session of the same vendor, on any
+# gateway, takes them and sends the missing parts. Unset: memory.
+# YAKU_SMPP_PART_RESEND_STORE=memory
 
 
 # --- Queue checks ---
@@ -215,6 +254,12 @@ YAKU_COLD_DSN=root:yourpassword@tcp(127.0.0.1:3306)/yakugate_cold?parseTime=true
 
 # The most messages one check takes; the vendor's rate and window still apply.
 # YAKU_QUEUE_MT_PER_INTERVAL=2000
+
+# on: an SMPP vendor session sends its next batch only once every submit_sm
+# of the last one is answered or timed out. off: a check sends whatever the
+# window has free, while the last batch still waits for its answers. For the
+# vendors that do not say; a vendor's own "Wait for answers" (yes / no) wins.
+# YAKU_SMPP_WAIT_ANSWERS=off
 
 # Receipts waiting for a client (binds and webhooks): ms between checks.
 # YAKU_QUEUE_DLR_EVERY_MS=1000
@@ -343,7 +388,7 @@ YAKU_COLD_DSN=root:yourpassword@tcp(127.0.0.1:3306)/yakugate_cold?parseTime=true
 #    (billing was retired on 26 Oct 2026: a list that names it is told so.)
 # ============================================================================
 
-# Roles the whole gateway runs, comma list. Unset = all 14.
+# Roles the whole gateway runs, comma list. Unset = all 16.
 # YAKU_ROLES=
 
 # Local port that starts, stops and restarts roles. The console's Gateway menu uses it.
@@ -392,12 +437,6 @@ YAKU_ADMIN_KEY=
 
 # Loss check when no exchange rate is known: refuse the message, or accept it and say so in the log.
 # YAKU_LOSS_NO_RATE=refuse
-
-
-# --- Sending to vendors (smpp-vendor, http-vendor, retry) ---
-
-# Send tries per message before it fails.
-# YAKU_MAX_ATTEMPTS=5
 
 
 # ============================================================================
@@ -469,13 +508,17 @@ YAKU_ADMIN_KEY=
 
 # --- dlr and mo: receipts and incoming messages ---
 # The dlr role takes vendors' delivery receipts and sends them on to clients.
-# The mo role does the same for incoming messages.
+# The mo role does the same for incoming messages. The pull-vendor role is
+# where a pull vendor comes for its messages.
 
 # Port where vendors post delivery receipts (dlr).
 # YAKU_DLR_ADDR=:8090
 
 # Port where vendors post incoming messages (mo).
 # YAKU_MO_ADDR=:8091
+
+# Port where pull vendors fetch their messages (pull-vendor).
+# YAKU_PULL_ADDR=:8092
 
 # Tries to deliver a receipt or an incoming message to a customer's URL. 0 = no limit by count.
 # YAKU_PUSH_MAX_ATTEMPTS=30
@@ -520,9 +563,83 @@ YAKU_ADMIN_KEY=
 # Seconds between backups.
 # YAKU_BACKUP_INTERVAL_SEC=86400
 
+# --- daily backup to a backup server, and restore from the portal ---
+# At each day change (UTC) the day that just ended is sent to ONE backup
+# server: each company's day of records, in <base>/<company>/<YYYY-MM-DD>/,
+# with a MANIFEST.json sent last. An admin can restore a company's old days
+# from the portal; they come back as temporary tables for some hours.
+# Unset host = no daily backup and no restore.
+
+# sftp, ftps (TLS asked for on port 21) or ftp (plain: the password crosses the network; warned at every start).
+# YAKU_FTP_PROTOCOL=sftp
+
+# The backup server's name or address.
+# YAKU_FTP_HOST=
+
+# Its port: 22 for sftp, 21 for ftp and ftps when unset.
+# YAKU_FTP_PORT=
+
+# The login on the backup server.
+# YAKU_FTP_USER=
+
+# Its password (may be env://NAME or file:///path). With a key file: the key's pass phrase, if it has one.
+# YAKU_FTP_PASSWORD=
+
+# sftp: a private key file to log in with, instead of or beside the password.
+# YAKU_FTP_KEY_FILE=
+
+# The folder on the server the days go under (unset = the login's own folder).
+# YAKU_FTP_BASE=
+
+# sftp: the server's key, as `ssh-keyscan -p PORT HOST` prints it, or its SHA256: fingerprint. Needed for sftp; insecure-skip takes any key (warned at every start).
+# YAKU_FTP_HOST_KEY=
+
+# ftps: 1 = do not check the server's certificate (warned at every start). Leave it off.
+# YAKU_FTP_TLS_SKIP_VERIFY=
+
+# What is sent: dump (the rows as the backup writes them, bodies sealed), csv (readable files), or both. A restore needs dump.
+# YAKU_FTP_BACKUP_FORMAT=dump
+
+# Record kinds sent, comma-separated (mt, sub, dlr, mo, mo_out, mo_sub, dlr_sub, rejects, hlr, orphans, wire). Unset = all.
+# YAKU_FTP_BACKUP_KINDS=
+
+# Minutes after midnight UTC to wait for late writes before a day is sent.
+# YAKU_FTP_BACKUP_GRACE_MIN=30
+
+# Days back a day missed while the gateway was down, or one that failed, is still sent (oldest first).
+# YAKU_FTP_BACKUP_CATCHUP_DAYS=7
+
+# Hours a restore's tables are kept before they are dropped.
+# YAKU_RESTORE_KEEP_HOURS=24
+
+
+# --- bulk-prep and bulk-run: bulk campaigns (with YAKU_CAMPAIGN_DSN) ---
+
+# Most rows in one file of a campaign; the Admin API's BULK_MAX_FILE_ROWS must be the same.
+# YAKU_BULK_MAX_FILE_ROWS=1000000
+
+# Largest file of a campaign, in MB; the Admin API's BULK_MAX_FILE_MB must be the same.
+# YAKU_BULK_MAX_FILE_MB=100
+
 
 # --- abuse-monitor ---
 
 # What it judges from: counters (counts in Redis), records (the message tables), or compare (both, logged).
 # Unset: counters when Redis is set, records without Redis.
 # YAKU_ABUSE_SOURCE=
+
+# --- The product's name (branding) ---
+# What people see the gateway called: the console, the monitor screen, the
+# webhook tester's sample text. Unset = Yakugate. Another name drops
+# Yakugate's own web address, sales address and team line unless they are
+# set below; "none" leaves one out.
+# YAKU_PRODUCT_NAME=
+
+# The web address shown with the name.
+# YAKU_PRODUCT_WEBSITE=
+
+# The sales address the console shows.
+# YAKU_PRODUCT_CONTACT=
+
+# Who made it, in the console.
+# YAKU_PRODUCT_CREDIT=

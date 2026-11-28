@@ -96,11 +96,13 @@ var (
 	// lookup is an in-memory map read — this is called on the message hot
 	// path and must never become a query.
 	scoped = map[ScopeKind]map[string]Config{}
-	// masters holds each account's company master number (config/0141), by
-	// sanitized username, pushed in with the settings above. Every
-	// account-scoped line carries it, so a log file names the customer the
-	// way the operator's own books do.
-	masters = map[string]string{}
+	// masters holds the master number of each sender of each account
+	// (config/0181, Saleem 17 Nov 2026: a master number per sender, no
+	// longer per company), by sanitized username, then the sender exactly.
+	// Pushed in with the settings above. A line that names an account and
+	// one of its senders carries it, so a log file names the traffic the way
+	// the operator's own books do.
+	masters = map[string]map[string]string{}
 )
 
 // Configure points file logging at dir/role and sets the process-wide default
@@ -173,14 +175,21 @@ func SetScopeConfigs(kind ScopeKind, cfgs map[string]Config) {
 	mu.Unlock()
 }
 
-// SetAccountMasters replaces the master numbers of every account's company at
-// once (username -> number; an account whose company has none is left out).
-// Replaced wholesale, as SetScopeConfigs is, so a cleared number goes away.
-func SetAccountMasters(m map[string]string) {
-	norm := make(map[string]string, len(m))
-	for k, v := range m {
-		if v != "" {
-			norm[sanitize(k)] = v
+// SetSenderMasters replaces every master number at once (username ->
+// sender -> number; a sender with none is left out). Replaced wholesale, as
+// SetScopeConfigs is, so a cleared number goes away.
+func SetSenderMasters(m map[string]map[string]string) {
+	norm := make(map[string]map[string]string, len(m))
+	for acct, senders := range m {
+		for sender, v := range senders {
+			if v == "" || sender == "" {
+				continue
+			}
+			k := sanitize(acct)
+			if norm[k] == nil {
+				norm[k] = map[string]string{}
+			}
+			norm[k][sender] = v
 		}
 	}
 	mu.Lock()
@@ -188,14 +197,35 @@ func SetAccountMasters(m map[string]string) {
 	mu.Unlock()
 }
 
-// masterOf is the master number of an account's company, "" for none.
-func masterOf(username string) string {
+// senderFields are the fields a line names a sender in, in the order they
+// are tried: "sender", then "from" (the MT lines' sender), then "to" (an
+// incoming message's short code: its "from" is the handset). A destination
+// number never matches, for only an account's own senders are kept.
+var senderFields = []string{"sender", "from", "to"}
+
+// masterOf is the master number of the sender a line names for an account,
+// "" for none (no sender in the line, or a sender with no number).
+func masterOf(username string, f Fields) string {
+	if len(f) == 0 {
+		return ""
+	}
 	mu.RLock()
 	defer mu.RUnlock()
 	if len(masters) == 0 {
 		return ""
 	}
-	return masters[sanitize(username)]
+	senders := masters[sanitize(username)]
+	if len(senders) == 0 {
+		return ""
+	}
+	for _, k := range senderFields {
+		if v, ok := f[k].(string); ok && v != "" {
+			if m := senders[v]; m != "" {
+				return m
+			}
+		}
+	}
+	return ""
 }
 
 // Close releases the open files on shutdown.
@@ -332,15 +362,15 @@ func render(now time.Time, lv Level, component string, sc Scope, typ, msg string
 	switch sc.Kind {
 	case ScopeAccount:
 		put("account", sc.Name)
-		// The company's master number, when it has one (config/0141).
-		put("master_number", masterOf(sc.Name))
+		// The master number of the sender the line names (config/0181).
+		put("master_number", masterOf(sc.Name, f))
 	case ScopeVendor:
 		put("vendor", sc.Name)
 	case ScopeSystem:
 		// A system record ABOUT an account (the security log's system copy)
-		// names it in Fields; it carries the master number too.
+		// names it in Fields; with a sender, it carries the master number too.
 		if a, ok := f["account"].(string); ok && a != "" {
-			put("master_number", masterOf(a))
+			put("master_number", masterOf(a, f))
 		}
 	}
 	// requestId and messageId are the correlation keys (PO 2026-09-04:

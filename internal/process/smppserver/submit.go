@@ -23,13 +23,13 @@ func (p *Process) handleSubmit(ctx context.Context, s *session, pd *pdu.PDU) {
 		p.captureSubmitResp(logging.New(p.Name()), s.acctName(), seq, pdu.ESME_RINVBNDSTS, "", "submit on a bind that cannot send")
 		s.send(pdu.SubmitSMRespPDU(pdu.ESME_RINVBNDSTS, seq, ""))
 		body, _ := pdu.DecodeSubmitSM(pd.Body)
-		p.recordSubmitRefusal(s, body, "BIND_CANNOT_SEND", "a submit on a bind that cannot send (not bound, or bound as a receiver)")
+		p.recordSubmitRefusal(s, seq, body, "BIND_CANNOT_SEND", "a submit on a bind that cannot send (not bound, or bound as a receiver)")
 		return
 	}
 	body, err := pdu.DecodeSubmitSM(pd.Body)
 	if err != nil {
 		s.send(pdu.GenericNackPDU(pdu.ESME_RINVCMDLEN, seq))
-		p.recordSubmitRefusal(s, nil, "INVALID_PDU", "the submit_sm could not be read")
+		p.recordSubmitRefusal(s, seq, nil, "INVALID_PDU", "the submit_sm could not be read")
 		return
 	}
 	// TON/NPI address-plan check [SCOPE P2-TONNPI, PO 2026-07-27] — reverses
@@ -42,7 +42,7 @@ func (p *Process) handleSubmit(ctx context.Context, s *session, pd *pdu.PDU) {
 	if !validateAddressPlan(body) {
 		p.captureSubmitResp(logging.New(p.Name()), s.acctName(), seq, pdu.ESME_RINVDSTADR, "", "destination TON/NPI outside the accepted address plan")
 		s.send(pdu.SubmitSMRespPDU(pdu.ESME_RINVDSTADR, seq, ""))
-		p.recordSubmitRefusal(s, body, "INVALID_ADDRESS_PLAN", "destination TON/NPI outside the accepted address plan")
+		p.recordSubmitRefusal(s, seq, body, "INVALID_ADDRESS_PLAN", "destination TON/NPI outside the accepted address plan")
 		return
 	}
 	// 8-bit data (data_coding 2 or 4, or a GSM 8-bit class) is not text, and
@@ -53,7 +53,7 @@ func (p *Process) handleSubmit(ctx context.Context, s *session, pd *pdu.PDU) {
 	if pdu.IsBinaryCoding(body.DataCoding) {
 		p.captureSubmitResp(logging.New(p.Name()), s.acctName(), seq, pdu.ESME_RINVDCS, "", "8-bit data is not carried")
 		s.send(pdu.SubmitSMRespPDU(pdu.ESME_RINVDCS, seq, ""))
-		p.recordSubmitRefusal(s, body, "UNSUPPORTED_DATA_CODING",
+		p.recordSubmitRefusal(s, seq, body, "UNSUPPORTED_DATA_CODING",
 			fmt.Sprintf("data_coding 0x%02X is 8-bit data, not text; the gateway carries text", body.DataCoding))
 		return
 	}
@@ -69,7 +69,7 @@ func (p *Process) handleSubmit(ctx context.Context, s *session, pd *pdu.PDU) {
 			p.stats.Message(acct.Username, 1, false)
 			p.stats.RejectReason(reasonCode(rej.Reason))
 		}
-		p.recordReject(msg, acct, rej, s.ip)
+		p.wireRefused(s, seq, p.recordReject(msg, acct, rej, s.ip))
 		p.captureSubmitResp(logging.New(p.Name()), s.acctName(), seq, statusFor(rej.Reason), "", "account suspended, switched off or expired since it bound")
 		s.send(pdu.SubmitSMRespPDU(statusFor(rej.Reason), seq, ""))
 		return
@@ -128,7 +128,7 @@ func (p *Process) pipelineRespond(ctx context.Context, s *session, seq uint32, m
 			msg.AccountID = acct.ID
 			p.refuseDuplicate(ctx, msg, acct, nil)
 		}
-		p.recordReject(msg, acct, rej, s.ip) // [SCOPE P1-REJECTLOG] parity (2026-07-26)
+		p.wireRefused(s, seq, p.recordReject(msg, acct, rej, s.ip)) // [SCOPE P1-REJECTLOG] parity (2026-07-26)
 		// The pipeline already captured WHY; this captures what the client was
 		// actually told, which is the only half they can see.
 		p.captureSubmitResp(logging.New(p.Name()), s.acctName(), seq, statusFor(rej.Reason), refusedID, rej.Reason)

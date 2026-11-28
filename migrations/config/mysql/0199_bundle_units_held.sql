@@ -1,0 +1,16 @@
+-- Bulk campaigns: the bundle units a campaign holds (19 Nov 2026, review of
+-- the campaign roles): the twin of migrations/config/mssql/0199_bundle_units_held.sql.
+--
+--   bundles.units_held  units taken from the bundle by campaigns' holds and
+--                       neither spent (sent) nor given back yet. With Redis
+--                       the live counter bdl:<id> already has them taken,
+--                       and units_used counts them only once their messages
+--                       are sent; a counter Redis lost is seeded from
+--                       units_total - units_used - units_held, so held units
+--                       are never used twice. Without Redis the row is the
+--                       counter (units_used moved at the hold) and the
+--                       column is only kept, not read.
+--
+-- One column per statement; run again, MySQL says the column is there and
+-- the statement is passed. Additive only: no triggers, no rows written.
+ALTER TABLE bundles ADD COLUMN units_held BIGINT NOT NULL DEFAULT 0;

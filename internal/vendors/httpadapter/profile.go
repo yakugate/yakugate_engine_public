@@ -62,6 +62,9 @@ type Call struct {
 	// BodyVars: the body template's own variable mappings, adapter field ->
 	// {ourValue: theirValue}, applied to the body only.
 	BodyVars map[string]map[string]string `json:"body_vars,omitempty"`
+	// BodyVarElse: a body variable's value its list does not name, by
+	// adapter field (25 Nov 2026, parammap.go); none = as it is.
+	BodyVarElse map[string]string `json:"body_var_else,omitempty"`
 	// ExtractMaps (6 Nov 2026, Saleem: "mapping translation for response as
 	// well, as we do for request"): a response value's own value mapping, by
 	// its name (msgid, status, error_code, a session variable, a rate, mcc…):

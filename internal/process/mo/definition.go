@@ -20,6 +20,7 @@ import (
 	"github.com/yakugate/yakugate/internal/crypto"
 	"github.com/yakugate/yakugate/internal/dal"
 	"github.com/yakugate/yakugate/internal/dal/runtimequeue"
+	"github.com/yakugate/yakugate/internal/doorlog"
 	"github.com/yakugate/yakugate/internal/handoff"
 	"github.com/yakugate/yakugate/internal/inboundauth"
 	"github.com/yakugate/yakugate/internal/lockout"
@@ -33,8 +34,10 @@ import (
 	"github.com/yakugate/yakugate/internal/pushretry"
 	"github.com/yakugate/yakugate/internal/ratelimit"
 	"github.com/yakugate/yakugate/internal/seclog"
+	"github.com/yakugate/yakugate/internal/vendors/httpadapter"
 	"github.com/yakugate/yakugate/internal/webhookalert"
 	"github.com/yakugate/yakugate/internal/webhookauth"
+	"github.com/yakugate/yakugate/internal/wire"
 )
 
 // moQueue is what the MO role needs: stage MO (via mosvc), stale-claim, and
@@ -56,6 +59,9 @@ type Process struct {
 	// drain counts what a stop waits for (Stop, stop.go): the door's
 	// shutdown and the mo_url push loop.
 	drain sync.WaitGroup
+	// badOperator holds the doors whose MO "operator" value was not an
+	// MCC+MNC, so each is logged once (17 Nov 2026).
+	badOperator sync.Map
 	// moTargets and moRecorder, when a test sets them, stand in for
 	// loadMOUrls and for the record writer.
 	moTargets  func(ctx context.Context) map[int64]moTarget
@@ -126,6 +132,9 @@ type Process struct {
 	// customer's endpoint refusing everything is invisible in the totals
 	// above, which is exactly the case an operator is asked about.
 	byAcct monitor.PushAccounts
+	// moOwed is the MO packets a claim took past its grant (a long MO is
+	// claimed whole), paid out of the next (postClientMO; 11 Nov 2026).
+	moOwed ratelimit.Owed
 
 	// cry encrypts MO of encrypted companies and opens it for the push. nil
 	// = no crypto here.
@@ -137,7 +146,7 @@ type Process struct {
 	// vendor's cid and name: what the webhook says beside the message
 	// (pushfacts.go, 4 Nov 2026). nil = not known.
 	numbers mosvc.NumberLook
-	vendors *vendorNames
+	vendors *dal.VendorNameCache
 	// tries writes every try to give a customer its MO (mo_sub_, D-140),
 	// the webhook call on it as callMode says (YAKU_WEBHOOK_CALL_LOG); nil
 	// keeps nothing. An MO's final try is written before it leaves the queue.
@@ -177,6 +186,10 @@ func New(cfg config.Config) worker.Worker {
 	if h, err := dal.OpenRecordStore(cfg); err == nil {
 		p.hot = h
 		p.recs, p.recQ = recordq.ForRole(context.Background(), cfg, h, p.log.Printf)
+		wire.Use(p.recs, p.log.Printf) // the wire log (12 Nov 2026)
+		// The door's refused calls (24 Nov 2026), on the same writer, the
+		// request masked as a vendor call's is.
+		doorlog.Use(p.recs, doorlog.Masking{Headers: httpadapter.MaskHeadersWith, Query: httpadapter.MaskQueryWith, Body: httpadapter.MaskBodyWith}, p.log.Printf)
 	}
 	// The config store's parts the shared engine packages read
 	// (dal.EngineConfig, on the same pool as traffic; empty when it cannot
@@ -186,7 +199,7 @@ func New(cfg config.Config) worker.Worker {
 		p.traffic = t
 		p.webhooks = pushcall.NewCache(config.Secrets)
 		if n, ok := t.Vendors.(dal.VendorNamer); ok {
-			p.vendors = &vendorNames{read: n.VendorNames}
+			p.vendors = &dal.VendorNameCache{Read: n.VendorNames}
 		}
 	}
 	p.numbers = numberLookFor(cfg, p.log.Printf)
@@ -240,6 +253,9 @@ func New(cfg config.Config) worker.Worker {
 			p.log.Printf("crypto init: %v — MO for encrypted companies will be refused", err)
 		case c != nil:
 			p.cry = c
+			if c != nil {
+				wire.UseSealer(c)
+			}
 			if p.svc != nil {
 				p.svc.SetEncryptor(c)
 			}

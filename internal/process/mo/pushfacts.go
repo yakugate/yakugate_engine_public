@@ -3,7 +3,6 @@ package mo
 import (
 	"context"
 	"encoding/json"
-	"sync"
 	"time"
 
 	"github.com/yakugate/yakugate/internal/dal"
@@ -85,43 +84,8 @@ func shardNumberLook(h dal.HLRNumbers) mosvc.NumberLook {
 	}
 }
 
-// vendorNames keeps every vendor's cid and name, read again at most every
-// vendorNamesEvery, and at once (at most every few seconds) for a vendor it
-// does not know yet.
-type vendorNames struct {
-	read func(ctx context.Context) (map[int64]dal.VendorName, error)
-	mu   sync.Mutex
-	m    map[int64]dal.VendorName
-	at   time.Time
-}
-
-const (
-	vendorNamesEvery = 60 * time.Second
-	vendorNamesMiss  = 5 * time.Second
-)
-
-// of is the vendor's cid and name; empty when not known.
-func (v *vendorNames) of(ctx context.Context, id int64) dal.VendorName {
-	if v == nil || v.read == nil || id <= 0 {
-		return dal.VendorName{}
-	}
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	got, ok := v.m[id]
-	age := time.Since(v.at)
-	if age >= vendorNamesEvery || (!ok && age >= vendorNamesMiss) {
-		// Read under the lock: one read at a time, and a slow config store
-		// holds pushes for no longer than one read.
-		if m, err := v.read(ctx); err == nil {
-			v.m, got = m, m[id]
-		}
-		v.at = time.Now()
-	}
-	return got
-}
-
 // pushFacts is an MO's network and vendor for its webhook.
 func (p *Process) pushFacts(ctx context.Context, m model.Message) mosvc.PushFacts {
-	vn := p.vendors.of(ctx, m.VendorID)
+	vn := p.vendors.Of(ctx, m.VendorID)
 	return mosvc.FactsFor(m, p.numbers, vn.CID, vn.Name)
 }

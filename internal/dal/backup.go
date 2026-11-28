@@ -83,6 +83,10 @@ type Restorer interface {
 	// RestoreTriggers creates the triggers saved at path (DumpTriggers's
 	// form) that the target does not have yet, and names those it created.
 	RestoreTriggers(ctx context.Context, path string) ([]string, error)
+	// DropTable drops a table a restore made from the backup server
+	// (daybackup.go): only a name RestoredTable matches, else
+	// ErrNotRestored; a table that is not there is no error.
+	DropTable(ctx context.Context, table string) error
 	// Close lets go of the connection.
 	Close() error
 }

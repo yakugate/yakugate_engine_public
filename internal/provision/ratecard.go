@@ -73,6 +73,14 @@ type Rate struct {
 	Price       string    // per segment, decimal, as typed — money is not a float
 	TaxPercent  string    // added on top; empty = none
 	EffectiveAt time.Time // zero = now; a future time schedules the change
+	// Sender was the short code the price is for (match_sender,
+	// config/0186). Retired 19 Nov 2026 (Saleem: a price for one short code
+	// is chosen on the account or the rule — a card per short code,
+	// config/0194): ValidateRate refuses one, and nothing writes it.
+	Sender string
+	// CreatedBy is who made the row ("console" when empty; the rate-change
+	// report, PF-02, reads it).
+	CreatedBy string
 }
 
 // RateKinds and RateTypes are the vocabularies the columns accept.
@@ -137,6 +145,10 @@ func ValidateRateCard(c RateCard) error {
 	return nil
 }
 
+// ErrRateSender is the refusal of a price for one short code (match_sender,
+// retired 19 Nov 2026). The Admin API refuses it in the same words.
+const ErrRateSender = "a price for one short code is chosen on the account: a card per short code"
+
 // ValidateRate checks one price.
 func ValidateRate(r Rate) error {
 	p := strings.TrimSpace(r.Price)
@@ -172,6 +184,9 @@ func ValidateRate(r Rate) error {
 	}
 	if r.CountryCode != "" && r.MCC != "" {
 		return refusef("name a network (country code %s) or a dialling prefix (+%s), not both: they are two ways of saying where the message goes, and a row carrying both would only match a message that satisfies each of them", r.MCC, r.CountryCode)
+	}
+	if v := strings.TrimSpace(r.Sender); v != "" {
+		return refusef("%s — a rate names no short code (%q given)", ErrRateSender, v)
 	}
 	if t := strings.TrimSpace(r.TaxPercent); t != "" && !taxRE.MatchString(t) {
 		return refusef("%q is not a tax percentage: give a number like 17, or 17.50", r.TaxPercent)
@@ -251,6 +266,9 @@ func (s Store) SetRate(ctx context.Context, r Rate) (SetRateOutcome, error) {
 	var out SetRateOutcome
 	r.MCC, r.MNC = strings.TrimSpace(r.MCC), strings.TrimSpace(r.MNC)
 	r.CountryCode = strings.TrimSpace(r.CountryCode)
+	if strings.TrimSpace(r.CreatedBy) == "" {
+		r.CreatedBy = "console"
+	}
 	if err := ValidateRate(r); err != nil {
 		return out, err
 	}
@@ -437,6 +455,7 @@ func insertRate(ctx context.Context, tx dal.ConfigTx, r Rate, tax string, versio
 	id, err := tx.InsertRate(ctx, dal.RateInsert{
 		CardID: r.RateCardID, Version: version, MCC: r.MCC, MNC: r.MNC, Prefix: r.CountryCode,
 		Price: strings.TrimSpace(r.Price), Tax: tax, ValidFrom: time.Now(), Effective: eff,
+		CreatedBy: r.CreatedBy,
 	})
 	if err != nil {
 		return 0, fmt.Errorf("write the price: %w", err)
@@ -614,6 +633,8 @@ var cardColumns = map[string][]string{
 		"default_dlr_rate_card_id", "default_hlr_rate_card_id",
 		"default_reselling_mt_rate_card_id", "default_reselling_mo_rate_card_id",
 		"default_reselling_dlr_rate_card_id",
+		// The Promotional twins (config/0186).
+		"default_mt_promo_rate_card_id", "default_mo_promo_rate_card_id",
 	},
 	"vendors": {
 		"default_mt_buying_rate_card_id", "default_mo_buying_rate_card_id",
@@ -622,6 +643,7 @@ var cardColumns = map[string][]string{
 	"routes": {
 		"buying_rate_card_id", "selling_rate_card_id",
 		"dlr_buying_rate_card_id", "dlr_selling_rate_card_id",
+		"promo_selling_rate_card_id",
 	},
 }
 
@@ -768,8 +790,16 @@ func (s Store) assertSellCardCompany(ctx context.Context, cardID, accountID int6
 // AssignRateCard puts a card on an account or a vendor. The side is checked: a
 // buy card used as a customer's price would undercharge every message it
 // touched and look perfectly normal doing it.
-func (s Store) AssignRateCard(ctx context.Context, what string, ownerID, cardID int64, traffic string) error {
+//
+// promo puts it in the account's Promotional slot of that traffic (MT or MO
+// only; config/0186, customer scope PF-01): it prices the account's Promotional
+// messages, and a Promotional message no Promotional card prices is sent,
+// not charged.
+func (s Store) AssignRateCard(ctx context.Context, what string, ownerID, cardID int64, traffic string, promo bool) error {
 	traffic = strings.ToUpper(strings.TrimSpace(traffic))
+	if promo && (what != "account" || (traffic != "MT" && traffic != "MO")) {
+		return refusef("a Promotional card goes on an account, for MT or MO traffic")
+	}
 	if !oneOf(traffic, RateTypes()) {
 		return refusef("%q is not a kind of traffic: %s", traffic, strings.Join(RateTypes(), ", "))
 	}
@@ -793,6 +823,9 @@ func (s Store) AssignRateCard(ctx context.Context, what string, ownerID, cardID 
 			"MT": "default_mt_rate_card_id", "MO": "default_mo_rate_card_id",
 			"DLR": "default_dlr_rate_card_id", "HLR": "default_hlr_rate_card_id",
 		}[traffic]
+		if promo {
+			col = map[string]string{"MT": "default_mt_promo_rate_card_id", "MO": "default_mo_promo_rate_card_id"}[traffic]
+		}
 		ok, err := s.DB.AccountExists(ctx, ownerID)
 		if err != nil {
 			return err

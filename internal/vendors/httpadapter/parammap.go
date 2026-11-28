@@ -23,11 +23,16 @@ package httpadapter
 // for profiles written as adapter_config JSON, whose behaviour is unchanged.
 type ParamMap struct {
 	Whole map[string]string            `json:"whole,omitempty"`
+	Else  string                       `json:"else,omitempty"` // a value Whole does not name; "" = as it is
 	Vars  map[string]map[string]string `json:"vars,omitempty"`
+	// VarElse: a chosen variable's value its list does not name, by the
+	// adapter field; a variable not here goes as it is.
+	VarElse map[string]string `json:"var_else,omitempty"`
 }
 
 // withVars is c with the chosen variables mapped — a copy; c is not changed.
-func withVars(c map[string]string, vars map[string]map[string]string) map[string]string {
+// A value a variable's list does not name becomes its else, when it has one.
+func withVars(c map[string]string, vars map[string]map[string]string, elses map[string]string) map[string]string {
 	if len(vars) == 0 {
 		return c
 	}
@@ -38,15 +43,21 @@ func withVars(c map[string]string, vars map[string]map[string]string) map[string
 	for k, m := range vars {
 		if mapped, ok := m[out[k]]; ok {
 			out[k] = mapped
+		} else if e := elses[k]; e != "" {
+			out[k] = e
 		}
 	}
 	return out
 }
 
-// whole maps a finished value; a value not listed goes as it is.
+// whole maps a finished value; a value not listed is the else when there is
+// one, else it goes as it is.
 func (pm ParamMap) whole(v string) string {
 	if mapped, ok := pm.Whole[v]; ok {
 		return mapped
+	}
+	if pm.Else != "" && len(pm.Whole) > 0 {
+		return pm.Else
 	}
 	return v
 }
@@ -54,7 +65,7 @@ func (pm ParamMap) whole(v string) string {
 // fill writes one parameter's value with its own mapping: its variables
 // first, then the whole value.
 func (pm ParamMap) fill(tmpl string, c map[string]string, rend func(string, map[string]string) string) string {
-	return pm.whole(rend(tmpl, withVars(c, pm.Vars)))
+	return pm.whole(rend(tmpl, withVars(c, pm.Vars, pm.VarElse)))
 }
 
 // list maps each item of a list value (a bulk call's recipients) as a whole.
@@ -91,6 +102,34 @@ func adapterVars(byName map[string]map[string]string, role string) map[string]ma
 			continue
 		}
 		out[key] = m
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// adapterVarElse turns the elses of chosen variables, keyed by our source
+// names, into the adapter's field names, keeping only a variable that has a
+// list (vars, from adapterVars) and a non-empty else.
+func adapterVarElse(byName map[string]string, role string, vars map[string]map[string]string) map[string]string {
+	if len(byName) == 0 || len(vars) == 0 {
+		return nil
+	}
+	out := map[string]string{}
+	for name, e := range byName {
+		if e == "" {
+			continue
+		}
+		src := name
+		if role == "poll" && src == "message_id" {
+			src = "operator_id"
+		}
+		key, ok := sourceTemplates[src]
+		if !ok || len(vars[key]) == 0 {
+			continue
+		}
+		out[key] = e
 	}
 	if len(out) == 0 {
 		return nil

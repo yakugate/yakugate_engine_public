@@ -37,7 +37,15 @@ func (p *Process) claimMOPaced(ctx context.Context, claims []model.MOClaim, n in
 			continue
 		}
 		key := ratelimit.MOKey(c.AccountID, p.gateway)
-		g := p.allow.Take(p.grant, key, limit, n)
+		// Units are packets (Saleem, 11 Nov 2026): a 3-part MO costs 3. It
+		// is asked for one a message; what the MO taken cost is settled
+		// after the claim (moPackets). What an earlier claim owes is paid
+		// first.
+		g := p.moOwed.Pay(key, p.allow.Take(p.grant, key, limit, n+p.moOwed.Of(key)))
+		if g > n {
+			p.allow.Back(key, g-n)
+			g = n
+		}
 		if g == 0 {
 			p.noteHeld(&p.moHeld, "mo_rate_held", c.AccountID, limit)
 			continue // over the cap this second; they wait in the queue
@@ -48,7 +56,11 @@ func (p *Process) claimMOPaced(ctx context.Context, claims []model.MOClaim, n in
 			p.allow.Release(p.grant, key)
 			return jobs, err
 		}
-		p.allow.Back(key, g-len(js))
+		if used := moPackets(js); used > g {
+			p.moOwed.Add(key, used-g) // a long MO is never held back halfway
+		} else {
+			p.allow.Back(key, g-used)
+		}
 		if len(js) < g {
 			p.allow.Release(p.grant, key) // its queue is short: the units go back to the bucket
 		}
@@ -64,7 +76,18 @@ func (p *Process) claimMOPaced(ctx context.Context, claims []model.MOClaim, n in
 	return jobs, nil
 }
 
-// claimDLRPaced is claimMOPaced for client receipts.
+// moPackets is what MO cost the account's MO rate: each its parts as the
+// handset sent them (Message.Segments), at least one.
+func moPackets(ms []model.Message) int {
+	n := 0
+	for _, m := range ms {
+		n += ratelimit.Packets(m.Segments, 0)
+	}
+	return n
+}
+
+// claimDLRPaced is claimMOPaced for client receipts. A receipt is one
+// packet (a long message's parts each have their own).
 func (p *Process) claimDLRPaced(ctx context.Context, claims []model.DLRClaim, n int) ([]model.ClientDLR, error) {
 	var free []model.DLRClaim
 	var jobs []model.ClientDLR

@@ -128,6 +128,7 @@ func (p *Process) deliverClientMO(ctx context.Context, log *logging.Logger) {
 						build: func(s *session, next func() uint32) [][]byte {
 							return p.moPDUs(log, s, m, body, next)
 						},
+						wire: func(s *session, b []byte) { p.wireDeliverOut(s, dal.WireMO, m.ID, m.CompanyID, b) },
 						// A multi-part MO is delivered whole or not at all: a
 						// client that refuses or never answers any ONE part leaves
 						// the whole message on the lease (a partial UDH group

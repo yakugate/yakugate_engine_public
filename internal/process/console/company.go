@@ -142,5 +142,9 @@ func companyNow(d provision.CompanyDetail, key string) string {
 		}
 		return fmt.Sprintf("%s (one %s)", d.BaseRate, d.Currency)
 	}
+	if key == "credit_limit" && d.HasCampaignCredit {
+		return fmt.Sprintf("%s %s — used %s", provision.CompanyValue(d, key), d.Currency,
+			provision.FormatCurrencyMicro(d.CampaignCredit.UsedMicro))
+	}
 	return orDash(provision.CompanyValue(d, key))
 }

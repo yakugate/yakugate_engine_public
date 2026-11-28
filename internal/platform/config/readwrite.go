@@ -24,7 +24,7 @@ import (
 // The settings, one per store, written like the store's own DSN:
 //
 //	YAKU_CONFIG_READ_DSN, YAKU_HOT_READ_DSN, YAKU_QUEUE_READ_DSN,
-//	YAKU_HLR_READ_DSN, YAKU_COLD_READ_DSN
+//	YAKU_HLR_READ_DSN, YAKU_COLD_READ_DSN, YAKU_CAMPAIGN_READ_DSN
 //
 // A store's own DSN (YAKU_HOT_DSN …) is where it is WRITTEN. Its read DSN is
 // a whole DSN — address, login, database, options — for the reads that may
@@ -57,6 +57,7 @@ func (c *Config) readSlots() []struct {
 		{"YAKU_QUEUE_READ_DSN", &c.QueueDSN, &c.QueueReadDSN, sqlKind(c.QueueBackend)},
 		{"YAKU_HLR_READ_DSN", &c.HLRDSN, &c.HLRReadDSN, sqlKind(c.HLRBackend)},
 		{"YAKU_COLD_READ_DSN", &c.ColdDSN, &c.ColdReadDSN, c.ColdBackend},
+		{"YAKU_CAMPAIGN_READ_DSN", &c.CampaignDSN, &c.CampaignReadDSN, sqlKind(c.CampaignBackend)},
 	}
 }
 
@@ -202,6 +203,7 @@ func (c Config) Readers() map[string]string {
 	add(c.QueueDSN, c.QueueReadDSN)
 	add(c.HLRDSN, c.HLRReadDSN)
 	add(c.ColdDSN, c.ColdReadDSN)
+	add(c.CampaignDSN, c.CampaignReadDSN)
 	return out
 }
 
@@ -213,6 +215,7 @@ func (c Config) ReadInstances() []string {
 	for _, s := range []struct{ name, write, read string }{
 		{"config", c.ConfigDSN, c.ConfigReadDSN}, {"hot", c.HotDSN, c.HotReadDSN},
 		{"queue", c.QueueDSN, c.QueueReadDSN}, {"hlr", c.HLRDSN, c.HLRReadDSN}, {"cold", c.ColdDSN, c.ColdReadDSN},
+		{"campaign", c.CampaignDSN, c.CampaignReadDSN},
 	} {
 		if s.read == "" {
 			continue

@@ -111,3 +111,26 @@ func RecordOptIn(ctx context.Context, rules dal.MORules, accountID int64, msisdn
 	}
 	return rules.OptIn(ctx, accountID, msisdn)
 }
+
+// RecordCompanyOptOut adds the sender to the COMPANY's blocklist as an
+// unsubscribe (bulk campaigns, Saleem 19 Nov 2026): for an account whose
+// opt_out_company is on (config/0195), a STOP to one of its short codes stops
+// every account of the company — a company row (company_id set, account_id
+// and sender NULL, source 'unsub'). One row per number: a STOP again makes
+// the same row live again.
+func RecordCompanyOptOut(ctx context.Context, rules dal.MORules, companyID int64, msisdn, sender string) error {
+	if rules == nil || msisdn == "" || companyID == 0 {
+		return nil
+	}
+	return rules.OptOutCompany(ctx, companyID, msisdn, sender)
+}
+
+// RecordCompanyOptIn undoes a company opt-out: the company's 'unsub' row for
+// the number is disabled (kept, as RecordOptIn keeps an account's). Only
+// rows we created: a block a person put on the company stays.
+func RecordCompanyOptIn(ctx context.Context, rules dal.MORules, companyID int64, msisdn string) error {
+	if rules == nil || msisdn == "" || companyID == 0 {
+		return nil
+	}
+	return rules.OptInCompany(ctx, companyID, msisdn)
+}

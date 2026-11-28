@@ -120,7 +120,7 @@ func (s *shipper) run(ctx context.Context, logf func(string, ...any)) {
 		defer cancel()
 		// Keep the portal's copy bounded. The gateway file is untouched by
 		// this — it stays complete (PO ruling 2026-09-04).
-		if err := TrimCaptureRecords(c, s.db, ids, maxCaptureRecords); err != nil && logf != nil {
+		if err := TrimCaptureRecords(c, s.db, ids, maxCaptureRecords()); err != nil && logf != nil {
 			logf("capture records not trimmed: %v", err)
 		}
 	}

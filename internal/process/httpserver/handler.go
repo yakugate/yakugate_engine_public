@@ -54,6 +54,10 @@ func (p *Process) handleSend(w http.ResponseWriter, r *http.Request) {
 	// skipped the drain this comment already required.
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	defer drainBody(r)
+	// The wire log (12 Nov 2026): the request and the answer are tapped,
+	// and kept when the account's switch is on (wirelog.go).
+	w, r, tap := tapRequest(w, r)
+	defer tap.finish(r)
 	if r.Method != http.MethodPost && r.Method != http.MethodGet {
 		writeReject(w, nil, 405, "METHOD_NOT_ALLOWED", "method not allowed")
 		// Recorded when it was aimed at a send path; any other URL is not a
@@ -298,6 +302,7 @@ func (p *Process) handleSend(w http.ResponseWriter, r *http.Request) {
 			// A duplicate is a refusal since 28 Oct 2026 (above): what is
 			// here was accepted now.
 			mid, acceptedAt := m.ID, now
+			tap.note(acct, mid, dal.WireMT, m.RequestID)
 			cost, currency, remBal, bd := p.priceResult(ctx, m, acct, e)
 			results = append(results, dialect.Result{
 				To:               m.Destination,

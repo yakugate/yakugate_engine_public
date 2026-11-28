@@ -70,6 +70,72 @@ func (s *Store) EnsureColdSchema(ctx context.Context, coldDB string) error {
 		if _, err := s.db.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS "+coldDB+"."+tmpl+" LIKE "+tmpl); err != nil {
 			return err
 		}
+		if err := s.coldCatchUp(ctx, coldDB, tmpl, tmpl); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// coldCatchUp adds to a cold table the columns its hot template has gained
+// since the cold table was made (23 Nov 2026, MIG-F8: a cold table is made
+// once, LIKE the template of that day, and the clone sync never looks at the
+// cold store; a day archived before an upgrade and archived again after it —
+// a late receipt makes the hot table anew — met INSERT INTO cold (…
+// msg_type …) and failed). ADD only, one statement per table, INSTANT where
+// MySQL can; a column that cannot be added (NOT NULL with no default) is left,
+// as the hot clone sync leaves it.
+func (s *Store) coldCatchUp(ctx context.Context, coldDB, coldTable, template string) error {
+	rows, err := s.db.QueryContext(ctx, stCloneTemplateCols.SQL, template)
+	if err != nil {
+		return err
+	}
+	var tpl []cloneCol
+	for rows.Next() {
+		var c cloneCol
+		if err := rows.Scan(&c.name, &c.colType, &c.nullable, &c.defaultVal, &c.hasDefault); err != nil {
+			rows.Close()
+			return err
+		}
+		tpl = append(tpl, c)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil || len(tpl) == 0 {
+		return err
+	}
+	have := map[string]bool{}
+	rows, err = s.db.QueryContext(ctx, "SELECT column_name FROM information_schema.columns WHERE table_schema = ? AND table_name = ?", coldDB, coldTable)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			rows.Close()
+			return err
+		}
+		have[strings.ToLower(n)] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil || len(have) == 0 {
+		return err
+	}
+	var adds []string
+	for _, c := range tpl {
+		if have[strings.ToLower(c.name)] || (c.nullable == "NO" && !c.hasDefault) {
+			continue
+		}
+		adds = append(adds, "ADD COLUMN "+c.definition())
+	}
+	if len(adds) == 0 {
+		return nil
+	}
+	all := "ALTER TABLE " + coldDB + ".`" + coldTable + "` " + strings.Join(adds, ", ")
+	if _, err := s.db.ExecContext(ctx, all+", ALGORITHM=INSTANT"); err == nil {
+		return nil
+	}
+	if _, err := s.db.ExecContext(ctx, all); err != nil {
+		return fmt.Errorf("cold %s.%s: add the template's new columns: %w", coldDB, coldTable, err)
 	}
 	return nil
 }
@@ -86,16 +152,18 @@ var archiveKey = map[string]struct {
 	key   string
 	ident []string
 }{
-	billingstore.KindMT:      {"msg_id", []string{"msg_id"}},
-	billingstore.KindMO:      {"msg_id", []string{"msg_id"}},
-	billingstore.KindMOOut:   {"msg_id", []string{"msg_id"}},
-	billingstore.KindRejects: {"msg_id", []string{"msg_id"}},
-	billingstore.KindSub:     {"id", []string{"msg_id", "part", "attempt", "result"}},
-	billingstore.KindDLR:     {"id", []string{"msg_id", "created_at"}},
-	billingstore.KindHLR:     {"id", []string{"looked_up_at", "destination"}},
-	billingstore.KindOrphans: {"id", []string{"kind", "received_at"}},
-	billingstore.KindMOSub:   {"id", []string{"try_id"}},
-	billingstore.KindDLRSub:  {"id", []string{"try_id"}},
+	billingstore.KindMT:          {"msg_id", []string{"msg_id"}},
+	billingstore.KindMO:          {"msg_id", []string{"msg_id"}},
+	billingstore.KindMOOut:       {"msg_id", []string{"msg_id"}},
+	billingstore.KindRejects:     {"msg_id", []string{"msg_id"}},
+	billingstore.KindSub:         {"id", []string{"msg_id", "part", "attempt", "result"}},
+	billingstore.KindDLR:         {"id", []string{"msg_id", "created_at"}},
+	billingstore.KindHLR:         {"id", []string{"looked_up_at", "destination"}},
+	billingstore.KindOrphans:     {"id", []string{"kind", "received_at"}},
+	billingstore.KindMOSub:       {"id", []string{"try_id"}},
+	billingstore.KindDLRSub:      {"id", []string{"try_id"}},
+	billingstore.KindWire:        {"id", []string{"wire_id"}},
+	billingstore.KindDoorRejects: {"id", []string{"reject_id"}},
 }
 
 // ArchiveTableToCold copies a record table into the cold schema and, ONLY once
@@ -141,6 +209,11 @@ func (s *Store) ArchiveTableToCold(ctx context.Context, coldDB, table string) (A
 	cold := coldDB + "." + table
 	// Cloned from the LIVE hot template, so the two match column for column.
 	if _, err := s.db.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS "+cold+" LIKE "+templateForTable(table)); err != nil {
+		return res, err
+	}
+	// A cold table made before an upgrade gets the columns added since
+	// (MIG-F8); the copy below names every column of the hot table.
+	if err := s.coldCatchUp(ctx, coldDB, table, templateForTable(table)); err != nil {
 		return res, err
 	}
 	cols, err := s.tableColumns(ctx, table)
@@ -238,10 +311,18 @@ func (s *Store) ArchiveTableToCold(ctx context.Context, coldDB, table string) (A
 	return res, nil
 }
 
-// tableColumns lists a table's stored columns in order.
+// tableColumns lists a table's stored columns in order. A generated column
+// (VIRTUAL or STORED GENERATED) is left out: it cannot be written. A column
+// with an expression default — created_at DEFAULT CURRENT_TIMESTAMP, which
+// MySQL 8 marks DEFAULT_GENERATED — is an ordinary column and is kept (23 Nov
+// 2026, MIG-F5: '%GENERATED%' left created_at out, so every row moved to
+// cold took the time of the move, and the check before the drop did not
+// compare it). backup_restore.go reads the same mark the same way.
 func (s *Store) tableColumns(ctx context.Context, table string) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT column_name FROM information_schema.columns
-		WHERE table_schema = DATABASE() AND table_name = ? AND extra NOT LIKE '%GENERATED%' ORDER BY ordinal_position`, table)
+		WHERE table_schema = DATABASE() AND table_name = ?
+		  AND extra NOT LIKE '%VIRTUAL GENERATED%' AND extra NOT LIKE '%STORED GENERATED%'
+		ORDER BY ordinal_position`, table)
 	if err != nil {
 		return nil, err
 	}

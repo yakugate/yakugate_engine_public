@@ -74,13 +74,34 @@ func (p *Process) priceResult(ctx context.Context, m *model.Message, acct *refda
 // no cost is stated, as nothing will be charged.
 func (p *Process) replyRating(ctx context.Context, m *model.Message, acct *refdata.Account) billing.Rated {
 	if q, ok := billing.ParseQuote(m.Quote); ok {
+		// SMS bundles paid for some parts at acceptance (NEWA-F2, 23 Nov
+		// 2026): the reply states only the parts paid with money. A message
+		// the bundles cover whole (or a bundle_only one) costs nothing, and
+		// nothing is taken off the balance shown; the reply used to state
+		// the card's full price and a balance lowered by it.
+		if covered := billing.UnitsOf(q.Bundles); covered > 0 || q.BundleUse() == billing.BundleOnly {
+			pay := m.Segments - int(covered)
+			if pay <= 0 || q.MT == nil {
+				zero := 0.0
+				r := billing.Rated{Sell: &zero, SellCharge: &zero, Currency: q.Cur}
+				if q.MT != nil && q.MT.Currency != "" {
+					r.Currency = q.MT.Currency
+				}
+				return r
+			}
+			return q.MT.OnRating(billing.Rated{}, pay, q.Parts)
+		}
 		return q.MT.OnRating(billing.Rated{}, m.Segments, q.Parts)
 	}
 	return p.rater.RateFull(ctx, m.RouteID, m.Destination, m.MCC, m.MNC, m.Segments, billing.RateOpts{
 		CompanyCurrency: acct.CompanyCurrency,
-		DefaultSellCard: acct.DefaultMTSellCard,
+		DefaultSellCard: acct.MTSellCardFor(m.MsgType),
 		FX:              p.fx,
 		VendorID:        m.VendorID,
+		MsgType:         m.MsgType,
+		Sender:          m.AccountSender(),
+		SenderCard:      acct.MTSenderCard(m.AccountSender()),
+		SentSender:      m.Sender,
 	})
 }
 

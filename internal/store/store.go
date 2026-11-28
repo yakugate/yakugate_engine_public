@@ -25,8 +25,9 @@ type Queue interface {
 //   - Ready: a sender may take it now;
 //   - Held: not yet — a sender has it, it waits to be tried again, or it is
 //     scheduled for later (Depth = Ready + Held);
-//   - Tried: taken at least once and still here (being sent, or waiting to be
-//     tried again);
+//   - Tried: retries still here, waiting to be tried again — tried before
+//     or in a later round of their rule (queues.Retrying; the Monitoring
+//     screen's "Retrying", 17 Nov 2026);
 //   - OldestAgeSec: the longest any READY message has been ready. A message
 //     scheduled for tomorrow is not waiting, and one a sender holds is moving;
 //     what the number catches is messages nobody is taking.

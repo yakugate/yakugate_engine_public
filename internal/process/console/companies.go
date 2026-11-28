@@ -45,20 +45,8 @@ func (p *Process) addCompany(ctx context.Context, sc *bufio.Scanner) {
 	if c.Name, ok = p.askName(sc, "Name"); !ok || c.Name == "" {
 		return
 	}
-	// The operator's own number for this customer (config/0141): optional.
-	for {
-		m, ok := p.ask(sc, "Master number — your own number for this customer, shown on its invoices and logs [none]")
-		if !ok || m == "0" {
-			return
-		}
-		clean, err := provision.CleanMasterNumber(m)
-		if err != nil {
-			p.refusal(err)
-			continue
-		}
-		c.MasterNumber = clean
-		break
-	}
+	// No master number: since config/0181 it is kept per sender of an
+	// account (Accounts → an account → Master numbers).
 	cur, ok := p.ask(sc, "Currency its balance is kept in (three letters) [USD]")
 	if !ok || cur == "0" {
 		return

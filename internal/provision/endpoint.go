@@ -99,6 +99,20 @@ func SourcesFor(kind string) []Source {
 			{"reference", "the customer's own id for the message"},
 			{"to", "the destination number"},
 			{"from", "the sender id"},
+			// What the receipt's message was (24 Nov 2026), from its record.
+			{"account.id", "the account's id"},
+			{"account.username", "the account's username"},
+			{"vendor.cid", "the vendor's cid (the one that took the message)"},
+			{"vendor.name", "the vendor's name"},
+			{"hlr.operator", "the network, MCC+MNC (e.g. 41001), if known"},
+			{"hlr.mcc", "the network's country code, if known"},
+			{"hlr.mnc", "the network code, if known"},
+			{"hlr.ported", "true or false, if known"},
+			{"segments", "how many parts the message is"},
+			{"encoding", "gsm7 or ucs2"},
+			{"msg_type", "transactional or promotional"},
+			{"priority", "1 (most urgent) to 9"},
+			{"channel", "how the client sent it: http or smpp"},
 		}
 	case "mo":
 		return []Source{

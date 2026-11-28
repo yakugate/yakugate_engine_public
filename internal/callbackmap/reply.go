@@ -227,8 +227,15 @@ func (r *Reply) check() error {
 // checkReplyFields is the rule for one field list of a reply: a key, and a
 // value that exists — a default, or one of the values a callback's answer has.
 func checkReplyFields(where string, fields []dialect.Field) error {
+	return CheckReplyFields(where, fields, ResponseValues())
+}
+
+// CheckReplyFields is the rule for one field list of an answer whose values
+// are `values`: a door's reply (ResponseValues), or a pull vendor's answer
+// (internal/pulldialect, 23 Nov 2026), which has values of its own.
+func CheckReplyFields(where string, fields []dialect.Field, values []string) error {
 	known := map[string]bool{}
-	for _, v := range ResponseValues() {
+	for _, v := range values {
 		known[v] = true
 	}
 	for _, f := range fields {
@@ -250,7 +257,7 @@ func checkReplyFields(where string, fields []dialect.Field) error {
 		}
 		if !known[src] {
 			return fmt.Errorf("response mapping: %s key %q reads %q, which is not a value of the answer (%s), and has no default — it would send nothing",
-				where, f.Alias, src, strings.Join(ResponseValues(), ", "))
+				where, f.Alias, src, strings.Join(values, ", "))
 		}
 	}
 	return nil
@@ -455,7 +462,12 @@ const neverAValue = "\x00fixed"
 // "success" — not our own "status" value, which is what a key named after a
 // value would read if it were taken as its own source. (A key with neither a
 // source nor a default still reads the value of its own name.)
-func fixedTexts(fields []dialect.Field) []dialect.Field {
+func fixedTexts(fields []dialect.Field) []dialect.Field { return FixedTexts(fields) }
+
+// FixedTexts is fixedTexts for another answer built from reply fields (a pull
+// vendor's answer, internal/pulldialect): the list given back when no field
+// is a fixed text.
+func FixedTexts(fields []dialect.Field) []dialect.Field {
 	var out []dialect.Field
 	for i, f := range fields {
 		if f.Source != "" || f.Default == "" {

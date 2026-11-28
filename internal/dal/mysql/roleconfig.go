@@ -60,7 +60,8 @@ var (
 	stHTTPVendors = RoleStmts.Add("vendors.http",
 		`SELECT id, cid, COALESCE(adapter_config,'{}'), COALESCE(deployments,''),
 		        COALESCE(down_after_sec,30), COALESCE(recheck_after_sec,60),
-		        COALESCE(own_intermediate_dlr,0), COALESCE(dlr_config,'{}') FROM vendors
+		        COALESCE(own_intermediate_dlr,0), COALESCE(dlr_config,'{}'),
+		        COALESCE(throttle_pause_sec,0), COALESCE(protocol_config,'{}') FROM vendors
 		 WHERE transport IN ('http','soap') AND service_status='active'
 		 -- Only the vendors assigned to THIS deployment (config/0122). The
 		 -- queue table per vendor is already the partition: pinning a vendor
@@ -119,7 +120,8 @@ var (
 		        COALESCE(a.deployments,''),
 		        COALESCE(e.name,''), COALESCE(e.method,'POST'), COALESCE(e.headers,''), COALESCE(e.auth,''),
 		        COALESCE(e.body_template,''), COALESCE(e.tls,''), COALESCE(e.config,''),
-		        COALESCE(d.response_map,''), COALESCE(a.company_id,0), COALESCE(a.dlr_max_attempts,0)
+		        COALESCE(d.response_map,''), COALESCE(a.company_id,0), COALESCE(a.dlr_max_attempts,0),
+		        COALESCE(a.username,'')
 		 FROM sms_service_config a
 		 JOIN http_endpoints e ON e.id = a.dlr_webhook_id
 		 LEFT JOIN sms_service_dialects d ON d.id = a.dialect_id
@@ -143,8 +145,12 @@ var (
 		       COALESCE(body_template,''), COALESCE(tls,''), COALESCE(config,'')
 		  FROM http_endpoints WHERE id=? AND type IN ('dlr','mo')`, false)
 
+	// The account table is sms_service_config: "accounts" went with
+	// config/0042, and the receipt policy's no_receipt sweep (it needs the
+	// account's company to find its day tables, D-136) failed every minute
+	// and never answered (MIG-F7, 23 Nov 2026; 1.2.1 too).
 	stAccountCompany = RoleStmts.Add("accounts.company",
-		"SELECT COALESCE(company_id,0) FROM accounts WHERE id = ?", false)
+		"SELECT COALESCE(company_id,0) FROM sms_service_config WHERE id = ?", false)
 	stDefaultSellCard = RoleStmts.Add("accounts.default_sell_card",
 		`SELECT COALESCE(default_mt_rate_card_id,0) FROM sms_service_config WHERE id=?`, false)
 
@@ -258,7 +264,8 @@ func (c *roleParts) HTTPVendors(ctx context.Context, dep string, each func(dal.H
 	defer rows.Close()
 	for rows.Next() {
 		var v dal.HTTPVendorRow
-		err := rows.Scan(&v.ID, &v.CID, &v.AdapterConfig, &v.Deployments, &v.DownAfterSec, &v.RecheckAfterSec, &v.OwnIntermediate, &v.DLRConfig)
+		err := rows.Scan(&v.ID, &v.CID, &v.AdapterConfig, &v.Deployments, &v.DownAfterSec, &v.RecheckAfterSec, &v.OwnIntermediate, &v.DLRConfig,
+			&v.ThrottlePauseSec, &v.ProtocolConfig)
 		each(v, err)
 	}
 	return nil
@@ -364,7 +371,8 @@ func (c *roleParts) DLRWebhooks(ctx context.Context, each func(dal.WebhookRow, e
 	for rows.Next() {
 		var w dal.WebhookRow
 		err := rows.Scan(&w.ID, &w.AccountID, &w.URL, &w.Retry, &w.Channel, &w.BindAttempts, &w.RateLimit, &w.Concurrency, &w.TimeoutMS, &w.Deployments,
-			&w.Name, &w.Method, &w.Headers, &w.Auth, &w.BodyTemplate, &w.TLS, &w.Config, &w.ResponseMap, &w.CompanyID, &w.MaxAttempts)
+			&w.Name, &w.Method, &w.Headers, &w.Auth, &w.BodyTemplate, &w.TLS, &w.Config, &w.ResponseMap, &w.CompanyID, &w.MaxAttempts,
+			&w.Username)
 		each(w, err)
 	}
 	return nil
@@ -459,6 +467,20 @@ func (c *roleParts) PruneUsageBatches(ctx context.Context, keepDays int) (int64,
 	n, _ := res.RowsAffected()
 	return n, nil
 }
+
+// PruneUsageOnce removes up to 5000 usage_once rows older than keepDays
+// (dal.UsageOncePruner, config/0204; RETEST-F1).
+func (c *roleParts) PruneUsageOnce(ctx context.Context, keepDays int) (int64, error) {
+	res, err := c.db.ExecContext(ctx, stPruneUsageOnce.SQL, keepDays)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+var stPruneUsageOnce = RoleStmts.Add("retention.prune_usage_once",
+	"DELETE FROM usage_once WHERE created_at < DATE_SUB(NOW(), INTERVAL ? DAY) LIMIT 5000", false)
 
 func (c *roleParts) LedgerPartitions(ctx context.Context, name string) (int, error) {
 	var n int

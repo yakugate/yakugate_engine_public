@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -49,9 +50,11 @@ func MSISDNRefusal(n string) string {
 // letter (an alphanumeric mask) is capped at YAKU_SENDER_MAX_ALPHA — the GSM
 // 03.38/03.40 alphanumeric-originator limit. Violations reject 400
 // INVALID_SENDER. Replaces the earlier flat 32-rune cap.
+//
+// Read on first use, after yakugate.config is loaded (see maxSegments).
 var (
-	senderMaxAlpha   = envInt("YAKU_SENDER_MAX_ALPHA", 11)
-	senderMaxNumeric = envInt("YAKU_SENDER_MAX_NUMERIC", 15)
+	senderMaxAlpha   = sync.OnceValue(func() int { return envInt("YAKU_SENDER_MAX_ALPHA", 11) })
+	senderMaxNumeric = sync.OnceValue(func() int { return envInt("YAKU_SENDER_MAX_NUMERIC", 15) })
 )
 
 func envInt(key string, def int) int {
@@ -81,6 +84,14 @@ func (validateStage) Name() string { return "validate" }
 func (validateStage) Run(_ context.Context, e *Envelope) *Reject {
 	m := e.Msg
 	resolveSender(e)
+	// The sender is final here (the client's, or the account's default): the
+	// message takes its sender's transaction type now (config/0183, customer
+	// scope PF-03), so a refusal by any later stage carries it too. A route
+	// that rewrites the sender later does not change it: the type is the
+	// account's sender's.
+	if e.Account != nil {
+		m.MsgType = e.Account.MsgTypeOf(m.Sender)
+	}
 	if m.Destination == "" || strings.TrimSpace(m.Sender) == "" || m.Body == "" {
 		return reject(400, "INVALID_REQUEST: missing required field (to/from/text)")
 	}
@@ -115,7 +126,7 @@ func (validateStage) Run(_ context.Context, e *Envelope) *Reject {
 	// up to YAKU_SENDER_MAX_ALPHA characters, made only of letters A-Z,
 	// digits, space and . - _ — what operators accept (2026-10-01,
 	// BUG-YK-API-003; was "any GSM-7 character", which let @ # $ % through).
-	if why := senderid.Problem(m.Sender, senderMaxAlpha, senderMaxNumeric); why != "" {
+	if why := senderid.Problem(m.Sender, senderMaxAlpha(), senderMaxNumeric()); why != "" {
 		return reject(400, "INVALID_SENDER: "+why)
 	}
 	// Body pre-cap derives from YAKU_MAX_SEGMENTS (chunk-4 ruling 4.2,
@@ -124,7 +135,7 @@ func (validateStage) Run(_ context.Context, e *Envelope) *Reject {
 	// part is the loosest alphabet, so anything beyond 153×max can never fit
 	// regardless of encoding and is cut early; the encoding stage remains the
 	// true per-alphabet gate at exactly maxSegments.
-	if utf8.RuneCountInString(m.Body) > maxSegments*153 {
+	if utf8.RuneCountInString(m.Body) > maxSegments()*153 {
 		return reject(400, "MESSAGE_TOO_LONG")
 	}
 	if m.IdempotencyKey != "" {
@@ -186,7 +197,7 @@ const SenderByAccount = "account"
 
 // senderWellFormed is the validate stage's own sender rule, as a yes/no.
 func senderWellFormed(s string) bool {
-	return senderid.Problem(s, senderMaxAlpha, senderMaxNumeric) == ""
+	return senderid.Problem(s, senderMaxAlpha(), senderMaxNumeric()) == ""
 }
 
 // senderAllotted is the sender-id stage's rule, as a yes/no.

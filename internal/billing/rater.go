@@ -7,6 +7,8 @@ package billing
 import (
 	"context"
 	"encoding/json"
+	"hash/fnv"
+	"log"
 	"math"
 	"sort"
 	"strconv"
@@ -41,6 +43,11 @@ type rateRow struct {
 	// still the current one). Read only when a message is priced as of the
 	// time it was accepted (RateOpts.At).
 	validFrom, validTo time.Time
+
+	// sender is the short code the row was made for (match_sender,
+	// config/0186). Retired 19 Nov 2026: such a row is not loaded at all
+	// (reload), so it prices nothing.
+	sender string
 }
 
 // card is one rate card with its rows.
@@ -71,6 +78,13 @@ type companyMoney struct {
 // out on.
 type routeCards struct {
 	buy, sell, dlrBuy, dlrSell int64
+	// promoSell prices the rule's Promotional messages
+	// (promo_selling_rate_card_id, config/0186, customer scope PF-01).
+	promoSell int64
+	// senders are the rule's cards per short code
+	// (route_sender_rate_cards, config/0194): they price the rule's
+	// messages of that short code before every other card.
+	senders map[string]int64
 	// Which vendor this route sends to, and what it carries — the two things
 	// needed to fall back to that vendor's own price list when the route
 	// names no buying card (config/0111).
@@ -81,7 +95,12 @@ type routeCards struct {
 // vendorCards is one vendor's own buy price list, per traffic kind, and the
 // company it belongs to (vendors.company_id; 0 = none): what the vendor
 // charges is converted into that company's currency (27 Oct 2026).
-type vendorCards struct{ mt, mo, dlr, company int64 }
+type vendorCards struct {
+	mt, mo, dlr, company int64
+	// senders are the vendor's buying cards per short code
+	// (vendor_sender_rate_cards, config/0194): sender -> {MT, MO}.
+	senders map[string][2]int64
+}
 
 // planCards are the per-vendor cards of one rule's send plan (config/0131),
 // kept apart per network exactly as the reference cache resolves them
@@ -92,19 +111,40 @@ type vendorCards struct{ mt, mo, dlr, company int64 }
 // network, and an exception entry with no cards of its own priced nothing
 // differently (review of QA BILL-004, 2026-10-01).
 type planCards struct {
-	main map[int64][2]int64 // vendor id -> {buy, sell}; 0 = not set
+	main map[int64][3]int64 // vendor id -> {buy, sell, Promotional sell}; 0 = not set
 	// exceptions holds each network's own entries; codes lists the networks
 	// in the order the reference cache tries them (sorted), only those with a
 	// vendor that still exists — refdata drops the others, and a message to
 	// such a network is then sent by the rule's own levels.
-	exceptions map[string]map[int64][2]int64
+	exceptions map[string]map[int64][3]int64
 	codes      []string
+	// mainBuy and exceptionBuy are the plan vendors' buying cards per short
+	// code of the vendor (sender_buy_cards, Saleem 19 Nov 2026): vendor ->
+	// sender -> card, in the rule's own levels and per network.
+	mainBuy      map[int64]map[string]int64
+	exceptionBuy map[string]map[int64]map[string]int64
+}
+
+// senderBuyFor is the plan vendor's buying card for the short code sent,
+// from the entry that carried the message (as cardsFor); 0 = none.
+func (pc planCards) senderBuyFor(vendorID int64, mcc, mnc, sender string) int64 {
+	if sender == "" {
+		return 0
+	}
+	if mcc != "" && mnc != "" {
+		for _, code := range pc.codes {
+			if netcode.Matches(code, mcc, mnc) {
+				return pc.exceptionBuy[code][vendorID][sender]
+			}
+		}
+	}
+	return pc.mainBuy[vendorID][sender]
 }
 
 // cardsFor is the {buy, sell} pair the rule gives the vendor that carried a
 // message to mcc/mnc: its entry in that network's exception when the rule has
 // one, else its entry in the rule's own levels.
-func (pc planCards) cardsFor(vendorID int64, mcc, mnc string) ([2]int64, bool) {
+func (pc planCards) cardsFor(vendorID int64, mcc, mnc string) ([3]int64, bool) {
 	if mcc != "" && mnc != "" {
 		for _, code := range pc.codes {
 			if netcode.Matches(code, mcc, mnc) {
@@ -196,6 +236,42 @@ type RateOpts struct {
 	// or removed since still does. Zero = now, the accept path's reading. The
 	// billing role sets it; it also keeps the older versions (KeepHistory).
 	At time.Time
+	// MsgType is the message's transaction type (model.MsgPromotional or
+	// MsgTransactional; config/0183). A Promotional message is priced by the
+	// Promotional cards only — the plan vendor's, the rule's, then
+	// DefaultSellCard, which the caller sets to the account's Promotional card
+	// (refdata.Account.MTSellCardFor) — and by none of them is unpriced, never
+	// by a Transactional card (Saleem 18 Nov 2026: "send, don't charge"). A
+	// receipt (DLR) keeps one card.
+	MsgType string
+	// Sender is the message's short code: an outgoing message's account
+	// sender (model.Message.AccountSender), an incoming message's
+	// destination. It picks the rule's card for that short code
+	// (route_sender_rate_cards, config/0194). It no longer chooses a rate
+	// row: a row naming a short code (match_sender) prices nothing since 19
+	// Nov 2026.
+	Sender string
+	// SenderCard is the account's card for that short code
+	// (sender_rate_cards, config/0194): its MT card for an outgoing message
+	// (refdata.Account.MTSenderCard, AccountTerms.MTSenderCard), its MO card
+	// for an incoming one. 0 = none.
+	//
+	// The order a message's sell card is chosen in (Saleem, 19 Nov 2026):
+	// the rule's card for the short code, then SenderCard, then the plan
+	// vendor's, the rule's and DefaultSellCard (each the Promotional one for
+	// a Promotional message). A short code's card prices the message
+	// whatever its transaction type; one that is switched off or holds no
+	// rate is stepped past like any other. A receipt (DLR) reads neither.
+	SenderCard int64
+	// SentSender is the sender the VENDOR sees: an outgoing message's
+	// sender as sent (model.Message.Sender, after the rule's rewrite), an
+	// incoming message's short code (its destination). It picks the buying
+	// cards per short code (Saleem, 19 Nov 2026): MT — the plan vendor's
+	// card for it (sender_buy_cards), then the vendor's MT card for it
+	// (vendor_sender_rate_cards), then the plan vendor's buy card, the
+	// rule's, the vendor's default; MO — the vendor's MO card for it, then
+	// as before. "" = none. A receipt reads neither.
+	SentSender string
 }
 
 // Rater caches rate cards, their rates, and route->card links from the config
@@ -229,6 +305,75 @@ type Rater struct {
 	// history is how far back replaced and removed rate versions are kept
 	// (KeepHistory). 0 = the current versions only.
 	history time.Duration
+	// skipped is, per card, how many rows naming a short code (match_sender,
+	// retired 19 Nov 2026) the last load left out — said once in the log
+	// for each card, and again only when the number moves.
+	skipped map[int64]int
+	logf    func(string, ...any)
+	// caughtUp is the last version CatchUp looked for and when (NEWA-F5):
+	// one look a version, again after catchUpAgain.
+	caughtUp   string
+	caughtUpAt time.Time
+}
+
+// catchUpAgain is how long CatchUp trusts its last look for one version:
+// a role that has read newer tables than the accepting one (it reloaded
+// first) would otherwise look again for every message until the accepting
+// role reloads too.
+const catchUpAgain = 30 * time.Second
+
+// Version names the state of the rate tables this rater's prices were read
+// under (NEWA-F5, 24 Nov 2026): a short hash of its change signature, the
+// "settle" mark left out, so two roles that read the same tables say the
+// same version. "" = not read yet. The accept path puts it on the quote
+// (Quote.RV), so a later role can tell that the accepting role read newer
+// rules than it has.
+func (r *Rater) Version() string {
+	if r == nil {
+		return ""
+	}
+	r.mu.RLock()
+	sig := r.sig
+	r.mu.RUnlock()
+	return sigVersion(sig)
+}
+
+// sigVersion is Version of a signature.
+func sigVersion(sig string) string {
+	if i := strings.IndexByte(sig, '~'); i >= 0 {
+		sig = sig[:i]
+	}
+	if sig == "" {
+		return ""
+	}
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(sig))
+	return strconv.FormatUint(h.Sum64(), 36)
+}
+
+// CatchUp makes sure this rater has read the rate tables as the role that
+// accepted a message had (NEWA-F5, 24 Nov 2026): v is the quote's version
+// (Quote.RV). When it is not this rater's, the store's signature is read and
+// the prices reloaded if the tables moved — before the message is priced. A
+// new or changed rule or card was bought at nothing or at the old card for
+// up to 30 s, because a vendor role reloaded on its own timer only and the
+// Admin API's nudge reaches the http-server alone. One look a version (then
+// trusted for catchUpAgain), so it costs one signature read a change. A
+// quote with no version (an older accepting role) changes nothing.
+func (r *Rater) CatchUp(ctx context.Context, v string) {
+	if r == nil || v == "" || v == r.Version() {
+		return
+	}
+	r.mu.Lock()
+	if r.caughtUp == v && time.Since(r.caughtUpAt) < catchUpAgain {
+		r.mu.Unlock()
+		return
+	}
+	r.caughtUp, r.caughtUpAt = v, time.Now()
+	r.mu.Unlock()
+	if _, err := r.ReloadIfChanged(ctx); err != nil && r.logf != nil {
+		r.logf("rate cards: reload for a newer quote failed (the prices read before are used): %v", err)
+	}
 }
 
 // KeepHistory makes the rater also hold the rate versions replaced or removed
@@ -411,7 +556,16 @@ func (r *Rater) reload(ctx context.Context) error {
 		companies[c.ID] = companyMoney{currency: strings.ToUpper(strings.TrimSpace(c.Currency)), baseRate: c.BaseRate, baseCRP: c.BaseCRP}
 	}
 
+	// A row made for one short code (match_sender, config/0186) prices
+	// nothing since 19 Nov 2026 (Saleem: a price per short code is a card
+	// per short code, config/0194). Read as an any-sender row it would
+	// compete with the card's real any-sender row, so it is left out.
+	skipped := map[int64]int{}
 	for _, x := range read.Rates {
+		if read.RateSenders[x.ID] != "" {
+			skipped[x.Card]++
+			continue
+		}
 		row := rateRow{id: x.ID, mcc: x.MCC, mnc: x.MNC, prefix: x.Prefix, pricePerMsg: x.PricePerPart,
 			taxPct: x.TaxPct, effectiveFrom: x.EffectiveFrom, convRate: x.ConvRate, crpID: x.CRP,
 			validFrom: x.ValidFrom, validTo: x.ValidTo}
@@ -420,12 +574,14 @@ func (r *Rater) reload(ctx context.Context) error {
 			cards[x.Card] = c
 		}
 	}
+	r.noteSkipped(skipped)
 
 	routes := map[int64]routeCards{}
 	plans := map[int64]*sendplan.Plan{}
 	for _, x := range read.Routes {
 		routes[x.ID] = routeCards{buy: x.Buy, sell: x.Sell, dlrBuy: x.DLRBuy, dlrSell: x.DLRSell,
-			vendorID: x.Vendor, direction: x.Direction}
+			vendorID: x.Vendor, direction: x.Direction, promoSell: read.RulePromo[x.ID],
+			senders: read.RouteSenderCards[x.ID]}
 		if p, err := sendplan.Parse([]byte(x.SendPlan)); err == nil && p != nil {
 			plans[x.ID] = p
 		}
@@ -435,7 +591,7 @@ func (r *Rater) reload(ctx context.Context) error {
 	// one in-memory lookup — the same discipline as the cards above.
 	vendors := map[int64]vendorCards{}
 	for _, x := range read.Vendors {
-		vendors[x.ID] = vendorCards{mt: x.MT, mo: x.MO, dlr: x.DLR, company: x.Company}
+		vendors[x.ID] = vendorCards{mt: x.MT, mo: x.MO, dlr: x.DLR, company: x.Company, senders: read.VendorSenderCards[x.ID]}
 	}
 
 	// The plans' per-vendor cards, resolved per network after the vendors
@@ -451,6 +607,40 @@ func (r *Rater) reload(ctx context.Context) error {
 	r.cards, r.routes, r.vendors, r.overrides, r.companies = cards, routes, vendors, overrides, companies
 	r.mu.Unlock()
 	return nil
+}
+
+// noteSkipped logs, once per card, how many of its rows name a short code
+// and so price nothing; again only when the number moves.
+func (r *Rater) noteSkipped(now map[int64]int) {
+	r.mu.Lock()
+	was := r.skipped
+	r.skipped = now
+	logf := r.logf
+	r.mu.Unlock()
+	if logf == nil {
+		logf = log.Printf
+	}
+	ids := make([]int64, 0, len(now))
+	for id := range now {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	for _, id := range ids {
+		if n := now[id]; n != was[id] {
+			logf("[billing] rate card %d: %d rate row(s) name a short code (match_sender) and are ignored: a price for one short code is a card per short code on the account or the rule since 19 Nov 2026", id, n)
+		}
+	}
+}
+
+// SetLog sends the rater's notes (rows it leaves out) to logf instead of
+// the standard log.
+func (r *Rater) SetLog(logf func(string, ...any)) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.logf = logf
+	r.mu.Unlock()
 }
 
 // Rate prices one message by its route — the pre-FX single-currency shape,
@@ -597,12 +787,20 @@ func (r *Rater) RateFull(ctx context.Context, routeID int64, dest, mcc, mnc stri
 	// message: the exception for its network when the rule has one, else
 	// the rule's own levels — the entry the route stage priced (refdata
 	// Route.LevelsFor), so LCR, the loss check and the charge agree.
+	promo := opts.MsgType == "P" && !opts.DLR
+	if promo {
+		// A Promotional message: the Promotional cards only (config/0186).
+		sellCardID = rc.promoSell
+	}
 	if ov, ok := r.overrides[routeID].cardsFor(vendorID, mcc, mnc); ok && !opts.DLR {
 		if usable(ov[0]) {
 			buyCardID = ov[0]
 		}
-		if usable(ov[1]) {
+		if !promo && usable(ov[1]) {
 			sellCardID = ov[1]
+		}
+		if promo && usable(ov[2]) {
+			sellCardID = ov[2]
 		}
 	}
 	if !usable(buyCardID) {
@@ -610,6 +808,33 @@ func (r *Rater) RateFull(ctx context.Context, routeID int64, dest, mcc, mnc stri
 	}
 	if !usable(sellCardID) {
 		sellCardID = 0
+	}
+	// The short code's own cards come first (config/0194, Saleem 19 Nov
+	// 2026): the rule's card for it, then the account's — whatever the
+	// message's type. Not for a receipt.
+	sellSource := ""
+	if !opts.DLR {
+		if c := rc.senders[opts.Sender]; opts.Sender != "" && usable(c) {
+			sellCardID, sellSource = c, "rule_short_code"
+		} else if usable(opts.SenderCard) {
+			sellCardID, sellSource = opts.SenderCard, "account_short_code"
+		}
+	}
+
+	// The short code SENT to the vendor comes first on the buying side
+	// (config/0194, Saleem 19 Nov 2026): the plan vendor's card for it,
+	// then the vendor's own. Not for a receipt.
+	buySource := ""
+	if !opts.DLR && opts.SentSender != "" {
+		side := 0
+		if rc.direction == "MO" {
+			side = 1
+		}
+		if c := r.overrides[routeID].senderBuyFor(vendorID, mcc, mnc, opts.SentSender); usable(c) {
+			buyCardID, buySource = c, "plan_short_code"
+		} else if c := r.vendors[vendorID].senders[opts.SentSender][side]; usable(c) {
+			buyCardID, buySource = c, "vendor_short_code"
+		}
 	}
 
 	// The vendor's own price list when this route names no buying card
@@ -646,6 +871,9 @@ func (r *Rater) RateFull(ctx context.Context, routeID int64, dest, mcc, mnc stri
 		if buyFromVendor {
 			s.Source = "vendor_default"
 		}
+		if buySource != "" {
+			s.Source = buySource
+		}
 		detail["buy"] = *s
 		if buySegs != segments {
 			// The audit trail says why the two sides count differently.
@@ -663,6 +891,9 @@ func (r *Rater) RateFull(ctx context.Context, routeID int64, dest, mcc, mnc stri
 	if s != nil {
 		if fromDefault {
 			s.Source = "account_default"
+		}
+		if sellSource != "" {
+			s.Source = sellSource
 		}
 		detail["sell"] = *s
 	}
@@ -806,7 +1037,7 @@ func roundMicro(v float64) float64 { return math.Round(v*1e6) / 1e6 }
 // a version made a moment ago by another machine's clock must not be skipped.
 func bestRate(rows []rateRow, dest, mcc, mnc string, at time.Time, asOf bool) (rateRow, bool) {
 	i, ok := ratematch.Best(rows, func(r *rateRow) ratematch.Key {
-		k := ratematch.Key{MCC: r.mcc, MNC: r.mnc, Prefix: r.prefix, From: r.effectiveFrom, ID: r.id}
+		k := ratematch.Key{MCC: r.mcc, MNC: r.mnc, Prefix: r.prefix, From: r.effectiveFrom, ID: r.id, Sender: r.sender}
 		if asOf {
 			k.Since, k.Until = r.validFrom, r.validTo
 		} else if !r.validTo.IsZero() {
@@ -840,12 +1071,33 @@ func rateBegan(r rateRow) time.Time {
 // planCardsOf collects one plan's per-vendor cards, per network. ok=false
 // when the plan gives no vendor a card of its own anywhere.
 func planCardsOf(p *sendplan.Plan, vendors map[int64]vendorCards) (planCards, bool) {
-	collect := func(levels []sendplan.Level) map[int64][2]int64 {
-		m := map[int64][2]int64{}
+	collect := func(levels []sendplan.Level) map[int64][3]int64 {
+		m := map[int64][3]int64{}
 		for _, lv := range levels {
 			for _, v := range lv.Vendors {
-				if v.BuyRateCardID > 0 || v.SellRateCardID > 0 {
-					m[v.VendorID] = [2]int64{v.BuyRateCardID, v.SellRateCardID}
+				if v.BuyRateCardID > 0 || v.SellRateCardID > 0 || v.PromoSellRateCardID > 0 {
+					m[v.VendorID] = [3]int64{v.BuyRateCardID, v.SellRateCardID, v.PromoSellRateCardID}
+				}
+			}
+		}
+		return m
+	}
+	// The plan vendors' buying cards per short code (sender_buy_cards).
+	collectBuy := func(levels []sendplan.Level) map[int64]map[string]int64 {
+		var m map[int64]map[string]int64
+		for _, lv := range levels {
+			for _, v := range lv.Vendors {
+				for _, c := range v.SenderBuyCards {
+					if c.RateCardID <= 0 {
+						continue
+					}
+					if m == nil {
+						m = map[int64]map[string]int64{}
+					}
+					if m[v.VendorID] == nil {
+						m[v.VendorID] = map[string]int64{}
+					}
+					m[v.VendorID][c.Sender] = c.RateCardID
 				}
 			}
 		}
@@ -863,15 +1115,17 @@ func planCardsOf(p *sendplan.Plan, vendors map[int64]vendorCards) (planCards, bo
 		}
 		return false
 	}
-	pc := planCards{main: collect(p.Levels), exceptions: map[string]map[int64][2]int64{}}
-	has := len(pc.main) > 0
+	pc := planCards{main: collect(p.Levels), exceptions: map[string]map[int64][3]int64{},
+		mainBuy: collectBuy(p.Levels), exceptionBuy: map[string]map[int64]map[string]int64{}}
+	has := len(pc.main) > 0 || len(pc.mainBuy) > 0
 	for code, lv := range p.Exceptions {
 		if !exists(lv) {
 			continue
 		}
 		pc.codes = append(pc.codes, code)
 		pc.exceptions[code] = collect(lv)
-		has = has || len(pc.exceptions[code]) > 0
+		pc.exceptionBuy[code] = collectBuy(lv)
+		has = has || len(pc.exceptions[code]) > 0 || len(pc.exceptionBuy[code]) > 0
 	}
 	sort.Strings(pc.codes)
 	return pc, has

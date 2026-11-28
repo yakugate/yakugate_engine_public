@@ -8,11 +8,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yakugate/yakugate/internal/dal"
 	"github.com/yakugate/yakugate/internal/mask"
 	"github.com/yakugate/yakugate/internal/model"
 	"github.com/yakugate/yakugate/internal/monitor"
 	"github.com/yakugate/yakugate/internal/platform/logging"
 	"github.com/yakugate/yakugate/internal/receiptpolicy"
+	"github.com/yakugate/yakugate/internal/wire"
 )
 
 // Receipt intake: a vendor receipt applied to its message (Apply and its
@@ -107,7 +109,7 @@ func (s *Service) applyTo(ctx context.Context, k receiptKey, rawStatus, errorCod
 	if s.Fast() {
 		return s.applyRedis(ctx, ReceiptIn{VendorID: k.vendorID, VendorMsgID: k.id, AltID: k.alt, Number: k.number,
 			RawStatus: rawStatus, ErrorCode: errorCode, Raw: receiptRaw, StatusMap: statusMap, DoneAt: doneAt,
-			Arrived: time.Now()}, 1)
+			Arrived: time.Now(), WireToken: k.token}, 1)
 	}
 	var err error
 	// Usually one record; a reassembled concat group has every part stamped with
@@ -153,7 +155,7 @@ func (s *Service) applyTo(ctx context.Context, k receiptKey, rawStatus, errorCod
 	// applied when it is (the re-match sweep), under that reason — not "no
 	// message with this vendor_msg_id".
 	if errors.Is(err, errRecordPending) {
-		return s.keepForLater(ctx, vendorID, vendorMsgID, ParseStat(rawStatus, s.mapFor(statusMap, 0, vendorID)),
+		return s.keepForLater(ctx, vendorID, vendorMsgID, ParseStat(rawStatus, s.mapFor(statusMap, rawStatus, 0, vendorID)),
 			rawStatus, errorCode, receiptRaw, privacy, fileOrphan, nil)
 	}
 	// Each message's record, by its id and its company (D-136).
@@ -171,7 +173,7 @@ func (s *Service) applyTo(ctx context.Context, k receiptKey, rawStatus, errorCod
 		// receipt is done, and it is kept to be applied when it can be (go-live
 		// test 18 Oct 2026: answered and lost — the record store's match is
 		// what a receipt with no facts in Redis meets first).
-		return s.keepForLater(ctx, vendorID, vendorMsgID, ParseStat(rawStatus, s.mapFor(statusMap, 0, vendorID)),
+		return s.keepForLater(ctx, vendorID, vendorMsgID, ParseStat(rawStatus, s.mapFor(statusMap, rawStatus, 0, vendorID)),
 			rawStatus, errorCode, receiptRaw, privacy, fileOrphan, err)
 	}
 	// The vendor that SENT the message (a TX row, when the receipt came in on
@@ -202,6 +204,12 @@ func (s *Service) applyTo(ctx context.Context, k receiptKey, rawStatus, errorCod
 		}
 		return false, nil
 	}
+	// The wire log's rows for this receipt go under the messages it matched.
+	if k.token != "" {
+		for _, id := range msgIDs {
+			wire.Release([]string{k.token}, wire.Matched{MsgID: id, CompanyID: company, AccountID: accountID, Kind: dal.WireDLR, Privacy: privacy})
+		}
+	}
 	// The resolved form is exactly what the record and its concat_parts were
 	// stamped with at submit time, so keying the part-tracker / status-stamp on it
 	// matches the stored rows.
@@ -209,7 +217,7 @@ func (s *Service) applyTo(ctx context.Context, k receiptKey, rawStatus, errorCod
 	// The receipt's own word, one of SMPP's eight (2026-09-23). The vendor's
 	// map is consulted first, so a vendor answering "2" or "DLVD" is read
 	// correctly; "" means the word means nothing to us.
-	stat := ParseStat(rawStatus, s.mapFor(statusMap, sender, vendorID))
+	stat := ParseStat(rawStatus, s.mapFor(statusMap, rawStatus, sender, vendorID))
 	st := stat.Record()
 	// [SCOPE P3-3.9.4] A per-vendor rule for this receipt's ERROR code, if the
 	// vendor opted in. Applied after the generic mapping, because a rule

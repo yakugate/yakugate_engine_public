@@ -1,0 +1,12 @@
+-- Mute a vendor status code's alerts (Saleem, 26 Nov 2026: "i have disabled
+-- warning alerts on vendor error codes 88 but still getting notification").
+-- The twin of migrations/config/mssql/0207_vendor_status_code_mute.sql.
+--
+-- Every answer that matches a Status Codes row raises a vendor_code event
+-- while it keeps coming (go-live test P3 D5, 12 Oct 2026): the alert email,
+-- the portal bell and push, Monitoring's events. mute_alert = 1 keeps the
+-- row's action and its count in Monitoring's "vendor codes" but raises no
+-- event. Off (0) by default: nothing goes quiet until someone mutes a code.
+-- The old `alert` column was never read and stays as it is.
+-- An engine older than this ignores the column. Run again, it changes nothing.
+ALTER TABLE vendor_status_codes ADD COLUMN mute_alert TINYINT(1) NOT NULL DEFAULT 0;

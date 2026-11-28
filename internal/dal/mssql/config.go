@@ -374,21 +374,22 @@ var (
 	stQueueTableDrop  = addConfig("config.queue_table_drop", "DROP TABLE IF EXISTS [queue_<cid>]")
 )
 
+// The queue table's name is the queue store's own (qTable, 25 Nov 2026).
 func (v *VendorQueueTables) Make(ctx context.Context, cid string) error {
 	_ = stQueueTableMake
-	return v.cloner.CreateLike(ctx, "queue_template", "queue_"+cid)
+	return v.cloner.CreateLike(ctx, "queue_template", qTable(cid))
 }
 
 func (v *VendorQueueTables) Count(ctx context.Context, cid string) (int, error) {
 	_ = stQueueTableCount
 	var n int
-	err := v.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+quoteIdent("queue_"+cid)).Scan(&n)
+	err := v.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+quoteIdent(qTable(cid))).Scan(&n)
 	return n, err
 }
 
 func (v *VendorQueueTables) Drop(ctx context.Context, cid string) error {
 	_ = stQueueTableDrop
-	_, err := v.db.ExecContext(ctx, "DROP TABLE IF EXISTS "+quoteIdent("queue_"+cid))
+	_, err := v.db.ExecContext(ctx, "DROP TABLE IF EXISTS "+quoteIdent(qTable(cid)))
 	return err
 }
 

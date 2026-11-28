@@ -9,6 +9,7 @@ import (
 
 	"github.com/yakugate/yakugate/internal/billing"
 	"github.com/yakugate/yakugate/internal/billingstore"
+	"github.com/yakugate/yakugate/internal/dal"
 	"github.com/yakugate/yakugate/internal/deployment"
 	"github.com/yakugate/yakugate/internal/mask"
 	"github.com/yakugate/yakugate/internal/model"
@@ -16,6 +17,7 @@ import (
 	"github.com/yakugate/yakugate/internal/platform/logging"
 	"github.com/yakugate/yakugate/internal/receiptpolicy"
 	"github.com/yakugate/yakugate/internal/vendorquality"
+	"github.com/yakugate/yakugate/internal/wire"
 )
 
 // Receipts in Redis: one SET when the vendor takes a message, one GETDEL when
@@ -168,7 +170,9 @@ type ManyFacts interface {
 // is delivered (the part that completes the count closes it). ready=true goes
 // to exactly one caller; finalAlready to every part after the close.
 type PartMarker interface {
-	MarkPart(ctx context.Context, msgID string, parts int, st model.Status, life time.Duration) (agg model.Status, ready, finalAlready bool, err error)
+	// part (1-based) is the part the receipt is for: each part counts once,
+	// whichever try of the message it came from (NEWC-F3); 0 = not named.
+	MarkPart(ctx context.Context, msgID string, part, parts int, st model.Status, life time.Duration) (agg model.Status, ready, finalAlready bool, err error)
 }
 
 // FirstPartMarker is the part tracker for a vendor whose first final closes
@@ -221,6 +225,10 @@ type ReceiptWrite struct {
 	// fee's selling rate and the vendor's receipt cost; 0 = not booked.
 	SellRate int64 `json:"sr,omitempty"`
 	BuyRate  int64 `json:"br,omitempty"`
+	// What SMS bundles paid for the message it delivered (hot/0087).
+	BundleID    int64 `json:"bi,omitempty"`
+	BundleUnits int64 `json:"bu,omitempty"`
+	BundleLeft  int64 `json:"bl,omitempty"`
 	// Charge is what an older build put here. Read by nothing now.
 	Charge string `json:"cg,omitempty"`
 	// Tries counts how often this work was put back, and After (Unix
@@ -232,6 +240,9 @@ type ReceiptWrite struct {
 // setBooked puts on a receipt's row what it booked, as rate version ids.
 func (w *ReceiptWrite) setBooked(bs []billing.Booking) {
 	w.SellRate, w.BuyRate = billing.BookedRates(bs)
+	if bm := bundleMarkOf(bs); bm != nil {
+		w.BundleID, w.BundleUnits, w.BundleLeft = bm.ID, bm.Units, bm.Left
+	}
 }
 
 // RecordWriter takes a receipt's database work to be done later, in batches.
@@ -321,7 +332,7 @@ func noteFastTrouble(format string, a ...any) {
 // map of the row it came in on (the sending vendor is not known before its
 // facts are read): it decides between GETDEL and GET.
 func (s *Service) closingWord(r ReceiptIn) bool {
-	return ParseStat(r.RawStatus, s.mapFor(r.StatusMap, 0, r.VendorID)).Final()
+	return ParseStat(r.RawStatus, s.mapFor(r.StatusMap, r.RawStatus, 0, r.VendorID)).Final()
 }
 
 // applyRedis is one receipt's path with the facts in Redis: look (GETDEL for
@@ -397,7 +408,7 @@ func (s *Service) handleTaken(ctx context.Context, r ReceiptIn, found string, fs
 		if sender == 0 {
 			sender = r.VendorID
 		}
-		if ParseStat(r.RawStatus, s.mapFor(r.StatusMap, sender, r.VendorID)).Final() {
+		if ParseStat(r.RawStatus, s.mapFor(r.StatusMap, r.RawStatus, sender, r.VendorID)).Final() {
 			taken, err := s.facts.Take(ctx, scope, found, r.Number)
 			if err != nil {
 				noteFastTrouble("the receipt facts could not be read (%v) — receipts are kept and looked up again", err)
@@ -445,13 +456,18 @@ type done struct {
 // in hand, and what it leaves behind. closing says this receipt took them.
 func (s *Service) decide(ctx context.Context, r ReceiptIn, found string, f Facts, closing bool) *done {
 	d := &done{f: f, r: r, scope: s.scope(r.VendorID), found: found}
+	// The wire log's rows for this receipt go under its message.
+	if r.WireToken != "" {
+		wire.Release([]string{r.WireToken}, wire.Matched{MsgID: f.MsgID, CompanyID: f.Company(), AccountID: f.AccountID,
+			Kind: dal.WireDLR, Part: f.Part, Privacy: f.Privacy})
+	}
 	// The vendor that SENT the message (groups.go): its receipts, verdicts,
 	// quality and code rules these are. r.VendorID is the row it came in on.
 	d.sender = f.VendorID
 	if d.sender == 0 {
 		d.sender = r.VendorID
 	}
-	stat := ParseStat(r.RawStatus, s.mapFor(r.StatusMap, d.sender, r.VendorID))
+	stat := ParseStat(r.RawStatus, s.mapFor(r.StatusMap, r.RawStatus, d.sender, r.VendorID))
 	st := stat.Record()
 	overrideAction := ""
 	if s.overrides != nil && r.ErrorCode != "" {
@@ -534,7 +550,7 @@ func (s *Service) decide(ctx context.Context, r ReceiptIn, found string, f Facts
 			agg = st
 			ready, already, err = fm.MarkFirstPart(ctx, f.MsgID, f.Wait)
 		} else if pm, ok := s.facts.(PartMarker); ok {
-			agg, ready, already, err = pm.MarkPart(ctx, f.MsgID, f.Parts, st, f.Wait)
+			agg, ready, already, err = pm.MarkPart(ctx, f.MsgID, f.Part, f.Parts, st, f.Wait)
 		} else {
 			return d
 		}

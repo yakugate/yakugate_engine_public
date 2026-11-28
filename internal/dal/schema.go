@@ -53,6 +53,10 @@ type Schema interface {
 	// Seed runs seedSQL once per marker, on a connection of its own; seeded
 	// is false when the marker says it has run.
 	Seed(ctx context.Context, marker, seedSQL string) (seeded bool, err error)
+	// Mark writes version into schema_migrations when it is not there: a row
+	// that stands for something done rather than a file run (the Admin API
+	// tables a SQL Server migration carries, "admin/<file>", "admin-head/<file>").
+	Mark(ctx context.Context, version string) error
 	// AddLateKeys adds to the clones the template keys that only make a
 	// screen fast, on a small pool of its own; one process at a time does it
 	// and nobody waits for the other.

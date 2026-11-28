@@ -140,15 +140,38 @@ func (p *Process) blockByCode(v vendorConn, m model.Message, code string) {
 // "permanent", consulting the vendor's vendor_status_codes overrides before
 // falling back to the standard SMPP defaults (item 3.2: use status codes).
 func (p *Process) classify(vendorID int64, status uint32) string {
+	a, _ := p.classifyRule(vendorID, status)
+	return a
+}
+
+// codeRule is what the vendor's own Status Codes row said about an answer,
+// beyond its action: whether there was one (ruled), and where its retry
+// goes (retryOn: "next", "same", "" = as before).
+type codeRule struct {
+	ruled   bool
+	retryOn string
+}
+
+// classifyRule is classify, also saying whether a row of the vendor's
+// decided it, and where that row's retry goes (14 Nov 2026).
+func (p *Process) classifyRule(vendorID int64, status uint32) (string, codeRule) {
 	// The vendor's own rows win first, ESME_ROK included (PO 2026-09-17,
 	// "override with warning"): a vendor that answers OK to everything and
 	// reports the real outcome elsewhere can have its OK turned into retry
 	// or failure. The Admin API and the popup warn when such a row is saved,
 	// because a mistaken one fails every message. Until then a code-0 row
 	// could never fire (TC-P3-61).
-	if action, ok := p.statusCodeAction(vendorID, "submit", status); ok {
-		return action
+	if p.vstatus != nil {
+		if r, ok := p.vstatus.Submit(vendorID, status); ok {
+			return r.Action, codeRule{ruled: true, retryOn: r.RetryOn}
+		}
 	}
+	return p.classifyDefault(vendorID, status), codeRule{}
+}
+
+// classifyDefault is the answer's reading when no row of the vendor's
+// matches it.
+func (p *Process) classifyDefault(_ int64, status uint32) string {
 	if status == pdu.ESME_ROK {
 		return "success"
 	}

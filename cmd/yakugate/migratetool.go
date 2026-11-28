@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/yakugate/yakugate/internal/platform/bootstrap"
 	"github.com/yakugate/yakugate/internal/platform/config"
@@ -69,6 +71,12 @@ func (t *migrateTool) run() int {
 		// place a caller has to think about.
 		os.Setenv("YAKU_AUTO_SEED", "true")
 	}
+	// YAKU_AUTO_MIGRATE is for roles at their start; the migrate command
+	// always migrates. Set before the settings file is read (the environment
+	// wins over the file), so a file with YAKU_AUTO_MIGRATE=false no longer
+	// makes this command skip every migration and still say "up to date"
+	// (release test of 1.3.0, 23 Nov 2026, MIG-F1).
+	os.Setenv("YAKU_AUTO_MIGRATE", "true")
 	if _, err := config.LoadFile(t.cfgPath); err != nil {
 		fmt.Fprintln(os.Stderr, red(os.Stderr, "yakugate: migrate: "+err.Error()))
 		return 1
@@ -80,7 +88,21 @@ func (t *migrateTool) run() int {
 		fmt.Fprintln(os.Stderr, red(os.Stderr, "yakugate: migrate: "+p))
 		return 1
 	}
-	if err := bootstrap.Ensure(context.Background(), cfg); err != nil {
+	// Ctrl+C (or a stop) ends the statement running on the server too, not
+	// only this process: a migration left waiting for a table lock holds up
+	// every write to that table behind it (MIG-F2, 23 Nov 2026). A second
+	// Ctrl+C ends the process at once.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
+	if err := bootstrap.Ensure(ctx, cfg); err != nil {
+		if ctx.Err() != nil {
+			fmt.Fprintln(os.Stderr, red(os.Stderr, "yakugate: migrate: stopped — the statement that was running was ended on the server; run migrate again to go on from it"))
+			return 130
+		}
 		fmt.Fprintln(os.Stderr, red(os.Stderr, "yakugate: migrate: "+err.Error()))
 		return 1
 	}

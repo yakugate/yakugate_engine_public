@@ -21,6 +21,14 @@ const (
 	BackendMSSQL Backend = "mssql"
 	BackendRedis Backend = "redis"
 	BackendMongo Backend = "mongo"
+
+	// BackendSQL is the word a store setting uses for "the install's SQL
+	// database" (Saleem, 13 Nov 2026: settings name what a store is, not a
+	// brand). Load turns it into mysql or mssql by the store's DSN: one
+	// written sqlserver:// is SQL Server, any other MySQL. It is the default
+	// of every SQL store setting. The old words mysql and mssql are still
+	// read, so a settings file written before keeps working.
+	BackendSQL Backend = "sqldatabase"
 )
 
 // Config holds per-role connection selection. Each store role (queue, hot, cold) [SCOPE P1-CFG four stores]
@@ -73,10 +81,18 @@ type Config struct {
 	ColdBackend Backend
 	ColdDSN     string
 
+	// Store 5 — Campaigns (bulk campaigns, 19 Nov 2026): the rows of the
+	// files uploaded for a campaign, its prepared rows, the rows dropped and
+	// the jobs that prepare and send it. Its own database, on any server, of
+	// the install's one SQL type. Unset DSN = campaigns are off on this
+	// gateway (CampaignOn).
+	CampaignBackend Backend
+	CampaignDSN     string
+
 	// A read DSN beside each store's own (readwrite.go, 2026-10-13:
 	// YAKU_CONFIG_READ_DSN, YAKU_HOT_READ_DSN …): the whole DSN that store's
 	// reads may use, "" when it is read where it is written.
-	ConfigReadDSN, HotReadDSN, QueueReadDSN, HLRReadDSN, ColdReadDSN string
+	ConfigReadDSN, HotReadDSN, QueueReadDSN, HLRReadDSN, ColdReadDSN, CampaignReadDSN string
 
 	// Redis hot-path offload — ONE Redis, primary + failover (PO 2026-07-26,
 	// superseding the earlier two-Redis "queue on #2" model):
@@ -259,6 +275,28 @@ func (c Config) HLRSeparate() bool {
 	return c.HLRDSN != "" && strings.TrimSpace(c.HLRDSN) != strings.TrimSpace(c.QueueDSN)
 }
 
+// CampaignOn reports whether bulk campaigns run on this gateway: the
+// campaign database is set (YAKU_CAMPAIGN_DSN). Off, the bulk-prep and
+// bulk-run roles say so and idle.
+func (c Config) CampaignOn() bool { return strings.TrimSpace(c.CampaignDSN) != "" }
+
+// CampaignStore is the campaign database: its type and DSN
+// (YAKU_CAMPAIGN_BACKEND, MySQL or SQL Server by the DSN). ("", "") when
+// campaigns are off.
+func (c Config) CampaignStore() (Backend, string) {
+	if !c.CampaignOn() {
+		return "", ""
+	}
+	switch b := Backend(strings.ToLower(strings.TrimSpace(string(c.CampaignBackend)))); b {
+	case BackendMSSQL, BackendMySQL:
+		return b, c.CampaignDSN
+	}
+	if IsSQLServerDSN(c.CampaignDSN) {
+		return BackendMSSQL, c.CampaignDSN
+	}
+	return BackendMySQL, c.CampaignDSN
+}
+
 // RedisSentinel reports whether Redis is reached through Sentinel.
 func (c Config) RedisSentinel() bool { return len(c.RedisSentinelAddrs) > 0 }
 
@@ -281,19 +319,19 @@ func (c Config) RedisWhere() string {
 func (c Config) RedisProblem() string {
 	if c.QueueBackend == BackendRedis {
 		if !c.QueuesInRedis() {
-			return "YAKU_QUEUE_BACKEND=redis keeps the queues in Redis: set the queues' own Redis (YAKU_QUEUE_REDIS_ADDR, or YAKU_QUEUE_REDIS_SENTINEL_ADDRS + YAKU_QUEUE_REDIS_MASTER_NAME) or the main one (YAKU_REDIS_ADDR or its Sentinel lines), or set YAKU_QUEUE_BACKEND=mysql"
+			return "YAKU_QUEUE_BACKEND=redis keeps the queues in Redis: set the queues' own Redis (YAKU_QUEUE_REDIS_ADDR, or YAKU_QUEUE_REDIS_SENTINEL_ADDRS + YAKU_QUEUE_REDIS_MASTER_NAME) or the main one (YAKU_REDIS_ADDR or its Sentinel lines), or set YAKU_QUEUE_BACKEND=sqldatabase"
 		}
 		if c.QueueDSN != "" && !c.queueDSNIsSQL() {
 			return "with YAKU_QUEUE_BACKEND=redis the queues are in Redis (YAKU_QUEUE_REDIS_* or the main Redis lines); YAKU_QUEUE_DSN is not a Redis address — remove it"
 		}
 		if _, d := c.HLRStore(); d == "" {
-			return "with YAKU_QUEUE_BACKEND=redis no queue is kept in MySQL, but the HLR data and HTTP vendor sessions are: set YAKU_HLR_DSN to their MySQL database"
+			return "with YAKU_QUEUE_BACKEND=redis no queue is kept in the SQL database, but the HLR data and HTTP vendor sessions are: set YAKU_HLR_DSN to their SQL database"
 		}
 	}
 	switch c.HLRBackend {
 	case "", BackendMySQL, BackendMSSQL:
 	default:
-		return fmt.Sprintf("YAKU_HLR_BACKEND=%s: the HLR data lives in mysql (or mssql)", c.HLRBackend)
+		return fmt.Sprintf("YAKU_HLR_BACKEND=%s: the HLR data lives in the SQL database (sqldatabase)", c.HLRBackend)
 	}
 	// The main Redis and the queues' own: the same rules for each.
 	if p := redisLinesProblem(redisNames{"YAKU_REDIS_ADDR", "YAKU_REDIS_FAILOVER_ADDR", "YAKU_REDIS_SENTINEL_ADDRS", "YAKU_REDIS_MASTER_NAME"},
@@ -378,16 +416,18 @@ func Load() Config {
 		}
 	}
 	c := Config{
-		QueueBackend:      Backend(env("YAKU_QUEUE_BACKEND", "mysql")),
+		QueueBackend:      Backend(env("YAKU_QUEUE_BACKEND", string(BackendSQL))),
 		QueueDSN:          env("YAKU_QUEUE_DSN", ""),
 		HLRBackend:        Backend(strings.ToLower(strings.TrimSpace(env("YAKU_HLR_BACKEND", "")))),
 		HLRDSN:            env("YAKU_HLR_DSN", ""),
-		ConfigBackend:     Backend(env("YAKU_CONFIG_BACKEND", "mysql")),
+		ConfigBackend:     Backend(env("YAKU_CONFIG_BACKEND", string(BackendSQL))),
 		ConfigDSN:         env("YAKU_CONFIG_DSN", ""),
-		HotBackend:        Backend(env("YAKU_HOT_BACKEND", "mysql")),
+		HotBackend:        Backend(env("YAKU_HOT_BACKEND", string(BackendSQL))),
 		HotDSN:            env("YAKU_HOT_DSN", ""),
-		ColdBackend:       Backend(env("YAKU_COLD_BACKEND", "mysql")),
+		ColdBackend:       Backend(env("YAKU_COLD_BACKEND", string(BackendSQL))),
 		ColdDSN:           env("YAKU_COLD_DSN", ""),
+		CampaignBackend:   Backend(strings.ToLower(strings.TrimSpace(env("YAKU_CAMPAIGN_BACKEND", "")))),
+		CampaignDSN:       env("YAKU_CAMPAIGN_DSN", ""),
 		RedisAddr:         env("YAKU_REDIS_ADDR", ""),
 		RedisPassword:     env("YAKU_REDIS_PASSWORD", ""),
 		RedisFailoverAddr: env("YAKU_REDIS_FAILOVER_ADDR", ""),
@@ -429,9 +469,9 @@ func Load() Config {
 		c.ConfigDSN, c.ConfigBackend = c.HotDSN, c.HotBackend
 	}
 	c.resolveDSNRefs()
-	// A store whose backend is not set and whose DSN is a SQL Server one is
-	// on SQL Server (DAL plan, step 4): an install on SQL Server need not
-	// repeat "mssql" for every store. A MySQL install changes nothing.
+	// A store set to sqldatabase (or not set) takes its database from its
+	// DSN: SQL Server when the DSN is written sqlserver://, else MySQL (DAL
+	// plan, step 4; the word since 13 Nov 2026).
 	c.backendsFromDSNs()
 	// Each store's read DSN (YAKU_<STORE>_READ_DSN): before the session time
 	// zone below, so a read DSN gets it too.
@@ -449,12 +489,21 @@ func Load() Config {
 		c.ConfigDSN = UTCSession(c.ConfigDSN)
 		c.ConfigReadDSN = UTCSession(c.ConfigReadDSN)
 	}
+	// The campaign database too: its times (schedule, claims, sent) are UTC.
+	if c.CampaignBackend == BackendMySQL {
+		c.CampaignDSN = UTCSession(c.CampaignDSN)
+		c.CampaignReadDSN = UTCSession(c.CampaignReadDSN)
+	}
 	return c
 }
 
-// backendsFromDSNs puts a store on SQL Server when its backend setting is
-// not set and its DSN is in the sqlserver:// form. A setting that IS set is
-// never changed: SQLProblem says when it does not match its DSN.
+// backendsFromDSNs names each SQL store's database from its DSN when its
+// setting says sqldatabase or is not set: SQL Server for a DSN in the
+// sqlserver:// form, else MySQL. An HLR store with no setting and no DSN of
+// its own stays "" (it is the queue database's), and so does a campaign
+// store with no DSN (campaigns off). A setting that names a
+// database (the old words mysql, mssql) is never changed: SQLProblem says
+// when it does not match its DSN.
 func (c *Config) backendsFromDSNs() {
 	for _, s := range []struct {
 		name string
@@ -465,9 +514,27 @@ func (c *Config) backendsFromDSNs() {
 		{"YAKU_HOT_BACKEND", &c.HotBackend, c.HotDSN},
 		{"YAKU_QUEUE_BACKEND", &c.QueueBackend, c.QueueDSN},
 		{"YAKU_HLR_BACKEND", &c.HLRBackend, c.HLRDSN},
+		{"YAKU_COLD_BACKEND", &c.ColdBackend, c.ColdDSN},
+		{"YAKU_CAMPAIGN_BACKEND", &c.CampaignBackend, c.CampaignDSN},
 	} {
-		if strings.TrimSpace(os.Getenv(s.name)) == "" && IsSQLServerDSN(s.dsn) {
-			*s.b = BackendMSSQL
+		v := Backend(strings.ToLower(strings.TrimSpace(string(*s.b))))
+		if s.b == &c.CampaignBackend && strings.TrimSpace(s.dsn) == "" {
+			// Campaigns off: no database to name.
+			continue
+		}
+		unset := strings.TrimSpace(os.Getenv(s.name)) == ""
+		// Not set: the default, or a value copied from another store (the
+		// settings store from the record store's) — a copied mongo or mssql
+		// is kept as it is.
+		if v == BackendSQL || (unset && (v == "" || v == BackendMySQL)) {
+			switch {
+			case IsSQLServerDSN(s.dsn):
+				*s.b = BackendMSSQL
+			case v == "" && strings.TrimSpace(s.dsn) == "":
+				// nothing set, nothing to read it from: left as it was
+			default:
+				*s.b = BackendMySQL
+			}
 		}
 	}
 }
@@ -478,6 +545,11 @@ func (c *Config) backendsFromDSNs() {
 // on it, as on RedisProblem: it would otherwise fail later, on its first
 // query, with the driver's words.
 func (c Config) SQLProblem() string {
+	switch c.CampaignBackend {
+	case "", BackendSQL, BackendMySQL, BackendMSSQL:
+	default:
+		return fmt.Sprintf("YAKU_CAMPAIGN_BACKEND=%s: the campaign database is a SQL database (sqldatabase)", c.CampaignBackend)
+	}
 	for _, s := range []struct {
 		name, dsnName string
 		b             Backend
@@ -487,6 +559,7 @@ func (c Config) SQLProblem() string {
 		{"YAKU_HOT_BACKEND", "YAKU_HOT_DSN", c.HotBackend, c.HotDSN},
 		{"YAKU_QUEUE_BACKEND", "YAKU_QUEUE_DSN", c.QueueBackend, c.QueueDSN},
 		{"YAKU_HLR_BACKEND", "YAKU_HLR_DSN", c.HLRBackend, c.HLRDSN},
+		{"YAKU_CAMPAIGN_BACKEND", "YAKU_CAMPAIGN_DSN", c.CampaignBackend, c.CampaignDSN},
 	} {
 		dsn := strings.TrimSpace(s.dsn)
 		if dsn == "" {
@@ -495,9 +568,9 @@ func (c Config) SQLProblem() string {
 		b := Backend(strings.ToLower(strings.TrimSpace(string(s.b))))
 		switch {
 		case b == BackendMSSQL && !IsSQLServerDSN(dsn):
-			return fmt.Sprintf("%s=mssql, but %s is not a SQL Server DSN: write it sqlserver://USER:PASSWORD@HOST:1433?database=NAME", s.name, s.dsnName)
+			return fmt.Sprintf("%s=mssql, but %s is not a SQL Server DSN: write it sqlserver://USER:PASSWORD@HOST:1433?database=NAME, or set %s=sqldatabase", s.name, s.dsnName, s.name)
 		case (b == BackendMySQL || b == "") && IsSQLServerDSN(dsn):
-			return fmt.Sprintf("%s is a SQL Server DSN, but %s says mysql: set %s=mssql (or remove that line)", s.dsnName, s.name, s.name)
+			return fmt.Sprintf("%s is a SQL Server DSN, but %s says mysql: set %s=sqldatabase (or remove that line)", s.dsnName, s.name, s.name)
 		}
 	}
 	return ""
@@ -548,7 +621,7 @@ func (c *Config) resolveDSNRefs() {
 		dst  *string
 	}{
 		{"YAKU_QUEUE_DSN", &c.QueueDSN}, {"YAKU_HLR_DSN", &c.HLRDSN}, {"YAKU_CONFIG_DSN", &c.ConfigDSN},
-		{"YAKU_HOT_DSN", &c.HotDSN}, {"YAKU_COLD_DSN", &c.ColdDSN},
+		{"YAKU_HOT_DSN", &c.HotDSN}, {"YAKU_COLD_DSN", &c.ColdDSN}, {"YAKU_CAMPAIGN_DSN", &c.CampaignDSN},
 	} {
 		if !secrets.IsRef(*p.dst) {
 			continue

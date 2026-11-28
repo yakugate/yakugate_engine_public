@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/yakugate/yakugate/internal/provision"
 	"github.com/yakugate/yakugate/internal/sendplan"
 )
 
@@ -182,6 +183,62 @@ func (e *ruleEditor) editPrices() bool {
 		}
 		v.BuyRateCardID, v.SellRateCardID = buy, sell
 		d.whereTouched = true
+		if !e.editSenderBuyCards(v) && p.ended {
+			return false
+		}
+	}
+}
+
+// editSenderBuyCards gives a vendor a buy card for this rule per short code
+// of the vendor (send_plan sender_buy_cards, Saleem 19 Nov 2026): a message
+// sent to it with that sender is bought by the card first. Asked only for a
+// vendor that has short codes. ok=false: backed out.
+func (e *ruleEditor) editSenderBuyCards(v *sendplan.Vendor) bool {
+	p := e.p
+	vd, err := p.store.GetVendor(e.ctx, v.VendorID)
+	if err != nil || len(vd.ShortCodes) == 0 {
+		return true
+	}
+	for {
+		p.printf("\n  Buy price per short code of %s, for this rule: a message sent with the short code\n", e.vname(v.VendorID))
+		p.printf("  is bought by its card first (then the vendor's own card for it, then the buy price above).\n")
+		for _, sc := range vd.ShortCodes {
+			name := "none"
+			if id := v.SenderBuyCard(sc); id != 0 {
+				name = e.cardName(id)
+			}
+			p.printf("   %-16s %s\n", trim(sc, 16), name)
+		}
+		sender, ok := p.ask(e.sc, "Short code to change (Enter = done)")
+		if !ok || sender == "0" {
+			return false
+		}
+		if sender == "" {
+			return true
+		}
+		if _, err := provision.CleanVendorSenderCard(vd.ShortCodes, sender, nil, nil); err != nil {
+			p.refusal(err)
+			continue
+		}
+		sender = strings.TrimSpace(sender)
+		card, ok := e.pickCard("buy", "MT", "none for this short code", v.SenderBuyCard(sender))
+		if !ok {
+			if p.ended {
+				return false
+			}
+			continue
+		}
+		var out []sendplan.SenderCard
+		for _, c := range v.SenderBuyCards {
+			if c.Sender != sender {
+				out = append(out, c)
+			}
+		}
+		if card != 0 {
+			out = append(out, sendplan.SenderCard{Sender: sender, RateCardID: card})
+		}
+		v.SenderBuyCards = out
+		e.d.whereTouched = true
 	}
 }
 

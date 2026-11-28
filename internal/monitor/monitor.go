@@ -269,22 +269,27 @@ func (s *Stats) AcceptLatency(user string, d time.Duration) {
 	a.mu.Unlock()
 }
 
-// Message records one recipient-level outcome for an account.
+// Message records one recipient-level outcome for an account, counted in
+// PACKETS (Saleem, 11 Nov 2026: "counting should be in packets everywhere"):
+// a 3-part message is 3 accepted, or 3 refused when its parts are known
+// (a refusal before the text is planned counts 1). Accepted was a count of
+// messages until then; Segments is kept as it was, and now equals it.
 func (s *Stats) Message(user string, segments int, accepted bool) {
 	a := s.account(user)
 	a.mu.Lock()
 	a.lastSeen = time.Now()
 	a.mu.Unlock()
+	packets := int64(max(segments, 1))
 	if accepted {
-		s.Accepted.Add(1)
-		a.Accepted.Add(1)
+		s.Accepted.Add(packets)
+		a.Accepted.Add(packets)
 		if segments > 0 {
 			s.Segments.Add(int64(segments))
 			a.Segments.Add(int64(segments))
 		}
 	} else {
-		s.Rejected.Add(1)
-		a.Rejected.Add(1)
+		s.Rejected.Add(packets)
+		a.Rejected.Add(packets)
 	}
 }
 

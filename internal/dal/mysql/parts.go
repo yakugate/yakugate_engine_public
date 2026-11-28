@@ -225,10 +225,13 @@ func (s *Store) markPartOnce(ctx context.Context, vendorID int64, vendorMsgID st
 
 // aggregateOf is the group verdict from its part rows: one broken part breaks
 // the message; every part delivered delivers it; otherwise it is still sent.
+// Delivered parts are counted by part number: a long message sent again whole
+// has a row a part a try, and try 1's parts 1 and 3 with try 2's part 1 made
+// three "delivered" while part 2 was still out (NEWC-F3, 23 Nov 2026).
 func aggregateOf(ctx context.Context, tx *sql.Tx, msgID string, total int) (model.Status, error) {
 	var delivered, bad int
 	if err := tx.QueryRowContext(ctx,
-		`SELECT COALESCE(SUM(status='delivered'),0), COALESCE(SUM(status IN ('failed','expired')),0)
+		`SELECT COUNT(DISTINCT CASE WHEN status='delivered' THEN part_seq END), COALESCE(SUM(status IN ('failed','expired')),0)
 		 FROM concat_parts WHERE msg_id=? FOR UPDATE`, msgID).Scan(&delivered, &bad); err != nil {
 		return "", err
 	}

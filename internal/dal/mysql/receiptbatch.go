@@ -171,6 +171,10 @@ func (s *Store) writeReceiptTable(ctx context.Context, table string, rows []Rece
 		if e != nil {
 			return e
 		}
+		senders, e := batchSenders(ctx, tx, mtTable, rejTable, rows, todo, mts)
+		if e != nil {
+			return e
+		}
 		if receiptBatchBetween != nil {
 			receiptBatchBetween()
 		}
@@ -203,7 +207,11 @@ func (s *Store) writeReceiptTable(ctx context.Context, table string, rows []Rece
 					closing = append(closing, r.MsgID)
 					mt := mts[r.MsgID]
 					mt.status = r.ClosingStatus()
-					d.addMT(mt.key, mt.outcome(), 1)
+					units := int64(0)
+					if !r.RecordedOnly {
+						units = closeUnits(r.BundleID, r.BundleUnits)
+					}
+					d.addMT(mt.key, mt.closeCounts(units), 1)
 				default:
 					// Closed already (another receipt, or a refusal at
 					// submission): this one is evidence.
@@ -230,11 +238,13 @@ func (s *Store) writeReceiptTable(ctx context.Context, table string, rows []Rece
 				rowStatus = r.ClosingStatus()
 			}
 			sb = append(sb, receiptRowValue)
+			bid, bunits, bleft := bundleArgs(final != nil && !r.RecordedOnly, r.BundleID, r.BundleUnits, r.BundleLeft)
 			args = append(args, r.MsgID, r.AccountID, receiptSource(r.Source, r.Raw), nz(r.VendorID), nsStr(r.VendorMsgID),
 				nzInt(r.Part), nil, nsStr(rowStatus),
 				nsStr(r.Stat), nsStr(trunc(r.ErrorCode, 32)), nsStr(trunc(r.Raw, 512)), final, nsStr(r.Deployment), done,
-				nz(sell), nz(buy), nsFx(fx), ackAtArg(at))
-			d.addReceipt(at, r.AccountID, r.VendorID, r.Stat, r.ErrorCode)
+				nz(sell), nz(buy), nsFx(fx), bid, bunits, bleft, ackAtArg(at))
+			so := senders[r.MsgID]
+			d.addReceipt(at, r.AccountID, r.VendorID, so.mcc, so.mnc, so.sender, so.msgType, so.bulk, r.Stat, r.ErrorCode)
 		}
 		if len(sb) == 0 {
 			return nil
@@ -338,6 +348,56 @@ func receiptsNotWritten(ctx context.Context, x dbtx, table string, rows []Receip
 		if !have[key(r.MsgID, r.VendorMsgID, r.Stat, r.Status, trunc(r.ErrorCode, 32))] {
 			out = append(out, i)
 		}
+	}
+	return out, nil
+}
+
+// batchSenders is the sender, the transaction type, the bulk campaign and the
+// network of each receipt's message in rows[todo…], for summary_dlr
+// (hot/0085, hot/0086, hot/0088, hot/0094): the MT row
+// already read for a closing receipt, else the message's mt_ row read by its
+// key, else its refusal's. A message in neither has '' (a receipt that waits
+// for its record is not counted now).
+func batchSenders(ctx context.Context, x dbtx, mtTable, rejTable string, rows []ReceiptRow, todo []int, mts map[string]mtRow) (map[string]sendOf, error) {
+	out := make(map[string]sendOf, len(todo))
+	var need []string
+	for _, i := range todo {
+		id := rows[i].MsgID
+		if _, done := out[id]; done {
+			continue
+		}
+		if r, ok := mts[id]; ok {
+			out[id] = sendOf{sender: r.key.sender, msgType: r.key.msgType, bulk: r.key.bulk, mcc: r.key.mcc, mnc: r.key.mnc}
+			continue
+		}
+		out[id] = sendOf{}
+		need = append(need, id)
+	}
+	if len(need) == 0 {
+		return out, nil
+	}
+	sort.Strings(need)
+	got, err := sendersIn(ctx, x, mtTable, "sender", need)
+	if err != nil {
+		return nil, err
+	}
+	var still []string
+	for _, id := range need {
+		if v, ok := got[id]; ok {
+			out[id] = v
+		} else {
+			still = append(still, id)
+		}
+	}
+	if len(still) == 0 {
+		return out, nil
+	}
+	got, err = sendersIn(ctx, x, rejTable, "sender_id", still)
+	if err != nil {
+		return nil, err
+	}
+	for id, v := range got {
+		out[id] = v
 	}
 	return out, nil
 }

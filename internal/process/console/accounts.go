@@ -73,6 +73,12 @@ func (p *Process) addAccount(ctx context.Context, sc *bufio.Scanner) {
 	if !ok {
 		return
 	}
+	// How it pays (config/0192, 19 Nov 2026), beside the charge point.
+	a.BundleUse, ok = p.askChoice(sc, "Pays with", provision.BundleUseChoices(), "bundle first",
+		"bundle first = an active bundle, then the balance; bundle only = bundle units only (a message no bundle covers is refused); balance only = bundles never used")
+	if !ok {
+		return
+	}
 	if a.SMPP {
 		a.MultipartMode, ok = p.askChoice(sc, "Long inbound messages", []string{"udh", "tlv"}, "udh",
 			"udh = concatenated parts; tlv = the whole message in one message_payload, SMPP 3.4+ binds only")
@@ -169,6 +175,8 @@ func (p *Process) accountMenu(ctx context.Context, sc *bufio.Scanner, r provisio
 		opts = append(opts, item("4", "Delete — permanent"))
 		opts = append(opts, item("5", "Credentials — API token and password"))
 		opts = append(opts, item("6", "Webhooks — the DLR and MO webhook it uses"))
+		opts = append(opts, item("7", "Short codes — each sender's master number and transaction type"))
+		opts = append(opts, item("8", "Campaigns — how its bulk campaigns pay, pace and are told; STOP for the company"))
 		opts = append(opts, item("0", "Back"))
 		choice, ok := p.choose(sc, "Choose", "", opts)
 		if !ok {
@@ -179,6 +187,10 @@ func (p *Process) accountMenu(ctx context.Context, sc *bufio.Scanner, r provisio
 			p.credentialsMenu(ctx, sc, d.ID)
 		case "6":
 			p.accountWebhooks(ctx, sc, d)
+		case "7":
+			p.accountSenderMasters(ctx, sc, d)
+		case "8":
+			p.accountCampaigns(ctx, sc, d)
 		case "1":
 			p.viewAccount(d)
 			if c, err := p.store.GetCredentials(ctx, d.ID, true); err == nil {
@@ -200,6 +212,8 @@ func (p *Process) accountMenu(ctx context.Context, sc *bufio.Scanner, r provisio
 					return provision.SMPPWindowWords(d.AcceptWindow, "YAKU_SMPP_WINDOW")
 				case "deliver_window":
 					return provision.SMPPWindowWords(d.DeliverWindow, "YAKU_SMPP_DELIVER_WINDOW")
+				case "bundle_use":
+					return provision.BundleUseWords(d.BundleUse)
 				}
 				return ""
 			}, func(key, val string) error {
@@ -209,7 +223,12 @@ func (p *Process) accountMenu(ctx context.Context, sc *bufio.Scanner, r provisio
 				return p.store.UpdateAccount(ctx, d.ID, key, val)
 			})
 		case "3":
-			if err := p.store.SetAccountDisabled(ctx, d.ID, !d.Disabled); err != nil {
+			reason, note, ok := p.askStatusReason(sc, !d.Disabled)
+			if !ok {
+				p.printf("  Left as it was.\n")
+				return
+			}
+			if err := p.store.SetAccountDisabled(ctx, d.ID, !d.Disabled, reason, note); err != nil {
 				p.refusal(err)
 				return
 			}
@@ -248,6 +267,7 @@ func (p *Process) viewAccount(d provision.AccountDetail) {
 		{"Long inbound messages", orDefault(d.MultipartMode, "udh (default)")},
 		{"Throughput", throughput(d.Throughput)},
 		{"Charge point", d.ChargePoint},
+		{"Pays with", provision.BundleUseWords(d.BundleUse)},
 		{"Duplicate window", d.DedupeTTL},
 		{"Spam check", spamCheckLine(d)},
 		{"Allowed senders", provision.SenderListWords(d.AllowedSenders)},
@@ -269,4 +289,36 @@ func accountRows(accounts []provision.AccountRow) []opt {
 		out = append(out, row(a.ID, fmt.Sprintf("   %4d  %-16s %s", a.ID, trim(a.Username, 16), trim(a.Company, 24)), ""))
 	}
 	return out
+}
+
+// askStatusReason asks why an account is switched (customer scope PF-04, 18 Nov
+// 2026): a reason from the list to switch it off, then a note (needed with
+// "other"); switching on asks only an optional note. The rule itself is
+// provision.CleanStatusReason. ok=false: left as it was.
+func (p *Process) askStatusReason(sc *bufio.Scanner, disabling bool) (reason, note string, ok bool) {
+	if disabling {
+		var opts []opt
+		for i, r := range provision.StatusReasons {
+			opts = append(opts, item(fmt.Sprint(i+1), provision.StatusReasonWords(r)))
+		}
+		opts = append(opts, item("0", "Back"))
+		choice, ok := p.choose(sc, "Why is it switched off?", "", opts)
+		if !ok || choice == "0" {
+			return "", "", false
+		}
+		n, err := strconv.Atoi(choice)
+		if err != nil || n < 1 || n > len(provision.StatusReasons) {
+			return "", "", false
+		}
+		reason = provision.StatusReasons[n-1]
+	}
+	prompt := "Note (optional, Enter for none)"
+	if reason == "other" {
+		prompt = "Note — say why (needed with other)"
+	}
+	note, ok = p.ask(sc, prompt)
+	if !ok {
+		return "", "", false
+	}
+	return reason, note, true
 }

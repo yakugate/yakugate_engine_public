@@ -13,6 +13,7 @@ import (
 	"github.com/yakugate/yakugate/internal/dal"
 	"github.com/yakugate/yakugate/internal/deployment"
 	"github.com/yakugate/yakugate/internal/dialect"
+	"github.com/yakugate/yakugate/internal/model"
 )
 
 // buildDialect reassembles a dialect.Config from the dialect-mapping columns
@@ -287,7 +288,119 @@ func (l *MySQL) LoadAccounts(ctx context.Context) ([]Account, error) {
 	if err := l.mergeWorkflowSenders(ctx, out); err != nil {
 		return nil, err
 	}
+	// The promotional senders (config/0183). A store without the table
+	// stamps every message transactional, as an older engine does.
+	if err := l.mergePromoSenders(ctx, out); err != nil {
+		return nil, err
+	}
+	// The Promotional selling cards (config/0186), read apart: a store
+	// without the columns has none.
+	if cards, err := l.ref.PromoCards(ctx); err == nil || rowsErr(err) {
+		by := map[int64]dal.PromoCardRef{}
+		for _, c := range cards {
+			by[c.AccountID] = c
+		}
+		for i := range out {
+			if c, ok := by[out[i].ID]; ok {
+				out[i].DefaultMTPromoSellCard, out[i].DefaultMOPromoSellCard = c.MT, c.MO
+			}
+		}
+	}
+	// The cards per short code (config/0194), read apart: a store without
+	// the table has none.
+	if cards, err := l.ref.SenderRateCards(ctx); err == nil || rowsErr(err) {
+		by := map[int64]map[string][2]int64{}
+		for _, c := range cards {
+			if by[c.AccountID] == nil {
+				by[c.AccountID] = map[string][2]int64{}
+			}
+			by[c.AccountID][c.Sender] = [2]int64{c.MT, c.MO}
+		}
+		for i := range out {
+			out[i].SenderCards = by[out[i].ID]
+		}
+	}
+	// Bulk campaigns (config/0195, 0196), read apart: a store without the
+	// columns has every account at the defaults and no credit limits.
+	l.mergeCampaigns(ctx, out)
+	// How each account pays (config/0192), read apart: a store without the
+	// column has every account bundle first.
+	if uses, err := l.ref.BundleUses(ctx); err == nil || rowsErr(err) {
+		by := map[int64]string{}
+		for _, u := range uses {
+			by[u.AccountID] = u.Use
+		}
+		for i := range out {
+			if u, ok := by[out[i].ID]; ok {
+				out[i].BundleUse = u
+			}
+		}
+	}
 	return out, nil
+}
+
+// mergeCampaigns gives each account its Campaigns tab (defaults filled; a
+// stored tab that does not read is logged and read as far as it goes), its
+// opt-out switch, and its company's campaign approval and credit limit (on
+// only for a postpaid company).
+func (l *MySQL) mergeCampaigns(ctx context.Context, accts []Account) {
+	tabs := map[int64]dal.AccountCampaignRef{}
+	if rows, err := l.ref.AccountCampaigns(ctx); err == nil || rowsErr(err) {
+		for _, r := range rows {
+			tabs[r.AccountID] = r
+		}
+	}
+	cos := map[int64]dal.CompanyCampaignRef{}
+	if rows, err := l.ref.CompanyCampaigns(ctx); err == nil || rowsErr(err) {
+		for _, r := range rows {
+			cos[r.CompanyID] = r
+		}
+	}
+	for i := range accts {
+		a := &accts[i]
+		a.Campaign = model.DefaultCampaignConfig()
+		if t, ok := tabs[a.ID]; ok {
+			a.OptOutCompany = t.OptOutCompany
+			if t.Config.Valid {
+				c, err := model.CampaignConfigOf(t.Config.String)
+				if err != nil {
+					log.Printf("[refdata] account %d: %v", a.ID, err)
+				}
+				a.Campaign = c
+			}
+		}
+		if c, ok := cos[a.CompanyID]; ok && a.CompanyID != 0 {
+			a.CompanyCampaignApproval = c.CampaignApproval
+			a.CompanyCredit = model.CreditLimit{
+				On:         c.CreditOn && !a.CompanyPrepaid,
+				LimitMicro: c.CreditLimitMicro,
+				Stop:       c.CreditOnLimit == model.CreditStop,
+				WarnPct:    c.CreditWarnPct,
+			}
+		}
+	}
+}
+
+// mergePromoSenders gives each account its promotional senders.
+func (l *MySQL) mergePromoSenders(ctx context.Context, accts []Account) error {
+	rows, err := l.ref.PromotionalSenders(ctx)
+	if err != nil {
+		if !rowsErr(err) && l.isMissingTable(err) {
+			return nil
+		}
+		return bare(err)
+	}
+	by := map[int64]map[string]bool{}
+	for _, r := range rows {
+		if by[r.AccountID] == nil {
+			by[r.AccountID] = map[string]bool{}
+		}
+		by[r.AccountID][r.Sender] = true
+	}
+	for i := range accts {
+		accts[i].PromoSenders = by[accts[i].ID]
+	}
+	return nil
 }
 
 // mergeWorkflowSenders appends approved sender_ids rows to their account's

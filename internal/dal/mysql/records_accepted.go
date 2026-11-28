@@ -22,12 +22,12 @@ import (
 // ACCEPTED, and nothing about the vendor (the three-table design, Saleem and
 // the PO, 27 Oct 2026: every vendor fact is a sub_ row). The last is a time
 // given as Unix seconds with milliseconds.
-const mtCols = `msg_id,trace_id,request_id,account_id,company_id,sender,destination,body,body_enc,campaign_hash,campaign_id,
+const mtCols = `msg_id,trace_id,request_id,account_id,company_id,sender,msg_type,bulk_id,destination,body,body_enc,campaign_hash,campaign_id,
 	encoding,segments,udh_ref,udh_total,udh_seq,label,ap1,ap2,apg1,apg2,priority,client_protocol,ip_address,
 	mcc,mnc,hlr_source,hlr_ported,route_id,template_id,
 	no_receipt,failure_receipt_only,want_intermediate,bind_slot,mask_body,queue_owner,deployment_id,
 	sender_by,client_sender,client_ref,spam_flag,sell_rate_id,dlr_sell_rate_id,hlr_sell_rate_id,fx_rate,
-	base_rate,accepted_at`
+	base_rate,bundle_id,bundle_units,bundle_left,accepted_at`
 
 // mtValue is one record's placeholders for mtCols.
 var mtValue = valuesFor(mtCols, 1)
@@ -47,8 +47,14 @@ func acceptRates(m model.Message) billing.RecordRates {
 }
 
 func mtArgs(m model.Message, rates billing.RecordRates, acc time.Time) []any {
+	bid, bunits, bleft := model.BundleArgs(billing.AcceptMarkOf(m))
 	return []any{
-		m.ID, nsStr(m.TraceID), nsStr(m.RequestID), m.AccountID, nz(m.CompanyID), m.Sender, m.Destination,
+		m.ID, nsStr(m.TraceID), nsStr(m.RequestID), m.AccountID, nz(m.CompanyID), m.Sender,
+		// The sender's transaction type, stamped at acceptance (hot/0086).
+		recMsgType(m),
+		// Its bulk campaign, 0 = live traffic (hot/0088).
+		m.BulkID,
+		m.Destination,
 		nsStr(storedBody(m)), bodyEncOf(m),
 		// The text's signature and the client's campaign (queue/0030).
 		nsStr(m.CampaignHash), nsStr(m.CampaignID),
@@ -77,6 +83,9 @@ func mtArgs(m model.Message, rates billing.RecordRates, acc time.Time) []any {
 		// The selling price as rate version ids, fixed at acceptance (issue
 		// 16): worked out when read.
 		nz(rates.Sell), nz(rates.DLRSell), nz(rates.HLRSell), nsFx(rates.FX), nsFx(rates.BaseRate),
+		// What SMS bundles paid for it, when its account is charged at
+		// acceptance (hot/0087).
+		bid, bunits, bleft,
 		// accepted_at is the time in the id.
 		ackAtArg(acc),
 	}
@@ -97,6 +106,11 @@ func vendorProtocol(t model.Transport) any {
 	switch t {
 	case model.TransportHTTP, model.TransportSMPP, "soap", "blackhole":
 		return string(t)
+	case model.TransportPull:
+		// A pull vendor fetched it over HTTP (23 Nov 2026). Recorded as http:
+		// the day tables' vendor_protocol has no 'pull', and a day table made
+		// before a migration would refuse it.
+		return string(model.TransportHTTP)
 	}
 	return nil
 }

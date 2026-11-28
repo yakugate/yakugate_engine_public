@@ -61,6 +61,16 @@ type Routing interface {
 	RuleCardKind(ctx context.Context, cardID int64) (kind, typ string, err error)
 	// SetRuleCard puts a card in one of a rule's card columns (0 = NULL).
 	SetRuleCard(ctx context.Context, column string, cardID, ruleID int64) error
+	// RouteSenderCardRows are the rule's short codes that have a card
+	// (route_sender_rate_cards, config/0194), by sender. A store without the
+	// table answers its error (MissingTable).
+	RouteSenderCardRows(ctx context.Context, ruleID int64) ([]RouteSenderCardRow, error)
+	// PutRouteSenderCard writes one short code's card on a rule (insert or
+	// replace).
+	PutRouteSenderCard(ctx context.Context, ruleID int64, sender string, cardID int64, by string) error
+	// DeleteRouteSenderCards removes the cards of these short codes of the
+	// rule, or every one of the rule when senders is nil; n = rows removed.
+	DeleteRouteSenderCards(ctx context.Context, ruleID int64, senders []string) (n int64, err error)
 	// RuleAccountDeployments is an account's deployments as written ("" when
 	// none).
 	RuleAccountDeployments(ctx context.Context, accountID int64) (string, error)
@@ -172,6 +182,7 @@ type RuleListRow struct {
 type RuleCardsRow struct {
 	Direction                  string
 	Sell, Buy, DLRSell, DLRBuy int64
+	PromoSell                  int64 // promo_selling_rate_card_id (config/0186)
 }
 
 // RuleWrite is the columns a rule's save writes. Zero ids and the patterns,
@@ -305,4 +316,12 @@ type BlockInsert struct {
 	Sender, Source       string
 	Reason               string
 	Expires              time.Time
+}
+
+// RouteSenderCardRow is one short code of a rule and its selling card
+// (route_sender_rate_cards, config/0194).
+type RouteSenderCardRow struct {
+	Sender    string
+	Card      int64
+	UpdatedBy string
 }

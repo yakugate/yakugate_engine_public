@@ -122,6 +122,82 @@ func (l *HLRShards) Lookup(msisdn string) (dal.HLRRow, bool) {
 	return e, true
 }
 
+// LookupMany reads many numbers, of any shards, one query a shard and a
+// thousand numbers (a bulk prepare's batch, 20 Nov 2026).
+func (l *HLRShards) LookupMany(ctx context.Context, msisdns []string) (map[string]dal.HLRRow, error) {
+	by := map[string][]string{}
+	var order []string
+	for _, n := range msisdns {
+		sh := hlr.Shard(n)
+		if _, had := by[sh]; !had {
+			order = append(order, sh)
+		}
+		by[sh] = append(by[sh], n)
+	}
+	out := map[string]dal.HLRRow{}
+	for _, sh := range order {
+		got, err := lookupMany(ctx, l.db, sh, by[sh])
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range got {
+			out[k] = v
+		}
+	}
+	return out, nil
+}
+
+// hlrManyChunk is the most numbers one batch read asks for at a time (SQL
+// Server takes at most 2,100 parameters).
+const hlrManyChunk = 1000
+
+// lookupMany reads many numbers of one shard, hlrManyChunk at a time: the
+// numbers found, deleted ones left out, as a lookup of one reads each. A
+// shard with no table (or one that is not digits) answers none, as a lookup
+// of one misses there.
+func lookupMany(ctx context.Context, db *sql.DB, shard string, msisdns []string) (map[string]dal.HLRRow, error) {
+	out := map[string]dal.HLRRow{}
+	if len(msisdns) == 0 || !dal.ShardMayBeMade(shard) {
+		return out, nil
+	}
+	q := strings.Replace(stHLRLookupMany.SQL, "[hlr_<first4>]", quoteIdent("hlr_"+shard), 1)
+	for len(msisdns) > 0 {
+		part := msisdns[:min(len(msisdns), hlrManyChunk)]
+		msisdns = msisdns[len(part):]
+		args := make([]any, len(part))
+		for i, n := range part {
+			args[i] = n
+		}
+		rows, err := db.QueryContext(ctx, strings.Replace(q, "IN (@p1)", "IN ("+paramList(1, len(part))+")", 1), args...)
+		if err != nil {
+			if MissingTable(err) {
+				return map[string]dal.HLRRow{}, nil
+			}
+			return nil, err
+		}
+		for rows.Next() {
+			var e dal.HLRRow
+			var ported int
+			var lc sql.NullTime
+			if err := rows.Scan(&e.MSISDN, &e.MCC, &e.MNC, &e.OperatorName, &e.CCC, &ported, &lc); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			e.Ported = ported != 0
+			if lc.Valid {
+				e.CheckedAt = lc.Time
+			}
+			out[e.MSISDN] = e
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 // shards lists the live hlr_<first4> tables, template excluded.
 func (l *HLRShards) shards(ctx context.Context) ([]string, error) {
 	rows, err := l.db.QueryContext(ctx, `

@@ -129,7 +129,7 @@ func (p *Process) handleCallbackTry(w http.ResponseWriter, r *http.Request) {
 			case callbackmap.KindDLR:
 				// What the receipt would be recorded as — the dlr role's own
 				// reading of the word, through this dialect's words first.
-				st := dlr.ParseStat(it.Values["status"], q.StatusMap)
+				st := dlr.ParseStat(it.Values["status"], q.StatusMapFor(it.Values["status"]))
 				row["state"] = string(st)
 				if it.Values["message_id"] == "" {
 					problems = append(problems, itemWord(i, len(items))+"no message id — it would be kept as an orphan")

@@ -25,6 +25,7 @@ import (
 var signatureTables = []string{
 	"sms_service_config", "companies", "sms_service_dialects", "routes", "vendors", "templates",
 	"spam_keywords", "blocklist", "quota_by_countries", "rate_cards", "rate_card_rates", "sender_ids",
+	"sender_msg_types", "sender_rate_cards", "route_sender_rate_cards", "vendor_sender_rate_cards",
 	"auto_replace_text", "jwt_revocations", "gateway_settings", "http_endpoints", "hlr_providers",
 }
 

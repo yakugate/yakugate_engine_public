@@ -81,7 +81,7 @@ func recSenderByClient(m model.Message) any {
 
 // ---- incoming ----
 
-var recMOCols = jcols("msg_id", jID, "account_id", jBig, "sender", jTxt, "destination", jTxt, "body", jMax,
+var recMOCols = jcols("msg_id", jID, "account_id", jBig, "sender", jTxt, "destination", jTxt, "msg_type", jTxt, "body", jMax,
 	"encoding", jTxt, "segments", jInt, "route_id", jBig, "vendor_id", jBig, "vendor_protocol", jTxt, "mcc", jTxt, "mnc", jTxt,
 	"error_code", jTxt, "mask_body", jInt, "queue_owner", jTxt, "deployment_id", jTxt, "sell_rate_id", jBig, "buy_rate_id", jBig,
 	"fx_rate", jDec, "base_rate", jDec, "buy_fx_rate", jDec, "buy_base_rate", jDec, "received_at", jTime)
@@ -94,7 +94,7 @@ var stRecMOInsert = RecordStmts.Add("record.mo.insert", recInsertOnce("mo", recM
 const recStageAcceptance = "ACCEPTANCE"
 
 var recRejectCols = jcols("msg_id", jID, "rejected_stage", jTxt, "status", jTxt, "account_id", jBig, "client_protocol", jTxt,
-	"client_msg_id", jTxt, "request_id", jTxt, "sender_id", jTxt, "msisdn", jTxt, "parts", jInt, "sent_parts", jInt, "label", jTxt,
+	"client_msg_id", jTxt, "request_id", jTxt, "sender_id", jTxt, "msg_type", jTxt, "bulk_id", jBig, "msisdn", jTxt, "parts", jInt, "sent_parts", jInt, "label", jTxt,
 	"reason_code", jTxt, "reason_text", jTxt, "reason_detail", jTxt, "reason_audit", jTxt, "ip_address", jTxt, "vendor_id", jBig,
 	"vendor_protocol", jTxt, "route_id", jBig, "attempts", jInt, "mcc", jTxt, "mnc", jTxt, "queue_owner", jTxt,
 	"deployment_id", jTxt, "body", jMax, "body_enc", jTxt, "sell_rate_id", jBig, "buy_rate_id", jBig, "dlr_sell_rate_id", jBig,
@@ -202,7 +202,12 @@ func (s *RecordStore) writeRejectChunk(ctx context.Context, tx *sql.Tx, table, d
 			proto = "http"
 		}
 		rows = append(rows, []any{m.ID, recStageAcceptance, string(model.StatusRejected), rNZ(m.AccountID), proto,
-			rStr(m.IdempotencyKey), rStr(m.RequestID), rStr(m.Sender), rStr(m.Destination), parts, nil,
+			rStr(m.IdempotencyKey), rStr(m.RequestID), rStr(m.Sender),
+			// The sender's transaction type (hot/0086): '' before login.
+			recMsgType(m),
+			// Its bulk campaign, 0 = live traffic (hot/0088).
+			m.BulkID,
+			rStr(m.Destination), parts, nil,
 			rStr(m.Channel), code, rStr(rTrunc(text, recReasonTextMax)), nil,
 			rStr(rTrunc(m.RejectAudit, 190)), rStr(m.IPAddress), nil, nil, nil, nil, rStr(m.MCC), rStr(m.MNC),
 			nil, dep, rStr(recRejectBody(m)), "plain_text", nil, nil, nil, nil, nil,
@@ -253,7 +258,7 @@ func (s *RecordStore) writeRejectChunk(ctx context.Context, tx *sql.Tx, table, d
 		if proto == "" {
 			proto = "http"
 		}
-		d.addReject(recRejectAt(m, now), m.AccountID, proto, code, int64(parts))
+		d.addReject(recRejectAt(m, now), m.AccountID, m.MCC, m.MNC, m.Sender, recMsgType(m), m.BulkID, proto, code, int64(parts))
 	}
 	// The refused messages' live lookups on the HLR log (6 Nov 2026).
 	if err := s.writeLookups(ctx, tx, written, true); err != nil {
@@ -282,8 +287,8 @@ func recRefusalReceipts(ctx context.Context, x Querier, table string, ms []model
 		at := recRejectAt(m, now)
 		rows = append(rows, []any{m.ID, rNZ(m.AccountID), recSourceSystem, nil, nil, nil, nil,
 			string(model.StatusFailed), rStr(stat), rStr(rTrunc(code, 32)),
-			rStr("told the client stat:" + stat + " err:" + errCode), m.ID, dep, nil, nil, nil, nil, rTimeText(at)})
-		d.addReceipt(at, m.AccountID, 0, stat, code)
+			rStr("told the client stat:" + stat + " err:" + errCode), m.ID, dep, nil, nil, nil, nil, nil, nil, nil, rTimeText(at)})
+		d.addReceipt(at, m.AccountID, 0, m.MCC, m.MNC, m.Sender, recMsgType(m), m.BulkID, stat, code)
 	}
 	return recInsertReceipts(ctx, x, table, rows)
 }
@@ -524,6 +529,8 @@ func (s *RecordStore) MarkOrphansMatched(ctx context.Context, ms []dal.OrphanMat
 // ---- lookups with no message (records_queued.go on MySQL) ----
 
 var recLookupCols = jcols("account_id", jBig, "destination", jTxt, "source", jTxt, "mcc", jTxt, "mnc", jTxt, "ported", jInt,
+	// a lookup charged on its own (a bulk campaign's prepare, 19 Nov 2026)
+	"sell_rate_id", jBig, "fx_rate", jDec, "base_rate", jDec,
 	"looked_up_at", jTime, "deployment_id", jTxt, "operator_name", jTxt, "ccc", jTxt,
 	// the HLR provider's call (hot/0080, 6 Nov 2026), dal.LookupCallCols' order
 	"method", jTxt, "url", jTxt, "req_headers", jMax, "req_body", jMax, "req_cut", jInt, "http_status", jInt,
@@ -605,10 +612,11 @@ func (s *RecordStore) WriteLookups(ctx context.Context, rows []dal.LookupRow, on
 			vals := make([][]any, 0, len(rs))
 			d := newSums()
 			for _, r := range rs {
+				rate, fx, base := recLookupRowRates(r)
 				vals = append(vals, append([]any{rNZ(r.AccountID), r.Destination, r.Source, rStr(r.MCC), rStr(r.MNC), rBool(r.Ported),
-					rTimeText(r.At), rStr(deployment.ID()), rStr(r.OperatorName), rStr(r.CCC)}, dal.LookupCallArgs(r.Call)...))
-				d.addLookup(mtRow{key: mtKey{bucket: recBucket(r.At.Unix()), account: r.AccountID, mcc: r.MCC, mnc: r.MNC},
-					hlrSource: r.Source, ported: r.Ported})
+					rate, fx, base, rTimeText(r.At), rStr(deployment.ID()), rStr(r.OperatorName), rStr(r.CCC)}, dal.LookupCallArgs(r.Call)...))
+				d.addLookup(mtRow{key: mtKey{bucket: recBucket(r.At.Unix()), account: r.AccountID, mcc: r.MCC, mnc: r.MNC,
+					sender: r.Sender, msgType: r.MsgType, bulk: r.BulkID}, hlrSource: r.Source, ported: r.Ported, quote: r.Quote})
 			}
 			if _, err := rExec(ctx, tx, stRecLookupInsert, rOn(stRecLookupInsert.SQL, "hlr", table), rJSON(vals)); err != nil {
 				return err

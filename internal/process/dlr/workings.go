@@ -7,10 +7,12 @@ import (
 	"github.com/yakugate/yakugate/internal/dal"
 	"github.com/yakugate/yakugate/internal/deployment"
 	"github.com/yakugate/yakugate/internal/dialect"
+	"github.com/yakugate/yakugate/internal/doorlog"
 	"github.com/yakugate/yakugate/internal/platform/logging"
 	"github.com/yakugate/yakugate/internal/reloadgate"
 	"github.com/yakugate/yakugate/internal/webhookalert"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -32,6 +34,7 @@ import (
 	"github.com/yakugate/yakugate/internal/vendorquality"
 	"github.com/yakugate/yakugate/internal/vendors/httpadapter"
 	"github.com/yakugate/yakugate/internal/webhookauth"
+	"github.com/yakugate/yakugate/internal/wire"
 )
 
 func lookupEnv(k string) (string, bool) { return os.LookupEnv(k) }
@@ -155,8 +158,16 @@ func (p *Process) Run(ctx context.Context) error {
 		go p.sweepGiveUp(ctx)
 		go func() { defer p.drain.Done(); p.sweepNoReceipt(ctx) }()
 	}
+	// A request the HTTP server refuses by itself (a space not encoded in
+	// the URL, no Host) is a door refusal too (24 Nov 2026): the listener
+	// keeps it (doorlog.Wrap).
+	ln, err := net.Listen("tcp", p.addr)
+	if err != nil {
+		return fmt.Errorf("dlr listen on %s: %w", p.addr, err)
+	}
+	ln = doorlog.Wrap(ln, dal.DoorDLR, deployment.ID(), func(_, code string) { p.inbound.Refused(unknownVendor, code) })
 	p.log.Printf("DLR webhook listening on %s", p.addr)
-	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
+	if err := srv.Serve(ln); err != http.ErrServerClosed {
 		return err
 	}
 	return ctx.Err()
@@ -378,10 +389,11 @@ func (p *Process) postClientDLRs(ctx context.Context) {
 			// the time a receipt arrives the message itself is long gone, and
 			// the reference lives on its record. Costs nothing for accounts
 			// that never send references (the map simply comes back empty).
-			refs := p.clientRefs(ctx, tgt.companyID, jobs)
+			msgs := p.receiptMessages(ctx, tgt.companyID, jobs)
 			out := make([]dlrJob, len(jobs))
 			for i, j := range jobs {
-				out[i] = dlrJob{ClientDLR: j, ref: refs[j.ClientMsgID]}
+				m := msgs[j.ClientMsgID]
+				out[i] = dlrJob{ClientDLR: j, ref: m.Reference, msg: m}
 			}
 			return out, nil
 		},
@@ -448,6 +460,10 @@ func (p *Process) postClientDLRs(ctx context.Context) {
 type dlrJob struct {
 	model.ClientDLR
 	ref string
+	// msg is what the webhook may tell of the receipt's message (its
+	// record, read once a claimed batch; 24 Nov 2026); empty when the record
+	// was not found.
+	msg dal.ReceiptMessage
 }
 
 // receiptOrder is a receipt's place among its message's (pushpool.Order): the
@@ -474,7 +490,7 @@ func (p *Process) pushDLR(ctx context.Context, client *http.Client, tgt dlrTarge
 	// Past the account's limit already (its bind used the tries, or the
 	// limit was lowered): given up without one more try.
 	if tgt.maxAttempts > 0 && j.Attempts > tgt.maxAttempts {
-		p.retryOrGiveUp(ctx, j.ClientDLR, tgt, "no tries left", false)
+		p.retryOrGiveUp(ctx, j.ClientDLR, tgt, "no tries left", 0, false)
 		return
 	}
 	unmade := func(failure string) {
@@ -482,7 +498,7 @@ func (p *Process) pushDLR(ctx context.Context, client *http.Client, tgt dlrTarge
 		p.tries.Note(try)
 		p.push.NoteFailed(failure, 0)
 		p.byAcct.NoteFailed(j.AccountID, failure)
-		p.retryOrGiveUp(ctx, j.ClientDLR, tgt, failure, false)
+		p.retryOrGiveUp(ctx, j.ClientDLR, tgt, failure, 0, false)
 	}
 	if tgt.epErr != nil {
 		// Its settings cannot be built (e.g. a secret that will not
@@ -491,7 +507,7 @@ func (p *Process) pushDLR(ctx context.Context, client *http.Client, tgt dlrTarge
 		unmade("webhook settings: " + tgt.epErr.Error())
 		return
 	}
-	req, err := tgt.ep.Request(ctx, dlrFields(j), func(ctx context.Context) (*http.Request, error) {
+	req, err := tgt.ep.Request(ctx, dlrFields(j, tgt.username, p.vendors.Of(ctx, j.msg.VendorID)), func(ctx context.Context) (*http.Request, error) {
 		return dlrsvc.NewWebhookRequest(ctx, tgt.url, webhookBody(j), tgt.names)
 	})
 	if err != nil {
@@ -503,6 +519,13 @@ func (p *Process) pushDLR(ctx context.Context, client *http.Client, tgt dlrTarge
 	took := time.Since(sentAt)
 	pushcall.Fill(&try, call, p.callMode)
 	p.tries.Note(try)
+	// The wire log (12 Nov 2026): the call as it went, under the receipt's
+	// message, when the account keeps one.
+	if wire.Account(j.AccountID) {
+		wire.Note(wire.FromCall(dal.WireRow{MsgID: try.MsgID, CompanyID: try.CompanyID, AccountID: j.AccountID,
+			Kind: dal.WireDLR, Side: dal.WireClient, Way: dal.WireOut}, call.Method, call.URL, call.ReqHeaders, call.ReqBody,
+			call.ReqCut, call.Status, call.RespHeaders, call.RespBody, call.RespCut, sentAt, took))
+	}
 	if err != nil {
 		p.push.NoteFailed(err.Error(), took)
 		p.byAcct.NoteFailed(j.AccountID, err.Error())
@@ -512,7 +535,7 @@ func (p *Process) pushDLR(ctx context.Context, client *http.Client, tgt dlrTarge
 		// ever and nothing recorded that receipts were being lost. An
 		// answer the row calls final (not one of its retry codes) gives up
 		// at once.
-		p.retryOrGiveUp(ctx, j.ClientDLR, tgt, err.Error(), errors.Is(err, httpadapter.ErrPermanent))
+		p.retryOrGiveUp(ctx, j.ClientDLR, tgt, err.Error(), try.HTTPStatus, errors.Is(err, httpadapter.ErrPermanent))
 		return
 	}
 	p.push.NoteOK(took)
@@ -545,24 +568,58 @@ func webhookBody(j dlrJob) dlrsvc.WebhookBody {
 }
 
 // dlrFields are a receipt's values for a webhook row's own request: the same
-// facts as the gateway's own body, under the row's placeholder names.
-func dlrFields(j dlrJob) map[string]string {
+// facts as the gateway's own body, under the row's placeholder names, and
+// what the row may tell of the message (Saleem, 24 Nov 2026: the account,
+// the vendor, the network and the message's shape — the sources
+// account.id, account.username, vendor.cid, vendor.name, hlr.mcc, hlr.mnc,
+// hlr.operator, hlr.ported, segments, encoding, msg_type, priority,
+// channel). Every key is there, "" when not known, so a row's placeholder
+// never stays unfilled. The gateway's own body is unchanged (webhookBody).
+func dlrFields(j dlrJob, username string, vn dal.VendorName) map[string]string {
 	b := webhookBody(j)
+	m := j.msg
+	ported := ""
+	if m.HLRSource != "" && m.MCC != "" {
+		ported = strconv.FormatBool(m.Ported)
+	}
+	operator := ""
+	if m.MCC != "" && m.MNC != "" {
+		operator = m.MCC + m.MNC
+	}
+	msgType := ""
+	if m.AccountID != 0 {
+		msgType = model.MsgTypeWord(m.MsgType)
+	}
 	return map[string]string{
 		"msgid": j.ClientMsgID, "reference": j.ref, "status": j.Status, "stat": j.Stat, "receipt": j.Receipt,
 		"error_code": b.ErrorCode, "to": j.Dst, "from": j.Src,
 		"submitted_at": b.SubmittedAt, "done_at": b.DoneAt,
+		"account_id": strconv.FormatInt(j.AccountID, 10), "account_username": username,
+		"vendor": vn.CID, "vendor_name": vn.Name,
+		"mcc": m.MCC, "mnc": m.MNC, "operator": operator, "ported": ported,
+		"segments": positive(m.Segments), "encoding": m.Encoding, "msg_type": msgType,
+		"priority": positive(m.Priority), "channel": m.Channel,
 	}
+}
+
+// positive is n as text, "" when it is not above 0 (not known).
+func positive(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return strconv.Itoa(n)
 }
 
 // retryOrGiveUp applies the endpoint's retry policy to one failed push: delay
 // the next attempt, or abandon the receipt and record the failing endpoint so
 // the Admin API can tell the company (the engine has no mailer, and the Admin
 // API may not read the queue store — webhook_delivery_alerts is the handoff).
-func (p *Process) retryOrGiveUp(ctx context.Context, j model.ClientDLR, tgt dlrTarget, failure string, final bool) {
+// answered is the HTTP status the webhook gave on this try (0 = no answer): a
+// give-up after an answer is WEBHOOK_REFUSED, after none WEBHOOK_UNREACHABLE.
+func (p *Process) retryOrGiveUp(ctx context.Context, j model.ClientDLR, tgt dlrTarget, failure string, answered int, final bool) {
 	now := time.Now()
 	up, why := tgt.policy.GiveUp(j.Attempts, j.CreatedAt, now)
-	code := "WEBHOOK_UNREACHABLE"
+	code := pushcall.GiveUpCode(answered)
 	if final {
 		up, why = true, "the endpoint's answer is final (not one of its retry codes)"
 	}
@@ -686,6 +743,7 @@ func (p *Process) loadDLRUrls(ctx context.Context) map[int64]dlrTarget {
 			// (config/0123). An account on the All row is uncapped here.
 			deps, _ := deployment.Parse(deployJSON)
 			m[acct] = dlrTarget{endpointID: epID, url: url, minAttempts: minAttempts, companyID: company, maxAttempts: w.MaxAttempts,
+				username:      w.Username,
 				dlrThroughput: deps.Rate(deployment.ID(), deployment.DLR),
 				ep:            ep, epErr: epErr, names: dialect.PushNamesJSON(respMap),
 				policy: pushretry.Resolve(p.retry, retryJSON),
@@ -729,6 +787,9 @@ type dlrTarget struct {
 	// gateway's own request with nothing added.
 	ep    *pushcall.Endpoint
 	epErr error
+	// username is the account's, for a webhook that sends it
+	// (account.username, 24 Nov 2026).
+	username string
 }
 
 // bindFirstSec is how old an untried receipt must be before the webhook takes
@@ -779,11 +840,47 @@ func (p *Process) handleDoorPath(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !p.doors.Loaded() {
+		p.doorRefused(r, nil, 0, "", http.StatusServiceUnavailable, dal.DoorNotLoaded, "inbound endpoints not loaded yet", nil, "")
 		http.Error(w, "inbound endpoints not loaded yet", http.StatusServiceUnavailable)
 		return
 	}
 	p.inbound.Note(unknownVendor, "unknown_path")
+	p.doorRefused(r, peekBody(r), 0, "", http.StatusNotFound, dal.DoorUnknownPath, "no DLR door or DLR dialect answers this path", nil, "")
 	http.NotFound(w, r)
+}
+
+// secretsOf are the credential names of every door at a dialect URL: a
+// call refused there is masked by all of them.
+func secretsOf(doors []inboundauth.Endpoint) []string {
+	var out []string
+	for _, d := range doors {
+		out = append(out, d.SecretNames()...)
+	}
+	return out
+}
+
+// doorRefused keeps a call this door refused before reading it (24 Nov 2026):
+// a door_rejects row (internal/doorlog; folded in a flood, the request
+// masked). The vendor's answer stays bare.
+func (p *Process) doorRefused(r *http.Request, body []byte, vendorID int64, cid string, status int, code, reason string,
+	secrets []string, pathToken string) {
+	ip := ""
+	if p.guard != nil {
+		ip = p.guard.ClientIP(r)
+	}
+	doorlog.Refused(doorlog.Call{Door: dal.DoorDLR, VendorID: vendorID, VendorCID: cid, Status: status, Code: code,
+		Reason: reason, IP: ip, Request: r, Body: body, Deployment: deployment.ID(),
+		Secrets: append(secrets, inboundauth.DefaultTokenHeader), PathToken: pathToken})
+}
+
+// peekBody reads the body of a call refused before it was read (an unknown
+// path or vendor), at most what a refusal's row keeps.
+func peekBody(r *http.Request) []byte {
+	if r.Body == nil {
+		return nil
+	}
+	b, _ := io.ReadAll(io.LimitReader(r.Body, doorlog.BodyMax+1))
+	return b
 }
 
 // serveDialect takes a receipt callback to a DLR dialect's own URL (27 Oct,
@@ -798,7 +895,8 @@ func (p *Process) serveDialect(w http.ResponseWriter, r *http.Request, doors []i
 	if !res.OK {
 		p.log.Printf("REFUSED receipt at the dialect URL %s from %s: %s", doors[0].DialectURL, r.RemoteAddr, res.Reason)
 		// ONE bucket: no door was named.
-		p.inbound.Note(unknownVendor, "refused")
+		p.inbound.Refused(unknownVendor, res.Code)
+		p.doorRefused(r, body, 0, "", res.Status, res.Code, "at the dialect URL "+doors[0].DialectURL+": "+res.Reason, secretsOf(doors), urlToken)
 		if res.RetryAfter > 0 {
 			w.Header().Set("Retry-After", strconv.Itoa(res.RetryAfter))
 		}
@@ -829,6 +927,7 @@ func (p *Process) serveDoor(w http.ResponseWriter, r *http.Request, cid, urlToke
 		if !p.doors.Loaded() {
 			// Not read yet: refuse rather than let a callback through
 			// unauthenticated, and say so plainly for the operator.
+			p.doorRefused(r, nil, 0, cid, http.StatusServiceUnavailable, dal.DoorNotLoaded, "inbound endpoints not loaded yet", nil, urlToken)
 			http.Error(w, "inbound endpoints not loaded yet", http.StatusServiceUnavailable)
 			return
 		}
@@ -836,6 +935,7 @@ func (p *Process) serveDoor(w http.ResponseWriter, r *http.Request, cid, urlToke
 		// caller-controlled, and keying on it would let anyone grow this
 		// role's memory and the dashboard without limit.
 		p.inbound.Note(unknownVendor, "unknown_vendor")
+		p.doorRefused(r, peekBody(r), 0, cid, http.StatusNotFound, dal.DoorUnknownVendor, "no vendor "+cid+" with a DLR door", nil, urlToken)
 		http.Error(w, "unknown vendor", http.StatusNotFound)
 		return
 	}
@@ -857,7 +957,8 @@ func (p *Process) serveFound(w http.ResponseWriter, r *http.Request, cid string,
 		// The REASON goes to our log only. Telling the caller which check
 		// failed helps them hunt for the one that passes.
 		p.log.Printf("REFUSED receipt for vendor %s from %s: %s", cid, r.RemoteAddr, res.Reason)
-		p.inbound.Note(cid, "refused")
+		p.inbound.Refused(cid, res.Code)
+		p.doorRefused(r, body, door.VendorID, cid, res.Status, res.Code, res.Reason, door.SecretNames(), urlToken)
 		if res.RetryAfter > 0 {
 			w.Header().Set("Retry-After", strconv.Itoa(res.RetryAfter))
 		}
@@ -887,6 +988,19 @@ func (p *Process) serveFound(w http.ResponseWriter, r *http.Request, cid string,
 func (p *Process) applyDoor(w http.ResponseWriter, r *http.Request, v webhookVendor, door inboundauth.Endpoint,
 	reader *callbackmap.Request, body []byte, raw string) {
 	cid := v.cid
+	// The wire log (12 Nov 2026): the vendor's call and our answer, kept
+	// under each message its receipts match, when the vendor keeps one.
+	token := ""
+	if wire.Vendor(v.id) {
+		token = wire.NewToken()
+		tw := wire.NewTapWriter(w)
+		w = tw
+		start := time.Now()
+		defer func() {
+			wire.Hold(token, wire.HTTPIn(dal.WireRow{VendorID: v.id, Kind: dal.WireDLR, Side: dal.WireVendor, Way: dal.WireIn, At: start},
+				r, body, tw.Status, tw.Header(), tw.Body.B, time.Since(start)))
+		}()
+	}
 	where := "at the mapped path"
 	if reader.IsDefault() {
 		where = "under the usual names (the door has no dialect)"
@@ -931,7 +1045,7 @@ func (p *Process) applyDoor(w http.ResponseWriter, r *http.Request, v webhookVen
 		// 1; go-live test 18 Oct 2026, P4 B8 / P4-7).
 		applied, err := p.applyReceipt(r.Context(), dlrsvc.ReceiptIn{
 			VendorID: v.id, VendorMsgID: id, RawStatus: st, ErrorCode: errCode, Raw: it.Raw,
-			StatusMap: reader.StatusMap, DoneAt: doneAt, Number: strings.TrimSpace(it.Values["to"])})
+			StatusMap: reader.StatusMapFor(st), DoneAt: doneAt, Number: strings.TrimSpace(it.Values["to"]), WireToken: token})
 		switch {
 		case err != nil:
 			failed = true
@@ -1035,10 +1149,12 @@ func (p *Process) loadVendors(ctx context.Context) {
 	}
 }
 
-// clientRefs maps our message ids to the ids their clients gave them, for one
-// claimed batch. Best effort: a lookup failure costs the `reference` field on
+// receiptMessages reads, for one claimed batch, what the webhook may tell of
+// each receipt's message: the client's own id for it (`reference`) and the
+// facts of dlrFields, from its record (24 Nov 2026; it read the reference
+// alone until then). Best effort: a lookup failure costs those fields on
 // this batch's receipts, never the receipts themselves.
-func (p *Process) clientRefs(ctx context.Context, companyID int64, jobs []model.ClientDLR) map[string]string {
+func (p *Process) receiptMessages(ctx context.Context, companyID int64, jobs []model.ClientDLR) map[string]dal.ReceiptMessage {
 	if p.hot == nil || len(jobs) == 0 {
 		return nil
 	}
@@ -1046,12 +1162,12 @@ func (p *Process) clientRefs(ctx context.Context, companyID int64, jobs []model.
 	for _, j := range jobs {
 		ids = append(ids, model.RecordRef{MsgID: j.ClientMsgID, CompanyID: companyID})
 	}
-	refs, err := p.hot.ClientRefsFor(ctx, ids)
+	msgs, err := p.hot.ReceiptMessagesFor(ctx, ids)
 	if err != nil {
-		p.log.Printf("client reference lookup failed (%v) — receipts sent without it", err)
+		p.log.Printf("message lookup for receipts failed (%v) — receipts sent without reference, account, vendor and network fields", err)
 		return nil
 	}
-	return refs
+	return msgs
 }
 
 // receiptTry is a receipt's try to reach its customer's webhook, as a row

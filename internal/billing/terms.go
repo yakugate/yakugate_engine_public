@@ -100,6 +100,36 @@ func (t *Terms) Reload(ctx context.Context) error {
 		a.Point = NormalPoint(a.Point)
 		accts[r.ID] = a
 	}
+	// The Promotional cards (config/0186), read apart: a store without the
+	// columns has none.
+	if promo, err := t.db.PromoSellCards(ctx); err == nil {
+		for id, c := range promo {
+			if a, ok := accts[id]; ok {
+				a.MTPromoSellCard, a.MOPromoSellCard = c[0], c[1]
+				accts[id] = a
+			}
+		}
+	}
+	// The cards per short code (config/0194), read apart: a store without
+	// the table has none.
+	if cards, err := t.db.SenderRateCards(ctx); err == nil {
+		for id, c := range cards {
+			if a, ok := accts[id]; ok {
+				a.SenderCards = c
+				accts[id] = a
+			}
+		}
+	}
+	// How each account pays (config/0192), read apart: a store without the
+	// column has every account bundle first.
+	if uses, err := t.db.BundleUses(ctx); err == nil {
+		for id, u := range uses {
+			if a, ok := accts[id]; ok {
+				a.BundleUse = NormalBundleUse(u)
+				accts[id] = a
+			}
+		}
+	}
 	vendors := map[int64]string{}
 	// A store without config/0150 yet answers none: every vendor charges on
 	// acceptance.

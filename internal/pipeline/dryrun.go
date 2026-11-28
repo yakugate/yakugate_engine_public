@@ -38,6 +38,12 @@ type DryRunOptions struct {
 	// caller gave no address to test: a check run from the portal has no
 	// client address of its own worth judging.
 	SkipIPAllow bool
+	// Campaign is a bulk campaign's prepare (19 Nov 2026): quiet hours are
+	// judged when the row is sent (the campaign's own quiet window), money
+	// when the campaign is approved (the hold), and a campaign counts
+	// against no quota and no destination cap — those stages are not
+	// checked. The IP allow list is not either (no caller address).
+	Campaign bool
 }
 
 // Why each skipped stage is not judged. Exported so the caller can describe
@@ -47,6 +53,7 @@ const (
 	NotCheckedDedup     = "an identical message (same sender, number and text) sent recently would be answered as a duplicate with the first message's id"
 	NotCheckedEnqueue   = "nothing is written to the vendor queue and no balance is held"
 	NotCheckedIPAllow   = "no caller address was given, so the account's IP allow list was not tested"
+	NotCheckedCampaign  = "a campaign's prepare: judged when the campaign is approved or sent, or not at all"
 )
 
 // notChecked stands in for a stage a check must not run.

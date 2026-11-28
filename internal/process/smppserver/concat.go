@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/yakugate/yakugate/internal/dal"
 	"github.com/yakugate/yakugate/internal/model"
 	"github.com/yakugate/yakugate/internal/monitor"
 	"github.com/yakugate/yakugate/internal/pipeline"
@@ -46,6 +47,8 @@ func (p *Process) handleConcatPart(ctx context.Context, s *session, seq uint32, 
 		p.stats2.concatFallback.Add(1)
 		partAlone(msg)
 		p.pipelineRespond(ctx, s, seq, msg)
+		// Sent on its own: the wire log files the part under its own id.
+		p.wirePartsJoined(&model.Message{PartIDs: []string{msg.ID}}, p.liveAccount(s), msg.ID, dal.WireMT)
 		return
 	}
 	p.stats2.concatParts.Add(1)
@@ -90,6 +93,9 @@ func (p *Process) processAssembled(ctx context.Context, whole *model.Message, ac
 			p.stats.RejectReason(reasonCode(rej.Reason))
 		}
 	}
+	if rej == nil {
+		p.wirePartsJoined(whole, acct, whole.ID, dal.WireMT) // the wire log (12 Nov 2026)
+	}
 	if rej != nil {
 		if rej.Duplicate {
 			// Every part was acked ESME_ROK with its own id, so a duplicate
@@ -97,7 +103,7 @@ func (p *Process) processAssembled(ctx context.Context, whole *model.Message, ac
 			// id (Saleem, 28 Oct 2026), filed in dlr_ with the refusal.
 			p.refuseDuplicate(ctx, whole, acct, whole.PartIDs)
 		}
-		p.recordReject(whole, acct, rej, ip)
+		p.wirePartsJoined(whole, acct, p.recordReject(whole, acct, rej, ip), dal.WireReject)
 		logging.New(p.Name()).Warn(logging.AccountScope(acct.Username), "concat_rejected",
 			"assembled multipart message rejected after its parts were acked",
 			logging.Fields{"messageId": whole.ID, "reason": rej.Reason})
@@ -157,6 +163,12 @@ func (p *Process) recordExpired(m *model.Message, log *logging.Logger) {
 	rec.Status = model.StatusExpired
 	rec.RejectReason = "ASSEMBLY_TIMEOUT"
 	rec.Ingress = model.TransportSMPP
+	// The wire log (12 Nov 2026): the parts that came, under this record.
+	if p.ref != nil {
+		if a, ok := p.ref.AccountByID(rec.AccountID); ok {
+			p.wirePartsJoined(m, a, rec.ID, dal.WireReject)
+		}
+	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()

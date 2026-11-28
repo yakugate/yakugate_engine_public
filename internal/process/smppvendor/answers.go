@@ -6,10 +6,12 @@ package smppvendor
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/yakugate/yakugate/internal/dal"
 	"github.com/yakugate/yakugate/internal/giveup"
 	"github.com/yakugate/yakugate/internal/model"
 	"github.com/yakugate/yakugate/internal/monitor"
@@ -27,7 +29,18 @@ func (p *Process) onSubmitResp(ctx context.Context, v vendorConn, key sessionKey
 	v = p.withLive(v)
 	pend, ok := win.Ack(pd.Header.SequenceNumber)
 	if !ok {
-		return
+		// An answer the vendor sent on another of its binds (16 Nov 2026):
+		// each session has numbers of its own (sessionRange), so it is that
+		// session's send, and it is answered there — its book, its writer.
+		other, l, op, found := p.ackElsewhere(key, pd.Header.SequenceNumber)
+		if !found {
+			p.log.ForVendor(v.cid).Warnf("submit_resp_unknown", "session %d: submit_sm_resp seq=%d status=0x%02X matches no send of this vendor here (answered after it was let go, or sent to another gateway's bind): ignored",
+				key.Idx, pd.Header.SequenceNumber, pd.Header.CommandStatus)
+			return
+		}
+		p.log.ForVendor(v.cid).Infof("submit_resp_other_bind", "session %d: submit_sm_resp seq=%d answers msg=%s sent by session %d: taken as its answer",
+			key.Idx, pd.Header.SequenceNumber, op.Msg.ID, other.Idx)
+		key, outc, pend = other, l.outc, op
 	}
 	if !pend.TimedOut.IsZero() {
 		// After its timeout, but its message was held for it (leasehold.go):
@@ -37,11 +50,12 @@ func (p *Process) onSubmitResp(ctx context.Context, v vendorConn, key sessionKey
 	}
 	m := pend.Msg
 	m.VendorID = v.id
+	p.wireMT(v, key, m, dal.WireIn, pend.WirePart, pdu.Frame(pd)) // the wire log (12 Nov 2026)
 	// How long it waits for its receipt, as its vendor says (D-136): its
 	// record and its waiting reference are kept for that long.
 	m.ReceiptWaitHours, m.VendorSendsNoReceipts = v.receiptWaitHours, v.sendsNoReceipts
 	m.VendorFirstReceiptCloses = v.firstReceiptCloses
-	action := p.classify(v.id, pd.Header.CommandStatus)
+	action, rule := p.classifyRule(v.id, pd.Header.CommandStatus)
 	now := time.Now()
 	ans := answerOf(v, key, pend, pd, action, now)
 	// A multi-PDU send gets one vendor id and one receipt PER PDU. Register every
@@ -86,7 +100,7 @@ func (p *Process) onSubmitResp(ctx context.Context, v vendorConn, key sessionKey
 		if action != "success" {
 			p.log.Printf("concat PDU %d/%d of %s failed: SMPP_%02X", pend.WirePart, pend.WireParts, m.ID, pd.Header.CommandStatus)
 		}
-		d, loose := book.answer(pend, ans)
+		d, loose := book.answer(pend, ans, partRefusal{status: pd.Header.CommandStatus, action: action, rule: rule})
 		if loose {
 			outc <- outcome{loose: []model.SubmitAnswer{ans}}
 			return
@@ -105,14 +119,22 @@ func (p *Process) onSubmitResp(ctx context.Context, v vendorConn, key sessionKey
 			return
 		}
 	}
-	answers := []model.SubmitAnswer{ans}
 	if pend.WireParts > 1 && action != "success" {
-		// The first part decided it: every answer its parts gave so far
-		// goes with that decision, and those still to come are rows of
-		// their own.
-		answers = book.decidedByLead(pend, ans)
+		// The first part refused: the message waits for its other parts'
+		// answers, then only the refused parts go again, or the whole
+		// message when none was taken (14 Nov 2026, recordParts).
+		d, loose := book.answer(pend, ans, partRefusal{status: pd.Header.CommandStatus, action: action, rule: rule})
+		if loose {
+			outc <- outcome{loose: []model.SubmitAnswer{ans}}
+			return
+		}
+		if d != nil {
+			p.recordParts(ctx, v, key, m, d, outc)
+		}
+		return
 	}
-	p.decide(ctx, v, key, m, pd.Header.CommandStatus, action, ans.VendorMsgID, latencyMs, pend.WireParts, answers, outc)
+	answers := []model.SubmitAnswer{ans}
+	p.decideRule(ctx, v, key, m, pd.Header.CommandStatus, action, rule, ans.VendorMsgID, latencyMs, pend.WireParts, answers, outc)
 }
 
 // recordParts records a long message whose parts have all answered: sent,
@@ -121,13 +143,106 @@ func (p *Process) onSubmitResp(ctx context.Context, v vendorConn, key sessionKey
 // failed packet means the whole message goes to rejected, but keep record of
 // each packet's information").
 func (p *Process) recordParts(ctx context.Context, v vendorConn, key sessionKey, m model.Message, d *partsDone, outc chan<- outcome) {
+	p.logResent(v, key, m, d)
+	// A message decided here leaves the store (YAKU_SMPP_PART_RESEND_STORE);
+	// one put back to send parts again is written there (keepParts).
+	reopened := false
+	defer func() {
+		if !reopened && d.group != nil && d.group.stored {
+			p.dropParts(ctx, v, d.msgID)
+		}
+	}()
 	if d.refused == "" {
 		p.decide(ctx, v, key, m, pdu.ESME_ROK, "success", d.lead.vmid, d.lead.latencyMs, d.lead.pend.WireParts, d.answers, outc)
 		return
 	}
+	total := d.lead.pend.WireParts
+	// Which refused parts may go again: a retry or throttle code, or a code
+	// with no row; a permanent row or a code action refuses the message.
+	retryable := func(w partRefusal) bool {
+		return w.action == "retry" || w.action == "throttle" || (w.action == "permanent" && !w.rule.ruled)
+	}
+	var again []int
+	final := 0
+	for part, w := range d.whys {
+		if retryable(w) {
+			again = append(again, part)
+		} else if final == 0 || part < final {
+			final = part
+		}
+	}
+	sort.Ints(again)
+	// Saleem, 14 Nov 2026: "if all packets error send whole message to
+	// delayed, if few are accepted then resubmit the failed packets after a
+	// few sec, and packets can be kept in memory".
+	// Saleem, 14 Nov 2026: "keep those retries for whole message as doing
+	// today, for partial packets use config setting, max attempt need to be
+	// configured in config" — and "if message says no retries, packets are
+	// also not tried at all". A packet is sent again alone up to
+	// YAKU_SMPP_PART_RESEND_MAX times, after YAKU_SMPP_PART_RESEND_SEC; those
+	// spent (or the setting 0), the whole message goes again as any message
+	// does (its rule's retries and wait, 16 Nov 2026); a message with no
+	// tries left sends no packet again and is refused.
+	if final == 0 && d.taken > 0 {
+		rt := p.retries.For(m)
+		most := p.partMax()
+		spent := 0
+		for _, part := range again {
+			if d.resends[part] >= most {
+				spent = part
+				break
+			}
+		}
+		switch {
+		case !rt.TriesLeft(m):
+			final = again[0] // the message has no tries left: nor do its packets
+			p.log.ForVendor(v.cid).Warnf("part_resend_failed", "message %s: part %d of %d refused (%s) and the message has no tries left (try %d; its rule allows %d retries): no packet is sent again, the message is refused",
+				m.ID, final, total, d.group.answers[final].Code, model.TryOf(m), rt.Rounds)
+		case spent != 0:
+			d.taken = 0 // the packet's own tries are spent: the whole message goes again, below
+			p.log.ForVendor(v.cid).Warnf("part_resend_failed", "message %s: part %d of %d refused (%s) after %d send(s) again (%s=%d): the whole message is tried again",
+				m.ID, spent, total, d.group.answers[spent].Code, d.resends[spent], partResendMaxName, most)
+		default:
+			wait := p.partWait()
+			if p.partsBook(key).reopen(d, again, time.Now().Add(wait)) {
+				reopened = true
+				p.keepParts(ctx, v, key, d.msgID)
+				p.log.ForVendor(v.cid).Infof("part_resend", "message %s: %d of %d parts taken, part(s) %v refused (%s); only those are sent again in %s",
+					m.ID, d.taken, total, again, d.refused, wait)
+				return
+			}
+			d.taken = 0 // its parts were not kept: the whole message goes again, below
+		}
+	}
 	p.bill.VendorAnswered(ctx, &m, v.id, false)
-	p.failSubmitAs(key, v, m, d.refused,
-		fmt.Sprintf("part %d of %d: %s", d.refusedPart, d.lead.pend.WireParts, refusalText(d.refused)), outc, d.answers)
+	if final == 0 {
+		// Every part refused with a code that may be tried again (nothing
+		// reached the phone): the whole message goes back on its queue, on
+		// this vendor after its gap; out of tries it is refused there.
+		outc <- outcome{loose: d.answers}
+		for _, part := range again {
+			if a := d.whys[part].action; a == "retry" || a == "throttle" {
+				p.markThrottled(key)
+				break
+			}
+		}
+		p.log.ForVendor(v.cid).Infof("concat_retry", "message %s: part(s) %v of %d refused (%s); the whole message is sent again after its gap",
+			m.ID, again, total, d.refused)
+		p.tryAgain(ctx, v, m)
+		return
+	}
+	code := d.group.answers[final].Code
+	if code == "" {
+		code = d.refused
+	}
+	switch d.whys[final].action {
+	case model.ActionPauseVendor:
+		p.pauseVendorByCode(v, code, m.ID)
+	case "block_destination":
+		p.blockByCode(v, m, code)
+	}
+	p.failSubmitAs(key, v, m, code,
+		fmt.Sprintf("part %d of %d: %s", final, total, refusalText(code)), outc, d.answers)
 }
 
 // partsBook is a session's long messages waiting for their parts' answers.
@@ -141,6 +256,30 @@ func (p *Process) partsBook(key sessionKey) *partsBook {
 // with it (sub_); vmid is the vendor's id for the message (its first part's).
 func (p *Process) decide(ctx context.Context, v vendorConn, key sessionKey, m model.Message, status uint32, action, vmid string,
 	latencyMs int64, wireParts int, answers []model.SubmitAnswer, outc chan<- outcome) {
+	p.decideRule(ctx, v, key, m, status, action, codeRule{}, vmid, latencyMs, wireParts, answers, outc)
+}
+
+// retryHere says whether a "retry" (or "throttle") answer is tried again on
+// the same vendor (true) or sent to the next vendor of its round (false).
+// The row's choice wins (Saleem, 14 Nov 2026: "ask operator to choose weather
+// to send to next vendor or try the same"); with none, a throttle and 0x58
+// stay, any other code moves on, as before.
+func retryHere(action string, status uint32, rule codeRule) bool {
+	switch rule.retryOn {
+	case "same":
+		return true
+	case "next":
+		return false
+	}
+	return action == "throttle" || status == pdu.ESME_RTHROTTLED
+}
+
+// decideRule is decide with what the vendor's own Status Codes row said
+// (rule): where a retry goes, and whether "permanent" was the operator's word
+// (then it fails at once, 14 Nov 2026) or only the default reading of an
+// unknown code (then it is tried again while tries are left, as before).
+func (p *Process) decideRule(ctx context.Context, v vendorConn, key sessionKey, m model.Message, status uint32, action string, rule codeRule,
+	vmid string, latencyMs int64, wireParts int, answers []model.SubmitAnswer, outc chan<- outcome) {
 	// The vendor answered: its side at its charge point, an account charged
 	// on submit, a difference in parts — booked now, and the record's price
 	// put on the message (billing.Moments.VendorAnswered).
@@ -148,7 +287,7 @@ func (p *Process) decide(ctx context.Context, v vendorConn, key sessionKey, m mo
 	switch action {
 	case "success":
 		m.Status = model.StatusSent
-		p.countAccepted(key, latencyMs) // monitor (item 7)
+		p.countAccepted(key, latencyMs, wireParts) // monitor (item 7)
 		p.recordOutcome(v.id, v.cb, true)
 		monitor.Verdicts.Sent(v.id, m.AccountID, m.ID) // a receipt is now owed
 		// The account may want its client told the message is DONE the moment
@@ -170,10 +309,21 @@ func (p *Process) decide(ctx context.Context, v vendorConn, key sessionKey, m mo
 		// PDUs has a receipt per PDU and a table that joins them: its
 		// receipts keep to the record store.
 		// A vendor that sends no receipts has nothing waiting (D-136).
+		//
+		// Unless the client is owed a submit notice (ACCEPTD, or the
+		// account's progress word): then its facts are filed by the batch
+		// writer right after that notice is queued (factsLater), so the
+		// vendor's final can never be matched, and queued, before it
+		// (LOAD-F5b, 24 Nov 2026: a final queued first was handed out and
+		// the ACCEPTD behind it dropped; a receipt that comes in the moment
+		// between is looked for again, lookAgainEvery).
+		var later bool
 		if wireParts <= 1 && vmid != "" && p.svc.HasFacts() && !v.sendsNoReceipts {
-			p.noteSent(ctx, v.id, vmid, told.msg)
+			if later = p.noticeOwed(v, told.msg); !later {
+				p.noteSent(ctx, v.id, vmid, told.msg)
+			}
 		}
-		outc <- outcome{msg: told.msg, vendorMsgID: vmid, told: told.outcome, ackAt: time.Now(), answers: answers}
+		outc <- outcome{msg: told.msg, vendorMsgID: vmid, told: told.outcome, ackAt: time.Now(), answers: answers, factsLater: later}
 	case "retry", "throttle":
 		// A throttle is a pause, not a failure: back off the WHOLE session
 		// (item 6), not just this message — pump pauses for throttlePause so
@@ -185,10 +335,12 @@ func (p *Process) decide(ctx context.Context, v vendorConn, key sessionKey, m mo
 		// Any other "try again" code sends the message on to the next vendor
 		// of its round through the re-route inbox (Saleem 2026-09-30: retries
 		// are rounds of Main and backups); a multi-part send cannot move and
-		// is tried again here after its gap.
+		// is tried again here after its gap. The vendor's row may say which
+		// (retry_on, 14 Nov 2026: next or same; retryHere), and a rule with
+		// no other vendor tries the same one again (the mover, nextInRound).
 		// Either way the answers are rows of their own: the message goes on.
 		outc <- outcome{loose: answers}
-		if action == "retry" && status != pdu.ESME_RTHROTTLED {
+		if !retryHere(action, status, rule) {
 			if p.handOff(v, m, model.ActionNext, fmt.Sprintf("SMPP_%02X", status), wireParts) {
 				return
 			}
@@ -215,9 +367,16 @@ func (p *Process) decide(ctx context.Context, v vendorConn, key sessionKey, m mo
 	default:
 		// A refusal is tried again while the message has tries left (Saleem,
 		// 27 Oct 2026: "if it has retries then retry else fails it"); its
-		// answer is a sub_ row either way. A long message sent as several
-		// PDUs is decided by recordParts, not here.
-		if wireParts <= 1 && giveup.HasTriesLeft(m, p.maxAttempts(v.cid)) {
+		// answer is a sub_ row either way. A long message whose first part
+		// was refused is decided here; one whose later part was, by
+		// recordParts (the same rule).
+		//
+		// A code the operator marked "permanent" on the vendor's Status
+		// Codes fails at once (Saleem, 14 Nov 2026: "Permanent = fail at
+		// once"); only a code with no row — read as permanent by default —
+		// keeps the tries. A long message is sent again whole (same day: "we
+		// accept sending duplicate packets").
+		if !rule.ruled && giveup.HasTriesLeft(m, &p.retries) {
 			outc <- outcome{loose: answers}
 			p.tryAgain(ctx, v, m)
 			return
@@ -252,7 +411,7 @@ func (p *Process) failSubmitAs(key sessionKey, v vendorConn, m model.Message, co
 	m.Status = model.StatusFailed
 	// The refusal keeps why: the code, and the status in words.
 	m.ErrorCode, m.ErrorText = code, text
-	p.countFailed(key) // monitor (item 7)
+	p.countFailed(key, sentPackets(m)) // monitor (item 7)
 	p.recordOutcome(v.id, v.cb, false)
 	monitor.Verdicts.Final(v.id, m.AccountID, "failed", m.ID) // the vendor refused it outright
 	vendorquality.Note(v.id, m.MCC, m.MNC, "failed")

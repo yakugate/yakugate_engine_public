@@ -41,6 +41,14 @@ type Accounts interface {
 	// SetAccountSpamStrict write the switch (1 on, 0 off).
 	SetAccountHTTP(ctx context.Context, id int64, on int) error
 	SetAccountSMPP(ctx context.Context, id int64, on int) error
+	// SetAccountWireLog writes wire_log (config/0176): 1 keeps the client
+	// side's PDUs and HTTP calls in the wire log.
+	SetAccountWireLog(ctx context.Context, id int64, on int) error
+	// AccountBundleUse reads bundle_use (config/0192): how the account
+	// pays. have=false (and no error) on a store without the column.
+	AccountBundleUse(ctx context.Context, id int64) (use string, have bool, err error)
+	// SetAccountBundleUse writes bundle_use.
+	SetAccountBundleUse(ctx context.Context, id int64, use string) error
 	SetAccountSpamCheck(ctx context.Context, id int64, on int) error
 	SetAccountSpamStrict(ctx context.Context, id int64, on int) error
 	// SetAccountDefaultSender writes default_sender ("" = NULL).
@@ -60,6 +68,47 @@ type Accounts interface {
 	ApprovedSenderRows(ctx context.Context, id int64) ([]string, error)
 	// SetAccountAllowedSenders writes allowed_sender_ids (JSON text).
 	SetAccountAllowedSenders(ctx context.Context, id int64, listJSON string) error
+
+	// ---- a master number per sender (config/0181) ----
+
+	// SenderMasterRows are the account's senders that have a master number
+	// (sender_master_numbers), by sender. A store without the table answers
+	// its error (MissingTable).
+	SenderMasterRows(ctx context.Context, accountID int64) ([]SenderMasterRow, error)
+	// PutSenderMaster writes one sender's master number (insert or replace).
+	PutSenderMaster(ctx context.Context, accountID int64, sender, master, by string) error
+	// DeleteSenderMasters removes the master numbers of these senders of the
+	// account; n = rows removed.
+	DeleteSenderMasters(ctx context.Context, accountID int64, senders []string) (n int64, err error)
+
+	// ---- a transaction type per sender (config/0183) ----
+
+	// SenderTypeRows are the account's senders that have a stored type
+	// (sender_msg_types), by sender. A store without the table answers its
+	// error (MissingTable).
+	SenderTypeRows(ctx context.Context, accountID int64) ([]SenderTypeRow, error)
+	// PutSenderType writes one sender's type word (insert or replace).
+	PutSenderType(ctx context.Context, accountID int64, sender, msgType, by string) error
+	// DeleteSenderTypes removes the types of these senders of the account;
+	// n = rows removed.
+	DeleteSenderTypes(ctx context.Context, accountID int64, senders []string) (n int64, err error)
+
+	// ---- selling cards per short code (config/0194) ----
+
+	// SenderCardRows are the account's short codes that have a card
+	// (sender_rate_cards), by sender. A store without the table answers its
+	// error (MissingTable).
+	SenderCardRows(ctx context.Context, accountID int64) ([]SenderCardRow, error)
+	// PutSenderCards writes one short code's MT and MO cards (insert or
+	// replace; 0 = NULL). The caller deletes the row when both are 0.
+	PutSenderCards(ctx context.Context, accountID int64, sender string, mt, mo int64, by string) error
+	// DeleteSenderCards removes the cards of these short codes of the
+	// account; n = rows removed.
+	DeleteSenderCards(ctx context.Context, accountID int64, senders []string) (n int64, err error)
+	// DeleteAccountRouteSenderCards removes the cards these short codes
+	// have on the account's rules (route_sender_rate_cards); n = rows
+	// removed.
+	DeleteAccountRouteSenderCards(ctx context.Context, accountID int64, senders []string) (n int64, err error)
 
 	// ---- where receipts and incoming messages go ----
 
@@ -284,4 +333,23 @@ type BalanceChangeRow struct {
 	Type                  string
 	Amount, Previous, New string
 	Reference, Reason     string
+}
+
+// SenderMasterRow is one sender's master number (sender_master_numbers).
+type SenderMasterRow struct {
+	Sender, MasterNumber, UpdatedBy string
+}
+
+// SenderCardRow is one short code of an account and its selling cards
+// (sender_rate_cards, config/0194; 0 = none).
+type SenderCardRow struct {
+	Sender    string
+	MT, MO    int64
+	UpdatedBy string
+}
+
+// SenderTypeRow is one sender of an account and its stored transaction type
+// word (sender_msg_types, config/0183).
+type SenderTypeRow struct {
+	Sender, MsgType, UpdatedBy string
 }

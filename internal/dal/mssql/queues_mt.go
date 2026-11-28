@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yakugate/yakugate/internal/dal"
 	"github.com/yakugate/yakugate/internal/model"
 	"github.com/yakugate/yakugate/internal/queueflow"
 	"github.com/yakugate/yakugate/internal/queues"
@@ -332,6 +333,38 @@ func (s *QueueStore) MoveQueued(ctx context.Context, from string, m model.Messag
 	}
 	queueflow.Out(queueflow.MT, from, 1) // it left one vendor's queue for another's (D-127)
 	queueflow.In(queueflow.MT, m.Vendor, 1)
+	return true, nil
+}
+
+var _ dal.QueueDropper = (*QueueStore)(nil)
+
+// DropQueued takes one waiting message off vendor's queue: its row, only
+// while it still waits and no sender holds it (MoveQueued's rule). The first
+// half of a move to the other store (dal.QueueDropper, pull vendors 23 Nov
+// 2026). false = a sender took it, or it left meanwhile.
+func (s *QueueStore) DropQueued(ctx context.Context, vendor string, m model.Message) (bool, error) {
+	t := qTable(vendor)
+	var n int64
+	start := time.Now()
+	err := Again(ctx, 8, func() error {
+		res, err := s.db.ExecContext(ctx, qOn(stQDrop.SQL, t), Varchar(m.ID))
+		if err == nil {
+			n, err = res.RowsAffected()
+		}
+		return err
+	})
+	observe(stQDrop, start, n)
+	if err != nil {
+		if MissingTable(err) {
+			s.ensured.Delete(t)
+			return false, nil
+		}
+		return false, err
+	}
+	if n == 0 {
+		return false, nil
+	}
+	queueflow.Out(queueflow.MT, vendor, 1) // it left the vendor's queue (D-127)
 	return true, nil
 }
 

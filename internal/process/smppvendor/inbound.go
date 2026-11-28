@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 
 	dlrsvc "github.com/yakugate/yakugate/internal/dlr"
+	"github.com/yakugate/yakugate/internal/wire"
 	"github.com/yakugate/yakugate/lib/smpp/pdu"
 	"github.com/yakugate/yakugate/lib/smpp/session"
 )
@@ -85,6 +86,9 @@ type deliverAnswer struct {
 	// due counts the session's deliver_sm not yet answered, so a session
 	// that is stopping can wait for them before it unbinds. nil in tests.
 	due *atomic.Int64
+	// wire, when the vendor keeps its wire log: our answer is held beside
+	// the deliver_sm (wirelog.go).
+	wire *wireAnswer
 }
 
 // newAnswer is the answer owed to the deliver_sm seq on cl, counted as due.
@@ -106,7 +110,11 @@ func (a deliverAnswer) send(kept bool) {
 	if !kept {
 		status = pdu.ESME_RX_T_APPN
 	}
-	_ = a.cl.Write(pdu.DeliverSMRespStatusPDU(status, a.seq))
+	resp := pdu.DeliverSMRespStatusPDU(status, a.seq)
+	_ = a.cl.Write(resp)
+	if a.wire != nil {
+		wire.Hold(a.wire.token, wire.SMPP(a.wire.base, resp, a.wire.packed))
+	}
 	if a.due != nil {
 		a.due.Add(-1)
 	}

@@ -51,6 +51,7 @@ var (
 	stVendorRouteCount = ConfigStmts.Add("config.vendors.route_count", `SELECT COUNT(*) FROM routes WHERE vendor_id = ?
 		OR (send_plan IS NOT NULL AND JSON_CONTAINS(JSON_EXTRACT(send_plan,'$**.vendor_id'), CAST(? AS JSON)))`, false)
 	stVendorSetChargePoint = ConfigStmts.Add("config.vendors.set_charge_point", "UPDATE vendors SET charge_point = ? WHERE id = ?", false)
+	stVendorSetWireLog     = ConfigStmts.Add("config.vendors.set_wire_log", "UPDATE vendors SET wire_log = ? WHERE id = ?", false)
 	stVendorSetDLRConfig   = ConfigStmts.Add("config.vendors.set_dlr_config",
 		"UPDATE vendors SET dlr_config = JSON_SET(IF(JSON_TYPE(dlr_config) = 'OBJECT', dlr_config, JSON_OBJECT()), ?, ?) WHERE id = ?", false)
 	stVendorSetName    = ConfigStmts.Add("config.vendors.set_name", "UPDATE vendors SET name = ? WHERE id = ?", false)
@@ -62,6 +63,12 @@ var (
 			UPDATE vendors SET protocol_config = JSON_SET(COALESCE(protocol_config,'{}'), '$.encodings',
 			       JSON_MERGE_PATCH(COALESCE(JSON_EXTRACT(protocol_config,'$.encodings'), JSON_OBJECT()), CAST(? AS JSON)))
 			 WHERE id = ?`, false)
+	stVendorSetProtocol = ConfigStmts.Add("config.vendors.set_protocol_path",
+		"UPDATE vendors SET protocol_config = JSON_SET(COALESCE(protocol_config,'{}'),?,?) WHERE id = ?", false)
+	stVendorThrottle = ConfigStmts.Add("config.vendors.throttle",
+		"SELECT COALESCE(throttle_pause_sec,0), COALESCE(protocol_config,'{}'), COALESCE(deployments,''), transport FROM vendors WHERE id = ?", false)
+	stVendorSetThrottlePause = ConfigStmts.Add("config.vendors.set_throttle_pause",
+		"UPDATE vendors SET throttle_pause_sec = ? WHERE id = ?", false)
 	stVendorSetQueueConfig = ConfigStmts.Add("config.vendors.set_queue_config",
 		"UPDATE vendors SET queue_config = JSON_SET(COALESCE(queue_config,'{}'),?,?) WHERE id = ?", false)
 	stVendorDelete        = ConfigStmts.Add("config.vendors.delete", "DELETE FROM vendors WHERE id = ?", false)
@@ -219,6 +226,11 @@ func (c configQ) SetVendorChargePoint(ctx context.Context, id int64, point strin
 	return err
 }
 
+func (c configQ) SetVendorWireLog(ctx context.Context, id int64, on int) error {
+	_, err := c.q.ExecContext(ctx, stVendorSetWireLog.SQL, on, id)
+	return err
+}
+
 func (c configQ) SetVendorDLRConfig(ctx context.Context, id int64, path string, value any) error {
 	_, err := c.q.ExecContext(ctx, stVendorSetDLRConfig.SQL, path, value, id)
 	return err
@@ -246,6 +258,22 @@ func (c configQ) RemoveVendorProtocolPath(ctx context.Context, id int64, path st
 
 func (c configQ) MergeVendorEncodings(ctx context.Context, id int64, encJSON string) error {
 	_, err := c.q.ExecContext(ctx, stVendorMergeEnc.SQL, encJSON, id)
+	return err
+}
+
+func (c configQ) SetVendorProtocolPath(ctx context.Context, id int64, path string, value any) error {
+	_, err := c.q.ExecContext(ctx, stVendorSetProtocol.SQL, path, value, id)
+	return err
+}
+
+func (c configQ) VendorThrottle(ctx context.Context, id int64) (dal.VendorThrottleRow, error) {
+	var r dal.VendorThrottleRow
+	err := c.q.QueryRowContext(ctx, stVendorThrottle.SQL, id).Scan(&r.PauseSec, &r.Protocol, &r.Deployments, &r.Kind)
+	return r, err
+}
+
+func (c configQ) SetVendorThrottlePause(ctx context.Context, id int64, sec int) error {
+	_, err := c.q.ExecContext(ctx, stVendorSetThrottlePause.SQL, sec, id)
 	return err
 }
 

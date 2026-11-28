@@ -122,6 +122,10 @@ func (s *schema) Connect(ctx context.Context) error {
 	if cfg.Params == nil {
 		cfg.Params = map[string]string{}
 	}
+	// A statement that waits for a table another session holds gives up
+	// after tableLockWaitSec, not MySQL's one year (MIG-F2, 23 Nov 2026;
+	// schema_lockwait.go).
+	withLockWaitTimeout(cfg.Params)
 	db, err := sql.Open("mysql", cfg.FormatDSN())
 	if err != nil {
 		return fmt.Errorf("bootstrap: open %s: %w", dbName, err)
@@ -172,6 +176,15 @@ func appliedVersions(ctx context.Context, db *sql.DB) (map[string]bool, error) {
 		out[v] = true
 	}
 	return out, rows.Err()
+}
+
+// Mark writes version into schema_migrations when it is not there
+// (dal.Schema).
+func (s *schema) Mark(ctx context.Context, version string) error {
+	if _, err := s.db.ExecContext(ctx, stSchemaMark.SQL, version); err != nil {
+		return fmt.Errorf("bootstrap: record %s: %w", version, err)
+	}
+	return nil
 }
 
 // Seed runs a seed script once per marker, on a connection of its own.

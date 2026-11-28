@@ -56,6 +56,37 @@ type Quote struct {
 	// A quote without it was accepted before the billing queue: the first
 	// later moment makes them (AcceptEvents).
 	Booked bool `json:"bk,omitempty"`
+	// Bundles is the parts SMS bundles paid for at acceptance (a message
+	// charged at acceptance, bundles.go): riding the queue row, so a
+	// difference in parts gives units back to the same bundles. nil = none.
+	Bundles []BundleUse `json:"bd,omitempty"`
+	// Use is how the account paid when the message was accepted
+	// (bundle_use, config/0192): BundleOnly or BalanceOnly; "" = bundle
+	// first (and every quote written before). Every later moment reads it
+	// here, not the account as it stands (bundleuse.go).
+	Use string `json:"bu,omitempty"`
+	// LookupApart says the message's number lookup was logged, counted in
+	// summary_lookup and charged on its own, before the message was sent
+	// (a bulk campaign's prepare, 19 Nov 2026): its record neither logs nor
+	// counts it again. HLR is nil then.
+	LookupApart bool `json:"la,omitempty"`
+	// RV is the version of the rate tables the accepting role priced the
+	// message under (Rater.Version, NEWA-F5, 24 Nov 2026): a later role whose
+	// prices are older reads them again before it prices the message's
+	// buying side (Rater.CatchUp). "" = an older accepting role.
+	RV string `json:"rv,omitempty"`
+}
+
+// BundleUse is how the message's account paid when it was accepted.
+func (q Quote) BundleUse() string { return NormalBundleUse(q.Use) }
+
+// OnlyBundles turns the quote of a bundle_only account's message into what
+// it is charged (Saleem, 19 Nov 2026): no money for the message, its receipt
+// or its lookup, units taken at acceptance (uses) whatever the account's
+// charge point.
+func (q *Quote) OnlyBundles(uses []BundleUse) {
+	q.MT, q.DLR, q.HLR, q.Held = nil, nil, nil, false
+	q.Point, q.Use, q.Bundles = PointAcceptance, BundleOnly, uses
 }
 
 // Price is one selling price as the rater gave it: Charge in the company's
@@ -196,6 +227,24 @@ func (q Quote) ChargeFor(parts int) float64 {
 		parts = 1
 	}
 	return RoundLedger(q.MT.Charge * float64(parts) / float64(q.partsOr1()))
+}
+
+// chargeOrZero is ChargeFor, and nothing for no parts (the parts bundles
+// paid for all of).
+func (q Quote) chargeOrZero(parts int) float64 {
+	if parts <= 0 {
+		return 0
+	}
+	return q.ChargeFor(parts)
+}
+
+// sellRateID is the rate row that priced the message's selling side (0 =
+// none: no card priced it).
+func (q Quote) sellRateID() int64 {
+	if q.MT == nil {
+		return 0
+	}
+	return RateIDOf(q.MT.Detail, "sell")
 }
 
 func (q Quote) partsOr1() int {

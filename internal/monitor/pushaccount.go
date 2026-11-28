@@ -32,8 +32,39 @@ type PushAccounts struct {
 
 type accountPush struct {
 	delivered, failed, gaveUp Counter
-	lastOK, lastErrAt         time.Time
-	lastErr                   string
+	// The same three over the last hour (Saleem 2026-11-08: the client panel
+	// showed MT for the last hour beside MO and receipts pushed since the role
+	// started). A Counter remembers only 5 minutes and its lifetime total.
+	deliveredHour, failedHour, gaveUpHour hourCount
+	lastOK, lastErrAt                     time.Time
+	lastErr                               string
+}
+
+// hourCount is events over the trailing hour, in sixty one-minute slots
+// (the current minute counts whole). Caller holds PushAccounts.mu.
+type hourCount struct {
+	n   [60]int64
+	min [60]int64 // which unix minute each slot holds
+}
+
+func (h *hourCount) add(now time.Time) {
+	m := now.Unix() / 60
+	i := m % 60
+	if h.min[i] != m {
+		h.n[i], h.min[i] = 0, m
+	}
+	h.n[i]++
+}
+
+func (h *hourCount) sum(now time.Time) int64 {
+	m := now.Unix() / 60
+	var t int64
+	for i := 0; i < 60; i++ {
+		if m-h.min[i] < 60 {
+			t += h.n[i]
+		}
+	}
+	return t
 }
 
 // tally returns the account's counters, creating them on first sight.
@@ -58,6 +89,7 @@ func (p *PushAccounts) NoteOK(accountID int64) {
 	p.mu.Lock()
 	a := p.tally(accountID)
 	a.lastOK = time.Now()
+	a.deliveredHour.add(a.lastOK)
 	p.mu.Unlock()
 	a.delivered.Add(1)
 }
@@ -74,6 +106,7 @@ func (p *PushAccounts) NoteFailed(accountID int64, reason string) {
 	p.mu.Lock()
 	a := p.tally(accountID)
 	a.lastErr, a.lastErrAt = reason, time.Now()
+	a.failedHour.add(a.lastErrAt)
 	p.mu.Unlock()
 	a.failed.Add(1)
 }
@@ -85,6 +118,7 @@ func (p *PushAccounts) NoteGaveUp(accountID int64) {
 	}
 	p.mu.Lock()
 	a := p.tally(accountID)
+	a.gaveUpHour.add(time.Now())
 	p.mu.Unlock()
 	a.gaveUp.Add(1)
 }
@@ -114,6 +148,10 @@ func (p *PushAccounts) Section() []map[string]any {
 			"delivered":  a.delivered.Snapshot(0),
 			"failed":     a.failed.Snapshot(0),
 			"gave_up":    a.gaveUp.Snapshot(0),
+			// The last hour, the window the rest of the client panel uses.
+			"delivered_1h": a.deliveredHour.sum(now),
+			"failed_1h":    a.failedHour.sum(now),
+			"gave_up_1h":   a.gaveUpHour.sum(now),
 		}
 		if !a.lastOK.IsZero() {
 			row["last_delivered_at"] = a.lastOK.UTC().Format(time.RFC3339)

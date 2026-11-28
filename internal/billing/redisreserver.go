@@ -8,6 +8,7 @@ import (
 
 	"github.com/yakugate/yakugate/internal/dal"
 	"github.com/yakugate/yakugate/internal/deployment"
+	"github.com/yakugate/yakugate/internal/model"
 )
 
 // RedisReserver satisfies internal/pipeline.Reserver against a shared Redis
@@ -48,6 +49,39 @@ type RedisReserver struct {
 	wrote   map[string]int64
 	// book queues the money events of what this reserver takes (Booker).
 	book *Booker
+	// bundles is the process's SMS bundles (nil = none).
+	bundles *Bundles
+	// credit is the process's postpaid credit limits (nil = none).
+	credit *Credit
+}
+
+// SetBundles gives the accept path the process's SMS bundles.
+func (r *RedisReserver) SetBundles(b *Bundles) { r.bundles = b }
+
+// SetCredit gives the accept path the process's credit limits (config/0196):
+// its holds count them, its credit stage reads them (CreditReached), and the
+// live counts are copied back to credit_used_micro every 30 s, as the
+// balances are.
+func (r *RedisReserver) SetCredit(c *Credit) {
+	r.credit = c
+	r.book.SetCredit(c)
+	c.KeepWritingBack(context.Background())
+}
+
+// CreditReached says a stop company's credit limit is reached
+// (pipeline.CreditGate).
+func (r *RedisReserver) CreditReached(ctx context.Context, company int64, l model.CreditLimit) bool {
+	return r.credit.Reached(ctx, company, l)
+}
+
+// CoverBundles, GiveBundles and PeekBundles are the accept path's door to
+// the SMS bundles (pipeline.BundleCoverer).
+func (r *RedisReserver) CoverBundles(ctx context.Context, q CoverReq) ([]BundleUse, int) {
+	return r.bundles.Cover(ctx, q)
+}
+func (r *RedisReserver) GiveBundles(ctx context.Context, us []BundleUse) { r.bundles.Give(ctx, us) }
+func (r *RedisReserver) PeekBundles(ctx context.Context, q CoverReq) int {
+	return r.bundles.PeekParts(ctx, q)
 }
 
 const microFactor = 10000

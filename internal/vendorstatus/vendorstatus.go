@@ -34,6 +34,15 @@ type Rule struct {
 	// questions: a retry rule with no target status would otherwise leave a
 	// record reading `failed` while the message is still being retried.
 	TargetStatus string
+	// RetryOn is where a "retry" sends the message (config/0180, Saleem 14
+	// Nov 2026): "next" = the next vendor of its routing rule (the same one
+	// when the rule has no other), "same" = this vendor again after the gap,
+	// "" = as before (0x58 the same vendor, any other code the next).
+	RetryOn string
+	// Muted: the rule raises no vendor_code event (config/0207, Saleem 26 Nov
+	// 2026: "disabled warning alerts on vendor error codes 88 but still
+	// getting notification"). It still acts and is still counted (hits.go).
+	Muted bool
 }
 
 // Cache holds the table in memory and refreshes it on a ticker. Reads are
@@ -96,6 +105,16 @@ func canonical(code string) string {
 	return c
 }
 
+// RetryOnOf reads a stored retry_on: "next", "same", or "" for anything
+// else (as before).
+func RetryOnOf(w string) string {
+	switch w = strings.ToLower(strings.TrimSpace(w)); w {
+	case "next", "same":
+		return w
+	}
+	return ""
+}
+
 func key(scope, code string) string { return scope + ":" + canonical(code) }
 
 // Reload replaces the cached table.
@@ -112,7 +131,7 @@ func (c *Cache) Reload(ctx context.Context) error {
 		if rules[r.VendorID] == nil {
 			rules[r.VendorID] = map[string]Rule{}
 		}
-		rules[r.VendorID][key(r.Scope, r.Code)] = Rule{Action: r.Action, TargetStatus: r.Target}
+		rules[r.VendorID][key(r.Scope, r.Code)] = Rule{Action: r.Action, TargetStatus: r.Target, RetryOn: RetryOnOf(r.RetryOn), Muted: r.MuteAlert}
 	}
 
 	optIn := map[int64]bool{}
@@ -145,6 +164,13 @@ func (c *Cache) Submit(vendorID int64, status uint32) (Rule, bool) {
 	return c.lookup(vendorID, "submit", strconv.FormatUint(uint64(status), 10))
 }
 
+// SubmitCode is Submit for a code as written (14 Nov 2026): an HTTP vendor's
+// send answer, by its HTTP status ("429") or the gateway's word for a call
+// that got no answer ("timeout", "connect_failed"). Not opt-in, as Submit.
+func (c *Cache) SubmitCode(vendorID int64, code string) (Rule, bool) {
+	return c.lookup(vendorID, "submit", code)
+}
+
 // DLR returns the override for a receipt's error code — only for a vendor that
 // has opted in. A vendor with the switch off gets no override no matter what
 // rows exist for it.
@@ -169,7 +195,7 @@ func (c *Cache) lookup(vendorID int64, scope, code string) (Rule, bool) {
 	r, ok := c.rules[vendorID][key(scope, code)]
 	c.mu.RUnlock()
 	if ok {
-		c.note(vendorID, scope, code, r.Action, time.Now())
+		c.note(vendorID, scope, code, r.Action, r.Muted, time.Now())
 	}
 	return r, ok
 }

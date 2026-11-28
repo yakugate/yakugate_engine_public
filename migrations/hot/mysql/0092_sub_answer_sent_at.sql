@@ -1,0 +1,18 @@
+-- ============================================================================
+-- 0092_sub_answer_sent_at.sql — every repeat refusal of a part sent again is
+-- a sub_ row of its own (NEWC-F2, Saleem 24 Nov 2026: "record every repeat").
+--
+-- A long message's part refused, sent again alone (YAKU_SMPP_PART_RESEND_*)
+-- and refused again has the same message, part, try and result each time, so
+-- uq_answer (msg_id, part, attempt, result) dropped every repeat as a copy:
+-- the vendor log had four refusals, sub_ one. The send time joins the key:
+-- each send of the part is its own row, and a write of the SAME answer again
+-- (a record task run twice) still has the same send time and stays one row
+-- (the writers' INSERT IGNORE / NOT EXISTS). An answer with no send time is
+-- filed at its answer's time (the writers), so the key never holds a NULL.
+--
+-- On the template only (tpl_day_sub, empty, instant): day tables made from
+-- now on have the new key; the days made before keep theirs, and a repeat
+-- there is still left out as before. Run again, it changes nothing.
+-- ============================================================================
+ALTER TABLE tpl_day_sub DROP INDEX uq_answer, ADD UNIQUE KEY uq_answer (msg_id, part, attempt, result, sent_at);

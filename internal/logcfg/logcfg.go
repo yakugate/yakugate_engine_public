@@ -17,10 +17,18 @@ package logcfg
 import (
 	"context"
 	"encoding/json"
+	"sync/atomic"
 	"time"
 
 	"github.com/yakugate/yakugate/internal/dal"
 	"github.com/yakugate/yakugate/internal/platform/logging"
+)
+
+// mastersErr is the last failed read of the master numbers (nil = read);
+// mastersSaid is whether Start has said so since the last good read.
+var (
+	mastersErr  atomic.Pointer[error]
+	mastersSaid atomic.Bool
 )
 
 // Interval matches the refdata cache's own refresh cadence, for consistency
@@ -45,11 +53,16 @@ func Refresh(ctx context.Context, db dal.LogSettings) error {
 	logging.SetScopeConfigs(logging.ScopeAccount, acct)
 	logging.SetScopeConfigs(logging.ScopeVendor, vend)
 
-	// Each account's company master number (config/0141), so every
-	// account-scoped line names the customer as the operator's books do. A
-	// failed read (a store older than 0141, a blip) keeps the last set.
-	if m, err := db.AccountMasters(ctx); err == nil {
-		logging.SetAccountMasters(m)
+	// The master number of each sender of each account (config/0181, 17 Nov
+	// 2026: per sender, no longer per company), so a line that names an
+	// account and its sender names the traffic as the operator's books do.
+	// A failed read keeps the last set (none at first): a store older than
+	// 0181 has no numbers, and Start says so once.
+	if m, err := db.SenderMasters(ctx); err == nil {
+		logging.SetSenderMasters(m)
+		mastersErr.Store(nil)
+	} else {
+		mastersErr.Store(&err)
 	}
 
 	// The SYSTEM level, which is also the default every unconfigured account
@@ -141,6 +154,11 @@ func Start(ctx context.Context, db dal.LogSettings, logf func(string, ...any)) {
 		defer cancel()
 		if err := Refresh(c, db); err != nil && logf != nil {
 			logf("log config not refreshed (keeping the previous settings): %v", err)
+		}
+		if e := mastersErr.Load(); e == nil {
+			mastersSaid.Store(false)
+		} else if logf != nil && !mastersSaid.Swap(true) {
+			logf("log files: the senders' master numbers could not be read (lines carry none until they can; a store older than config/0181 has none): %v", *e)
 		}
 	}
 	run()

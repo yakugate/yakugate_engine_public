@@ -71,7 +71,8 @@ var (
 	stDeleteRule      = addConfig("config.routing.delete_rule", "DELETE FROM routes WHERE id = ?")
 	stRuleCards       = addConfig("config.routing.rule_cards", `
 		SELECT direction, COALESCE(selling_rate_card_id,0), COALESCE(buying_rate_card_id,0),
-		       COALESCE(dlr_selling_rate_card_id,0), COALESCE(dlr_buying_rate_card_id,0)
+		       COALESCE(dlr_selling_rate_card_id,0), COALESCE(dlr_buying_rate_card_id,0),
+		       COALESCE(promo_selling_rate_card_id,0)
 		  FROM routes WHERE id = ?`)
 	stRuleCardName = addConfig("config.routing.rule_card_name", "SELECT name FROM rate_cards WHERE id = ?")
 	stRuleShape    = addConfig("config.routing.rule_shape",
@@ -324,7 +325,7 @@ func (c configQ) DeleteRuleRow(ctx context.Context, id int64) (int64, error) {
 
 func (c configQ) RuleCards(ctx context.Context, id int64) (dal.RuleCardsRow, error) {
 	var r dal.RuleCardsRow
-	err := c.q.QueryRowContext(ctx, stRuleCards.SQL, id).Scan(&r.Direction, &r.Sell, &r.Buy, &r.DLRSell, &r.DLRBuy)
+	err := c.q.QueryRowContext(ctx, stRuleCards.SQL, id).Scan(&r.Direction, &r.Sell, &r.Buy, &r.DLRSell, &r.DLRBuy, &r.PromoSell)
 	return r, err
 }
 

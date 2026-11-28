@@ -3,6 +3,7 @@ package console
 import (
 	"context"
 	"fmt"
+	"github.com/yakugate/yakugate/internal/brand"
 	"os"
 	"strconv"
 	"strings"
@@ -67,6 +68,14 @@ func (p *Process) storeLine() string {
 // two colours ("Yaku" light/navy, "gate" teal),
 // the build dimmed (Saleem 2026-09-29: "more beautified").
 func (p *Process) headerLine() string {
+	if brand.Custom() {
+		// Another product name (YAKU_PRODUCT_NAME): plain, in one colour.
+		if !p.colorOn() {
+			return "  ● " + brand.Name() + " " + version.String() + " — console"
+		}
+		return "  " + p.fg(brandTeal, false) + "●" + escReset + " " + p.fg(brandTeal, true) + brand.Name() + escReset +
+			" " + version.String() + " \x1b[2m— console\x1b[0m"
+	}
 	if !p.colorOn() {
 		return "  ● Yakugate " + version.String() + " — console"
 	}
@@ -161,6 +170,33 @@ func (p *Process) banner() string {
 	yaku := brandLight
 	if lightBackground() {
 		yaku = brandNavy
+	}
+	if brand.Custom() {
+		// Another product name: its name in plain letters, no Yakugate logo.
+		name := center(brand.Name())
+		if col {
+			name = p.fg(brandTeal, true) + name + escReset
+		}
+		b.WriteString("  " + frame("│") + name + frame("│") + "\n")
+		b.WriteString(blank)
+		subText := "console"
+		if w := brand.Website(); w != "" {
+			subText += "  ·  " + w
+		}
+		sub := center(subText)
+		if col {
+			sub = "\x1b[2m" + sub + escReset
+		}
+		b.WriteString("  " + frame("│") + sub + frame("│") + "\n")
+		b.WriteString(blank)
+		b.WriteString("  " + frame("╰"+strings.Repeat("─", inner)+"╯") + "\n\n")
+		if l := p.salesLine(); l != "" {
+			b.WriteString(l + "\n")
+		}
+		if c := strings.TrimLeft(p.creditLine(), " "); c != "" {
+			b.WriteString("  " + c + "\n")
+		}
+		return b.String()
 	}
 	rows := strings.Split(strings.Trim(logo, "\n"), "\n")
 	widest := 0

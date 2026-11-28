@@ -43,6 +43,10 @@ type RateRow struct {
 	ID            int64
 	TaxPct        float64
 	EffectiveFrom time.Time // zero = always
+	// Sender is the short code the row was made for (rate_card_rates.
+	// match_sender, config/0186). Retired 19 Nov 2026: the loader leaves
+	// such a row out (it prices nothing), so a row here names none.
+	Sender string `json:",omitempty"`
 }
 
 // Gross is the total for parts parts: net price plus the row's tax — the
@@ -157,7 +161,7 @@ func (m *Mem) rateRows(cardID int64, kind string) []RateRow {
 // skipped (the rule itself is in internal/ratematch).
 func rateMatch(rows []RateRow, mcc, mnc, dest string) (RateRow, bool) {
 	i, ok := ratematch.Best(rows, func(r *RateRow) ratematch.Key {
-		return ratematch.Key{MCC: r.MCC, MNC: r.MNC, Prefix: r.Country, From: r.EffectiveFrom, ID: r.ID}
+		return ratematch.Key{MCC: r.MCC, MNC: r.MNC, Prefix: r.Country, From: r.EffectiveFrom, ID: r.ID, Sender: r.Sender}
 	}, mcc, mnc, dest, time.Now().UTC())
 	if !ok {
 		return RateRow{}, false

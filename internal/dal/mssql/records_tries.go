@@ -139,7 +139,7 @@ func (s *RecordStore) insertMOs(ctx context.Context, tx *sql.Tx, table string, m
 		}
 		now := billingstore.IDTime(m.ID, time.Now())
 		rates := billing.RatesOf(m)
-		rows = append(rows, []any{m.ID, m.AccountID, m.Sender, m.Destination, rStr(m.Body), rOr(m.Encoding, "gsm7"), m.Segments,
+		rows = append(rows, []any{m.ID, m.AccountID, m.Sender, m.Destination, recMsgType(m), rStr(m.Body), rOr(m.Encoding, "gsm7"), m.Segments,
 			rNZ(m.RouteID), rNZ(m.VendorID), recVendorProtocol(m.Transport), rStr(m.MCC), rStr(m.MNC), rStr(m.ErrorCode),
 			int(dal.PrivacyOf(m)), rStr(m.QueueOwner), rStr(deployment.ID()),
 			rNZ(rates.Sell), rNZ(rates.Buy), rDec(rates.FX), rDec(rates.BaseRate), rDec(rates.BuyFX), rDec(rates.BuyBase), rTimeText(now)})

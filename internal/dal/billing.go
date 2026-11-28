@@ -246,9 +246,15 @@ type UsageBooks interface {
 // Conv says the events carried their conversions (the three amounts are
 // written; else they are NULL).
 type UsageRow struct {
-	Bucket                        time.Time
-	Side                          string
-	Company, Account, Vendor      int64
+	Bucket                   time.Time
+	Side                     string
+	Company, Account, Vendor int64
+	Sender                   string // the message's sender (config/0182); "" = not known
+	MsgType                  string // the message's transaction type, "T" | "P" (config/0184); "" = not known
+	// BundleID is the SMS bundle that paid for the row's parts (config/0188;
+	// 0 = pay as you go), BundleUnits the units it gave (a bundle's row
+	// carries no money).
+	BundleID, BundleUnits         int64
 	Kind, Model, Currency         string
 	CardCurrency, CompanyCurrency string
 	FX                            string
@@ -259,6 +265,36 @@ type UsageRow struct {
 	ConvMissing, BaseMissing      int64
 }
 
+// BundleUsageBooks is UsageBooks that also moves bundles.units_used by the
+// batch's bundle units, in the same transaction as its rows (the DB worker,
+// with Redis: the live counters are the truth and the rows follow them).
+// used is units by bundle; the guard row makes it once, as the rows are.
+type BundleUsageBooks interface {
+	BookUsed(ctx context.Context, guard string, rows []UsageRow, used map[int64]int64) (alreadyBooked bool, err error)
+}
+
+// OnceKey names a usage event that is booked once whoever queues it
+// (billing.Event.Once, usage_once, config/0204; RETEST-F1, 24 Nov 2026):
+// its message, side (sell | buy) and kind.
+type OnceKey struct{ Msg, Side, Kind string }
+
+// UsageOnceBooks is UsageBooks that books events marked once: in ONE
+// transaction it writes the batch's guard (already = booked before, as
+// Book), claims keys — build is told which of them an earlier booking holds
+// — and writes the rows build answers (with used, bundles.units_used, as
+// BookUsed; nil = none). A store without usage_once claims nothing (build
+// is told none were booked), as before the table.
+type UsageOnceBooks interface {
+	BookOnce(ctx context.Context, guard string, keys []OnceKey,
+		build func(seen map[OnceKey]bool) (rows []UsageRow, used map[int64]int64)) (already bool, err error)
+}
+
+// UsageOncePruner removes usage_once rows older than keepDays, a bounded
+// number a call (the retention role).
+type UsageOncePruner interface {
+	PruneUsageOnce(ctx context.Context, keepDays int) (int64, error)
+}
+
 // BillingTerms is every account's and vendor's billing terms.
 type BillingTerms interface {
 	AccountTerms(ctx context.Context) ([]AccountTermsRow, error)
@@ -266,6 +302,20 @@ type BillingTerms interface {
 	// error when the store has no such column yet (every vendor charges on
 	// acceptance).
 	VendorPoints(ctx context.Context) (map[int64]string, error)
+	// PromoSellCards is each account's Promotional MT and MO selling cards
+	// ({mt, mo}; config/0186), the accounts that have one. A store without
+	// the columns answers its error (the caller then has none).
+	PromoSellCards(ctx context.Context) (map[int64][2]int64, error)
+	// BundleUses is how each account pays (sms_service_config.bundle_use,
+	// config/0192), the accounts that do not pay bundle first. A store
+	// without the column answers its error (the caller then has every
+	// account bundle first).
+	BundleUses(ctx context.Context) (map[int64]string, error)
+	// SenderRateCards are the accounts' cards per short code
+	// (sender_rate_cards, config/0194): account -> sender -> {mt, mo} (0 =
+	// none). A store without the table answers its error (the caller then
+	// has none).
+	SenderRateCards(ctx context.Context) (map[int64]map[string][2]int64, error)
 }
 
 // AccountTermsRow is one account's terms as the store holds them.
@@ -291,13 +341,16 @@ type RateTables interface {
 }
 
 // RateMark is RateTables.RateMark's answer: Now and each Last as the store
-// writes them ("" with ok false when NULL).
+// writes them ("" with ok false when NULL). The sixth and seventh tables are
+// the rules' and the vendors' cards per short code (route_sender_rate_cards,
+// vendor_sender_rate_cards, config/0194), read apart: a store without one
+// counts -1 for it.
 type RateMark struct {
 	Now    string
 	NowOK  bool
-	Count  [5]int64
-	Last   [5]string
-	LastOK [5]bool
+	Count  [7]int64
+	Last   [7]string
+	LastOK [7]bool
 }
 
 // RateRead is every table pricing keeps.
@@ -307,6 +360,21 @@ type RateRead struct {
 	Rates     []RateRow
 	Routes    []RouteCardsRow
 	Vendors   []VendorCardsRow
+	// RateSenders are the rate rows that name a short code (match_sender;
+	// retired 19 Nov 2026: such a row prices nothing, read only to leave it
+	// out) and RulePromo the rules' Promotional selling cards
+	// (promo_selling_rate_card_id), config/0186 — read apart, so a store
+	// without the columns prices as before (empty).
+	RateSenders map[int64]string
+	RulePromo   map[int64]int64
+	// RouteSenderCards are the rules' cards per short code
+	// (route_sender_rate_cards, config/0194): rule -> sender -> card. Read
+	// apart: a store without the table has none.
+	RouteSenderCards map[int64]map[string]int64
+	// VendorSenderCards are the vendors' buying cards per short code
+	// (vendor_sender_rate_cards, config/0194): vendor -> sender -> {mt, mo}.
+	// Read apart: a store without the table has none.
+	VendorSenderCards map[int64]map[string][2]int64
 }
 
 // RateCardRow is one enabled rate card.
@@ -450,6 +518,16 @@ type Billing struct {
 	// database, when no Redis is set (step 3); Queue is then the same
 	// queue.
 	Book BalanceBook
+	// Bundles is the SMS bundles' rows (config/0187) and LiveBundles their
+	// live counters on the main Redis (nil without Redis: the rows are the
+	// counters). Bundles nil = no bundles: every message pays as it goes.
+	Bundles     BundleStore
+	LiveBundles LiveBundles
+	// Credit is the postpaid credit limits' rows (config/0196) and
+	// LiveCredit their live counts on the main Redis (nil without Redis:
+	// credit_used_micro is the count). Credit nil = no credit limits.
+	Credit     CreditStore
+	LiveCredit LiveCredit
 }
 
 // BillingOn says which DAL serves the live balances and the billing queues:
@@ -482,6 +560,15 @@ func OpenBilling(cfg config.Config) (*Billing, error) {
 		return nil, fmt.Errorf("dal: billing on %s: %w", sqlOn, err)
 	}
 	b.Store = s
+	// The bundles, when the DAL keeps them; one that cannot be opened leaves
+	// none (every message pays as it goes, as before 18 Nov 2026).
+	if bs, bl, err := OpenBundles(cfg); err == nil {
+		b.Bundles, b.LiveBundles = bs, bl
+	}
+	// The credit limits, the same way: none = no limits counted.
+	if cs, cl, err := OpenCredit(cfg); err == nil {
+		b.Credit, b.LiveCredit = cs, cl
+	}
 	on := BillingOn(cfg)
 	if on == "" {
 		// No Redis (step 3): the balance moves and the money events in the

@@ -54,6 +54,9 @@ type Transport string
 const (
 	TransportSMPP Transport = "smpp"
 	TransportHTTP Transport = "http"
+	// TransportPull is a pull vendor (23 Nov 2026): it fetches its messages
+	// from its door on the pull-vendor role; we never call or bind to it.
+	TransportPull Transport = "pull"
 )
 
 // Direction distinguishes mobile-terminated (outbound, the MT path) from
@@ -79,10 +82,21 @@ type Priced struct {
 // Message is the canonical internal representation of an SMS (one recipient).
 // [SCOPE P1-MODEL] canonical message model
 type Message struct {
-	ID          string // ULID, msg_id
-	AccountID   int64
-	Username    string
-	Sender      string // sender id / mask
+	ID        string // ULID, msg_id
+	AccountID int64
+	Username  string
+	Sender    string // sender id / mask
+	// MsgType is the transaction type of the sender for this account (customer
+	// scope PF-03, 18 Nov 2026): MsgTransactional or MsgPromotional, stamped
+	// once the sender is final (an MO: of the short code it came in on) and
+	// carried to the record, the summaries and the money. "" = not stamped
+	// (queued by an older engine), read as transactional.
+	MsgType string `json:",omitempty"`
+	// BulkID is the bulk campaign the message was sent for (bulk_campaigns.id,
+	// 19 Nov 2026); 0 = not a campaign message (live traffic). Stamped by the
+	// bulk-run role; carried on the queue row, the mt_ record and every
+	// summary row, so a receipt or a lookup lands on its campaign's row.
+	BulkID      int64 `json:"bulk_id,omitempty"`
 	Destination string
 	Body        string
 	Encoding    string // gsm7 | ucs2
@@ -262,6 +276,9 @@ type Message struct {
 	// by the role that writes the record — the vendor role when a vendor
 	// answered — and never updated after. nil = written unpriced.
 	Priced *Priced `json:",omitempty"`
+	// Bundle is what SMS bundles paid for the message at its charge point
+	// (BundleMark, 18 Nov 2026); the record of that moment writes it.
+	Bundle *BundleMark `json:",omitempty"`
 	// OrigSender / OrigDestination / OrigBody hold what the winning route's
 	// rewrite replaced, and are empty when it changed nothing (queue/0029).
 	// When the route's vendor goes down and the message moves to the next

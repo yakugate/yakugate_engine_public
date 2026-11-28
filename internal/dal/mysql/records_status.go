@@ -19,11 +19,9 @@ func readMessage(ctx context.Context, x dbtx, ref model.RecordRef) (messageOf, e
 		return messageOf{}, err
 	}
 	if r, ok := got[ref.MsgID]; ok {
-		return messageOf{found: true, account: r.key.account, vendor: r.key.vendor, row: r}, nil
+		return messageOfRow(r), nil
 	}
-	var m messageOf
-	err = x.QueryRowContext(ctx, "SELECT COALESCE(account_id,0), COALESCE(vendor_id,0) FROM "+rejectsOf(ref)+" WHERE msg_id=?", ref.MsgID).
-		Scan(&m.account, &m.vendor)
+	m, err := readRefusal(ctx, x, rejectsOf(ref), ref.MsgID)
 	if err == sql.ErrNoRows || isNoSuchTable(err) {
 		return messageOf{}, nil
 	}

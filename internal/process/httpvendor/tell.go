@@ -21,6 +21,9 @@ import (
 // in the log only. A permanent error without a status (none expected today)
 // keeps the old word.
 func rejectionCode(err error) string {
+	if code, ok := ruledCode(err); ok { // the code a Status Codes row failed it by
+		return code
+	}
 	if code, ok := httpadapter.RejectionCode(err); ok {
 		return fmt.Sprintf("HTTP_%d", code)
 	}

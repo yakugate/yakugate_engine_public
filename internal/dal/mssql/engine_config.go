@@ -42,14 +42,15 @@ func NewEngineConfig(db *sql.DB) *dal.EngineConfig {
 		HLR:         &HLRLookupConfig{db: db},
 		Audit:       &AuditLog{db: db},
 		Logs:        &LogSettings{db: db},
+		Blocks:      &BlockHistory{db: db},
 	}
 }
 
-// ---- vendors' send settings (attemptcap, queues) ----
+// ---- vendors' send settings (rule retries, queues) ----
 
 var (
-	stVendorMaxAttempts = addEngine("vendor_sends.max_attempts",
-		`SELECT cid, max_attempts FROM vendors WHERE max_attempts > 0`)
+	stRouteRetries = addEngine("vendor_sends.route_retries",
+		`SELECT `+wholeTable+` id, retry_rounds, retry_first_sec, retry_backoff, retry_max_wait_sec FROM routes`)
 	stVendorHasSplit = addEngine("vendor_sends.has_split",
 		`SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID(N'vendors') AND name = 'queue_split'`)
 	stVendorSplits = addEngine("vendor_sends.splits",
@@ -59,23 +60,27 @@ var (
 // VendorSends is dal.VendorSendSettings on the config store.
 type VendorSends struct{ db *sql.DB }
 
-// MaxAttempts reads each vendor's own cap. A row that would not scan is
-// passed over.
-func (v *VendorSends) MaxAttempts(ctx context.Context) (map[string]int, error) {
-	perVendor := map[string]int{}
-	rows, err := v.db.QueryContext(ctx, stVendorMaxAttempts.SQL)
+// RouteRetries reads every routing rule's retries. A row that would not
+// scan is passed over.
+func (v *VendorSends) RouteRetries(ctx context.Context) ([]dal.RouteRetryRow, error) {
+	rows, err := v.db.QueryContext(ctx, stRouteRetries.SQL)
 	if err != nil {
-		return perVendor, err
+		return nil, err
 	}
 	defer rows.Close()
+	var out []dal.RouteRetryRow
 	for rows.Next() {
-		var cid string
-		var n int
-		if rows.Scan(&cid, &n) == nil && n > 0 {
-			perVendor[cid] = n
+		var r dal.RouteRetryRow
+		var rounds, first, mx sql.NullInt64
+		var backoff sql.NullString
+		if rows.Scan(&r.RouteID, &rounds, &first, &backoff, &mx) != nil {
+			continue
 		}
+		r.Rounds, r.FirstSec, r.MaxWaitSec = dal.NullInt64(rounds), dal.NullInt64(first), dal.NullInt64(mx)
+		r.Backoff = dal.NullString(backoff)
+		out = append(out, r)
 	}
-	return perVendor, nil
+	return out, rows.Err()
 }
 
 // SplitModes reads every vendor's split mode (vendors.queue_split), by cid.

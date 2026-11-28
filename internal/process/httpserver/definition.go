@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"github.com/yakugate/yakugate/internal/abusecount"
+	"github.com/yakugate/yakugate/internal/acceptwire"
 	"github.com/yakugate/yakugate/internal/recordq"
 	"os"
 	"strconv"
@@ -44,6 +45,7 @@ import (
 	"github.com/yakugate/yakugate/internal/store"
 	"github.com/yakugate/yakugate/internal/vendorhealth"
 	"github.com/yakugate/yakugate/internal/vendorquality"
+	"github.com/yakugate/yakugate/internal/wire"
 )
 
 // Process is the Submit API process.
@@ -92,6 +94,15 @@ type Process struct {
 	// runs on its own goroutine and must not read rejectQ while it is made.
 	rejectSeen atomic.Pointer[rejectlog.Queue]
 	balAdmin   *billing.RedisReserver // non-nil only under the redis gate: POST /admin/balance/refresh
+	// bundles is the SMS bundles of this process (/admin/bundles/*; nil =
+	// the store keeps none).
+	bundles *billing.Bundles
+	// credit is the postpaid credit limits of this process (config/0196;
+	// /admin/credit/*; nil = the store keeps none).
+	credit *billing.Credit
+	// bulkAdm is the bulk campaigns' money for /admin/bulk/* (admin_bulk.go),
+	// opened on first use.
+	bulkAdm bulkAdmin
 	// abuseCounts counts refusals for the abuse monitor (nil where no
 	// database keeps the counters).
 	abuseCounts *abusecount.Counter
@@ -261,20 +272,8 @@ func New(cfg config.Config) worker.Worker {
 	// pipeline gets crypto.Broken, which refuses every message 503 — the start
 	// error used to be discarded, and the process then stored everything in
 	// plain text without a word. [P1-CRYPTO]
-	var cry *crypto.Service
-	var enc pipeline.Encryptor
-	if cs, err := dal.OpenDataKeys(cfg); err == nil {
-		c, cerr := crypto.FromEnv(context.Background(), cs, config.Secrets)
-		switch {
-		case cerr != nil:
-			logging.New("http-server").Error(logging.SystemScope, "crypto",
-				"encryption is required but failed to start — every message will be refused 503 until it is fixed",
-				logging.Fields{"error": cerr.Error()})
-			enc = crypto.Broken{Err: cerr}
-		case c != nil:
-			cry, enc = c, c
-		}
-	}
+	// The shared wiring (internal/acceptwire, 19 Nov 2026).
+	cry, enc := acceptwire.Crypto(cfg, "http-server")
 
 	// Synchronous balance reservation (2026-07-23) — see pipeline.Reserver's
 	// doc comment for why. Shares the same config-store DSN every account/
@@ -285,6 +284,8 @@ func New(cfg config.Config) worker.Worker {
 	// YAKU_CRYPTO_AT_REST.
 	var reserver pipeline.Reserver
 	var balAdmin *billing.RedisReserver
+	var bundles *billing.Bundles
+	var credit *billing.Credit
 	var rater *billing.Rater
 	var fxResolver *billing.FXResolver
 	var checkCfg *dal.TrafficConfig
@@ -337,6 +338,18 @@ func New(cfg config.Config) worker.Worker {
 			reserver, sqlBook = sr, true
 		} else {
 			reserver = billing.DBReserver{DB: bs.Store}
+		}
+		// SMS bundles (18 Nov 2026): the accept path takes units from them
+		// (and lets a covered message through a balance of nothing).
+		bundles = billing.SharedBundles(bs, logging.New("http-server").Printf)
+		if sb, ok := reserver.(interface{ SetBundles(*billing.Bundles) }); ok {
+			sb.SetBundles(bundles)
+		}
+		// Postpaid credit limits (config/0196): counted where the money is
+		// booked, refused at the credit stage in stop mode.
+		credit = billing.SharedCredit(bs, logging.New("http-server").Printf)
+		if sc, ok := reserver.(interface{ SetCredit(*billing.Credit) }); ok {
+			sc.SetCredit(credit)
 		}
 	}
 
@@ -504,6 +517,12 @@ func New(cfg config.Config) worker.Worker {
 	// worker was switched on, 2026-10-13: 3,616 messages sat in the re-route
 	// inbox, each "should fail … but this process cannot write records".
 	rejectWriter, inboxDone, hotRead, recQ := buildRecords(cfg)
+	// The wire log (12 Nov 2026), on the role's record writer.
+	if recQ != nil {
+		wire.Use(recQ, logging.New("http-server").Printf)
+	} else if hotRead != nil {
+		wire.Use(hotRead, logging.New("http-server").Printf)
+	}
 	// An accepted message's record (mt_) is written at acceptance (the
 	// three-table design, 27 Oct 2026): through the DB worker's queue — with
 	// the vendor queue in one Redis step — else the store itself.
@@ -622,6 +641,8 @@ func New(cfg config.Config) worker.Worker {
 		recQ:          recQ,
 		hotRead:       hotRead,
 		balAdmin:      balAdmin,
+		bundles:       bundles,
+		credit:        credit,
 		abuseCounts:   abuseCounts,
 		rater:         rater,
 		sync:          syncer,
@@ -744,7 +765,7 @@ func buildQueue(cfg config.Config) pipeline.QueueWriter {
 			logging.Fields{"queueBackend": on, "error": err.Error()})
 		return unavailableQueue{}
 	}
-	if rs, ok := q.(*redis.Store); ok {
+	if rs, ok := dal.InstallQueues(q).(*redis.Store); ok {
 		if err := rs.Ping(context.Background()); err != nil {
 			log.Error(logging.SystemScope, "queue_backend", "queue Redis unreachable — submits will answer 503 until it returns",
 				logging.Fields{"addr": cfg.ForQueueRedis().RedisWhere(), "error": err.Error()})
@@ -776,49 +797,7 @@ func (unavailableQueue) Enqueue(ctx context.Context, m model.Message) error {
 // It does not: config on MySQL with queue and HLR on SQL Server is a perfectly
 // ordinary deployment, and this is what makes it work.
 func buildLoader(cfg config.Config) (refdata.Loader, hlr.Store) {
-	log := logging.New("http-server")
-	var loader refdata.Loader
-	var hlrStore hlr.Store
-
-	if dal.ConfigOnSQL(cfg) {
-		if l, err := refdata.For(cfg); err == nil {
-			loader = l
-			// HLR from the HLR store when it is MySQL (YAKU_HLR_DSN, else the
-			// queue database — D-124).
-			if cfg.HLRStoreMySQL() {
-				hlrStore = l
-			}
-		} else {
-			log.Error(logging.SystemScope, "refdata_loader", "reference loader ("+string(dal.SQL(cfg))+") init failed", logging.Fields{"error": err.Error()})
-		}
-	}
-
-	// HLR on SQL Server, whatever the config store is (register rows 1.6.1 and
-	// 1.6.2, migration queue/mssql/0004). Shards are memory-optimized when the
-	// migration has been applied; this reader works against either shape.
-	if hb, hd := cfg.HLRStore(); hlrStore == nil && hb == config.BackendMSSQL && hd != "" {
-		if s, err := dal.OpenHLRShards(cfg); err == nil { // the same store HLRStore names
-			hlrStore = hlr.FromShards(s)
-		} else {
-			log.Error(logging.SystemScope, "hlr_store", "HLR store (mssql) init failed — every lookup will miss",
-				logging.Fields{"error": err.Error()})
-		}
-	}
-
-	if loader == nil {
-		// Worth saying loudly. With no reference loader the account cache is
-		// empty, so EVERY request fails to authenticate — the gateway comes up
-		// and then refuses all traffic, which reads like a credentials problem
-		// rather than a configuration one.
-		log.Error(logging.SystemScope, "refdata_loader",
-			"no reference loader for this config backend — the account cache stays EMPTY and every request will be refused 401",
-			logging.Fields{"configBackend": cfg.ConfigBackend})
-	}
-	if hlrStore == nil {
-		log.Warn(logging.SystemScope, "hlr_store", "no HLR store (YAKU_HLR_DSN, else the queue database); operator lookups will always miss",
-			logging.Fields{"queueBackend": cfg.QueueBackend})
-	}
-	return loader, hlrStore
+	return acceptwire.Loader(cfg, "http-server") // the shared wiring (19 Nov 2026)
 }
 
 func env(k, def string) string {

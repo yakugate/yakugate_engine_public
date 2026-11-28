@@ -108,3 +108,14 @@ func (r *Shared) Blocked(limit int) ([]Block, bool, error) {
 	out, more := longestFirst(out, limit)
 	return out, more || cut, nil
 }
+
+// Shares says whether a ladder or guard keeps its blocks where every process
+// of the deployment sees them (the shared store), so a lift on one process
+// lifts them all. The in-memory ones are each process's own.
+func Shares(l any) bool {
+	switch l.(type) {
+	case *Shared, *SharedSprayGuard:
+		return true
+	}
+	return false
+}

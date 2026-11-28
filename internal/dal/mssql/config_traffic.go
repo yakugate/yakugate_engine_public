@@ -88,7 +88,13 @@ DELETE FROM vendor_health WHERE instance = @p1 AND vendor_id NOT IN (SELECT vend
 		`DELETE FROM vendor_health WHERE instance = @p1 AND vendor_id NOT IN (SELECT v FROM OPENJSON(@p2) WITH (v BIGINT '$.v'))`)
 
 	stStatusCodes = addTraffic("vendor_status.codes",
-		`SELECT `+wholeTable+` vendor_id, scope, code, action, COALESCE(target_status,'') FROM vendor_status_codes`)
+		`SELECT `+wholeTable+` vendor_id, scope, code, action, COALESCE(target_status,''), COALESCE(retry_on,''), CAST(COALESCE(mute_alert,0) AS INT) FROM vendor_status_codes`)
+	// A store without config/0207 yet: no row is muted.
+	stStatusCodesNoMute = addTraffic("vendor_status.codes_before_0207",
+		`SELECT `+wholeTable+` vendor_id, scope, code, action, COALESCE(target_status,''), COALESCE(retry_on,''), 0 FROM vendor_status_codes`)
+	// A store without config/0180 yet: the rows without retry_on.
+	stStatusCodesOld = addTraffic("vendor_status.codes_before_0180",
+		`SELECT `+wholeTable+` vendor_id, scope, code, action, COALESCE(target_status,''), N'', 0 FROM vendor_status_codes`)
 	stStatusSwitches = addTraffic("vendor_status.switches",
 		`SELECT `+wholeTable+` id, dlr_code_overrides, COALESCE(cid,'') FROM vendors`)
 	stVendorCompanies = addTraffic("vendor_group.companies",
@@ -127,6 +133,22 @@ DELETE FROM vendor_health WHERE instance = @p1 AND vendor_id NOT IN (SELECT vend
 	stMOOptIn = addTraffic("mo.opt_in", `
 		UPDATE blocklist SET is_disabled = 1, updated_at = SYSUTCDATETIME()
 		 WHERE msisdn = ? AND account_id = ? AND source = 'unsub'`)
+	// A company's opt-outs (opt_out_company, config/0195):
+	// mysql/traffic.go's twins.
+	stMOOptOutCompanies = addTraffic("mo.opt_out_companies",
+		"SELECT id FROM sms_service_config WHERE opt_out_company <> 0")
+	stMOCompanyUnsub = addTraffic("mo.company_unsub", `
+		SELECT TOP 1 id FROM blocklist
+		 WHERE msisdn = ? AND company_id = ? AND account_id IS NULL AND sender IS NULL AND source = 'unsub'
+		 ORDER BY id`)
+	stMOCompanyUnsubOn = addTraffic("mo.company_unsub_on", `
+		UPDATE blocklist SET is_disabled = 0, reason = ?, expires_at = NULL, updated_at = SYSUTCDATETIME() WHERE id = ?`)
+	stMOCompanyOptOut = addTraffic("mo.company_opt_out", `
+		INSERT INTO blocklist (msisdn, account_id, company_id, sender, source, reason, is_disabled)
+		VALUES (?, NULL, ?, NULL, 'unsub', ?, 0)`)
+	stMOCompanyOptIn = addTraffic("mo.company_opt_in", `
+		UPDATE blocklist SET is_disabled = 1, updated_at = SYSUTCDATETIME()
+		 WHERE msisdn = ? AND company_id = ? AND account_id IS NULL AND source = 'unsub'`)
 )
 
 // Rows reads every vendor and its reports once.
@@ -211,6 +233,12 @@ func (c *trafficParts) Prune(ctx context.Context, before time.Time) error {
 // StatusCodes reads every vendor_status_codes row.
 func (c *trafficParts) StatusCodes(ctx context.Context) ([]dal.StatusCodeRow, error) {
 	rows, err := c.db.QueryContext(ctx, stStatusCodes.SQL)
+	if n, ok := ErrorNumber(err); ok && n == 207 { // Invalid column name: before config/0207
+		rows, err = c.db.QueryContext(ctx, stStatusCodesNoMute.SQL)
+	}
+	if n, ok := ErrorNumber(err); ok && n == 207 { // and before config/0180
+		rows, err = c.db.QueryContext(ctx, stStatusCodesOld.SQL)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("vendor_status_codes: %w", err)
 	}
@@ -218,9 +246,11 @@ func (c *trafficParts) StatusCodes(ctx context.Context) ([]dal.StatusCodeRow, er
 	var out []dal.StatusCodeRow
 	for rows.Next() {
 		var r dal.StatusCodeRow
-		if err := rows.Scan(&r.VendorID, &r.Scope, &r.Code, &r.Action, &r.Target); err != nil {
+		var mute int64
+		if err := rows.Scan(&r.VendorID, &r.Scope, &r.Code, &r.Action, &r.Target, &r.RetryOn, &mute); err != nil {
 			return nil, err
 		}
+		r.MuteAlert = mute != 0
 		out = append(out, r)
 	}
 	if err := rows.Err(); err != nil {
@@ -313,6 +343,14 @@ func (c *trafficParts) MORoutes(ctx context.Context) ([]dal.MORouteRow, error) {
 		}
 		return out, err
 	}
+	// Which accounts block a STOP for the whole company (config/0195),
+	// read apart: the rules stand without it.
+	if err := markOptOutCompanies(ctx, c.db, out); err != nil {
+		if out == nil {
+			out = []dal.MORouteRow{}
+		}
+		return out, err
+	}
 	return out, nil
 }
 
@@ -334,4 +372,74 @@ func (c *trafficParts) OptOut(ctx context.Context, accountID int64, msisdn, send
 func (c *trafficParts) OptIn(ctx context.Context, accountID int64, msisdn string) error {
 	_, err := c.db.ExecContext(ctx, stMOOptIn.SQL, msisdn, accountID)
 	return err
+}
+
+// OptOutCompany blocks msisdn for the whole company as an unsubscribe: the
+// company's unsubscribe row for the number made live again, else a new one.
+func (c *trafficParts) OptOutCompany(ctx context.Context, companyID int64, msisdn, sender string) error {
+	reason := "opted out by SMS to " + sender
+	var id int64
+	err := c.db.QueryRowContext(ctx, stMOCompanyUnsub.SQL, Varchar(msisdn), companyID).Scan(&id)
+	switch {
+	case err == nil:
+		_, err = c.db.ExecContext(ctx, stMOCompanyUnsubOn.SQL, reason, id)
+	case err == sql.ErrNoRows:
+		_, err = c.db.ExecContext(ctx, stMOCompanyOptOut.SQL, msisdn, companyID, reason)
+	}
+	return err
+}
+
+// OptInCompany disables the company's unsubscribe row for msisdn.
+func (c *trafficParts) OptInCompany(ctx context.Context, companyID int64, msisdn string) error {
+	_, err := c.db.ExecContext(ctx, stMOCompanyOptIn.SQL, msisdn, companyID)
+	return err
+}
+
+// markOptOutCompanies sets OptOutCompany on the rows of the accounts that
+// set it (config/0195); a store without the column leaves every row off.
+func markOptOutCompanies(ctx context.Context, db *sql.DB, out []dal.MORouteRow) error {
+	rows, err := db.QueryContext(ctx, stMOOptOutCompanies.SQL)
+	if invalidColumn(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	on := map[int64]bool{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+		on[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for i := range out {
+		out[i].OptOutCompany = on[out[i].AccountID]
+	}
+	return nil
+}
+
+// PromotionalSenders is every sender stored as promotional (config/0183).
+func (c *trafficParts) PromotionalSenders(ctx context.Context) ([]dal.ApprovedSender, error) {
+	rows, err := c.db.QueryContext(ctx, stRefPromoSenders.SQL)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []dal.ApprovedSender
+	for rows.Next() {
+		var s dal.ApprovedSender
+		if err := rows.Scan(&s.AccountID, &s.Sender); err != nil {
+			return nil, dal.RowsError{Err: err}
+		}
+		out = append(out, s)
+	}
+	if err := rows.Err(); err != nil {
+		return out, dal.RowsError{Err: err}
+	}
+	return out, nil
 }

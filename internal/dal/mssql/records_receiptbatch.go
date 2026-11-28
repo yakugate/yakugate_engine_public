@@ -132,6 +132,10 @@ func (s *RecordStore) writeReceiptTable(ctx context.Context, table string, rows 
 		if e != nil {
 			return e
 		}
+		senders, e := recBatchSenders(ctx, tx, mtTable, rejTable, rows, todo, mts)
+		if e != nil {
+			return e
+		}
 		d := newSums()
 		var vals [][]any
 		var closing []string
@@ -158,7 +162,11 @@ func (s *RecordStore) writeReceiptTable(ctx context.Context, table string, rows 
 					closing = append(closing, r.MsgID)
 					mt := mts[r.MsgID]
 					mt.status = r.ClosingStatus()
-					d.addMT(mt.key, mt.outcome())
+					units := int64(0)
+					if !r.RecordedOnly {
+						units = recCloseUnits(r.BundleID, r.BundleUnits)
+					}
+					d.addMT(mt.key, mt.closeCounts(units))
 				default:
 					sell, buy = 0, 0 // closed already: this one is evidence
 				}
@@ -174,10 +182,12 @@ func (s *RecordStore) writeReceiptTable(ctx context.Context, table string, rows 
 			if final != nil {
 				rowStatus = r.ClosingStatus()
 			}
+			bid, bunits, bleft := recBundleArgs(final != nil && !r.RecordedOnly, r.BundleID, r.BundleUnits, r.BundleLeft)
 			vals = append(vals, []any{r.MsgID, r.AccountID, recReceiptSource(r.Source, r.Raw), rNZ(r.VendorID), rStr(r.VendorMsgID),
 				rNZi(r.Part), nil, rStr(rowStatus), rStr(r.Stat), rStr(rTrunc(r.ErrorCode, 32)), rStr(rTrunc(r.Raw, 512)), final,
-				rStr(r.Deployment), recDoneDate(r.DoneAt), rNZ(sell), rNZ(buy), rDec(fx), rTimeText(at)})
-			d.addReceipt(at, r.AccountID, r.VendorID, r.Stat, r.ErrorCode)
+				rStr(r.Deployment), recDoneDate(r.DoneAt), rNZ(sell), rNZ(buy), rDec(fx), bid, bunits, bleft, rTimeText(at)})
+			so := senders[r.MsgID]
+			d.addReceipt(at, r.AccountID, r.VendorID, so.mcc, so.mnc, so.sender, so.msgType, so.bulk, r.Stat, r.ErrorCode)
 		}
 		if len(vals) == 0 {
 			return nil
@@ -233,6 +243,57 @@ func recReceiptsNotWritten(ctx context.Context, x Querier, table string, rows []
 		if !have[key(r.MsgID, r.VendorMsgID, r.Stat, r.Status, rTrunc(r.ErrorCode, 32))] {
 			out = append(out, i)
 		}
+	}
+	return out, nil
+}
+
+// recBatchSenders is the sender of each receipt's message in rows[todo…], for
+// summary_dlr (hot/0085; MySQL's batchSenders): the MT row already read for a
+// closing receipt, else the message's mt_ row read by its key, else its
+// refusal's. A message in neither has ''.
+//
+// With the sender, its transaction type as stored (hot/0086), its bulk
+// campaign (hot/0088) and its network (hot/0094).
+func recBatchSenders(ctx context.Context, x Querier, mtTable, rejTable string, rows []dal.ReceiptRow, todo []int, mts map[string]mtRow) (map[string]recSendOf, error) {
+	out := make(map[string]recSendOf, len(todo))
+	var need []string
+	for _, i := range todo {
+		id := rows[i].MsgID
+		if _, done := out[id]; done {
+			continue
+		}
+		if r, ok := mts[id]; ok {
+			out[id] = recSendOf{sender: r.key.sender, msgType: r.key.msgType, bulk: r.key.bulk, mcc: r.key.mcc, mnc: r.key.mnc}
+			continue
+		}
+		out[id] = recSendOf{}
+		need = append(need, id)
+	}
+	if len(need) == 0 {
+		return out, nil
+	}
+	sort.Strings(need)
+	got, err := recSendersIn(ctx, x, stRecMTSenders, stRecMTSendersNoBulk, stRecMTSendersUntyped, mtTable, need)
+	if err != nil {
+		return nil, err
+	}
+	var still []string
+	for _, id := range need {
+		if v, ok := got[id]; ok {
+			out[id] = v
+		} else {
+			still = append(still, id)
+		}
+	}
+	if len(still) == 0 {
+		return out, nil
+	}
+	got, err = recSendersIn(ctx, x, stRecRejSenders, stRecRejSendersNoBulk, stRecRejSendersUntyped, rejTable, still)
+	if err != nil {
+		return nil, err
+	}
+	for id, v := range got {
+		out[id] = v
 	}
 	return out, nil
 }

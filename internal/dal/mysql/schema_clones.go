@@ -74,6 +74,8 @@ var cloneFamilies = map[string][]struct {
 		{template: "tpl_day_orphans", pattern: "orphans\\_%", match: recordKind("orphans")},
 		{template: "tpl_day_mo_sub", pattern: "mo\\_sub\\_%", match: recordKind("mo_sub")},
 		{template: "tpl_day_dlr_sub", pattern: "dlr\\_sub\\_%", match: recordKind("dlr_sub")},
+		{template: "tpl_day_wire", pattern: "wire\\_%", match: recordKind("wire")},
+		{template: "tpl_day_door_rejects", pattern: "door\\_rejects\\_%", match: recordKind("door_rejects")},
 	},
 }
 
@@ -114,11 +116,8 @@ func syncCloneColumns(ctx context.Context, db *sql.DB, store string, log dal.Pri
 		sort.Strings(tables)
 		for _, table := range tables {
 			cols := missing[table]
-			for _, c := range cols {
-				stmt := fmt.Sprintf("ALTER TABLE `%s` ADD COLUMN %s", table, c.definition())
-				if _, err := db.ExecContext(ctx, stmt); err != nil {
-					return fmt.Errorf("bootstrap: sync %s.%s: %w", table, c.name, err)
-				}
+			if err := addCloneColumns(ctx, db, table, cols, log); err != nil {
+				return err
 			}
 			log.Printf("schema sync: added %d column(s) to %s", len(cols), table)
 		}
@@ -130,6 +129,48 @@ func syncCloneColumns(ctx context.Context, db *sql.DB, store string, log dal.Pri
 		}
 	}
 	return syncCloneKeys(ctx, db, store, log)
+}
+
+// addCloneColumns adds a clone's missing columns in ONE statement (23 Nov 2026,
+// MIG-F4: one ALTER per column cost step 1 of the 1.3.0 upgrade 34 minutes on
+// 1,382 day tables, and each ALTER took the table's metadata lock again). Every
+// column a template gains is nullable or has a default, so MySQL adds them all
+// at once with ALGORITHM=INSTANT. Where it cannot (an older server, a table at
+// its limit of instant changes) the same statement runs without the clause,
+// and if that fails too — a column added meanwhile by another process — the
+// columns go one by one as before, a column already there passed. The rule
+// "one column per ALTER" is for migration files (a file must re-run); this
+// list is read from the table just before, so the statement asks only for
+// what is missing.
+func addCloneColumns(ctx context.Context, db *sql.DB, table string, cols []cloneCol, log dal.Printer) error {
+	if len(cols) == 0 {
+		return nil
+	}
+	adds := make([]string, len(cols))
+	for i, c := range cols {
+		adds[i] = "ADD COLUMN " + c.definition()
+	}
+	all := fmt.Sprintf("ALTER TABLE `%s` %s", table, strings.Join(adds, ", "))
+	what := "schema sync of " + table
+	// A table held by another session is waited for, a few seconds at a
+	// time, and given up on with a message (schema_lockwait.go).
+	if err := execWaiting(ctx, db, what, all+", ALGORITHM=INSTANT", log); err == nil {
+		return nil
+	} else if ctx.Err() != nil || isLockWaitTimeout(err) {
+		return fmt.Errorf("bootstrap: sync %s: %w", table, err)
+	}
+	if err := execWaiting(ctx, db, what, all, log); err == nil {
+		return nil
+	} else if ctx.Err() != nil || isLockWaitTimeout(err) {
+		return fmt.Errorf("bootstrap: sync %s: %w", table, err)
+	}
+	for _, c := range cols {
+		stmt := fmt.Sprintf("ALTER TABLE `%s` ADD COLUMN %s", table, c.definition())
+		if err := execWaiting(ctx, db, what, stmt, log); err != nil && !isAlreadyThereErr(err) {
+			return fmt.Errorf("bootstrap: sync %s.%s: %w", table, c.name, err)
+		}
+	}
+	return nil
 }
 
 // droppedColumns are columns a template LOST, by template: a clone that still
@@ -273,7 +314,7 @@ func keyColumns(ctx context.Context, db *sql.DB, table, key string) ([]string, e
 // never destroy data; any other type drift is left for a deliberate
 // migration and logged. [2026-07-26]
 func widenCloneColumns(ctx context.Context, db *sql.DB, f *cloneFamily, log dal.Printer) error {
-	type widen struct{ table, col, want, nullable string }
+	type widen struct{ table, col, want, nullable, def string }
 	var todo []widen
 	for _, table := range f.tables {
 		have := f.clones[table]
@@ -284,6 +325,16 @@ func widenCloneColumns(ctx context.Context, db *sql.DB, f *cloneFamily, log dal.
 			}
 			if isWidening(got, c.colType) {
 				todo = append(todo, widen{table: table, col: c.name, want: c.colType, nullable: c.nullable})
+			} else if isEnumWidening(got, c.colType) {
+				// The template's ENUM gained values at its end (queue/0055:
+				// transport 'pull'); a clone made before keeps its values
+				// and gains the new ones (REGB-F5, 23 Nov 2026). The default
+				// goes with it: MODIFY rewrites the whole column.
+				w := widen{table: table, col: c.name, want: c.colType, nullable: c.nullable}
+				if c.hasDefault {
+					w.def = " DEFAULT '" + strings.ReplaceAll(c.defaultVal, "'", "''") + "'"
+				}
+				todo = append(todo, w)
 			} else {
 				log.Printf("schema sync: %s.%s type %q differs from template %q — NOT auto-changed (not a provable widening)", table, c.name, got, c.colType)
 			}
@@ -294,7 +345,7 @@ func widenCloneColumns(ctx context.Context, db *sql.DB, f *cloneFamily, log dal.
 		if w.nullable == "NO" {
 			null = " NOT NULL"
 		}
-		stmt := fmt.Sprintf("ALTER TABLE `%s` MODIFY `%s` %s%s", w.table, w.col, w.want, null)
+		stmt := fmt.Sprintf("ALTER TABLE `%s` MODIFY `%s` %s%s%s", w.table, w.col, w.want, null, w.def)
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("bootstrap: widen %s.%s: %w", w.table, w.col, err)
 		}
@@ -309,6 +360,63 @@ func isWidening(have, want string) bool {
 	hn, hok := charLen(have)
 	wn, wok := charLen(want)
 	return hok && wok && strings.HasPrefix(strings.ToLower(want), "varchar") && wn >= hn
+}
+
+// isEnumWidening reports whether `want` is `have` with values added at its
+// end: enum('a','b') -> enum('a','b','c'). Every row keeps its value (and
+// its stored number), and MySQL makes the change in place.
+func isEnumWidening(have, want string) bool {
+	hv, hok := enumValues(have)
+	wv, wok := enumValues(want)
+	if !hok || !wok || len(wv) <= len(hv) {
+		return false
+	}
+	for i := range hv {
+		if hv[i] != wv[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// enumValues reads the values of an information_schema column type
+// "enum('a','b')"; ok=false for any other type.
+func enumValues(t string) ([]string, bool) {
+	t = strings.TrimSpace(t)
+	if !strings.HasPrefix(strings.ToLower(t), "enum(") || !strings.HasSuffix(t, ")") {
+		return nil, false
+	}
+	body := t[len("enum(") : len(t)-1]
+	var out []string
+	for len(body) > 0 {
+		if body[0] != '\'' {
+			return nil, false
+		}
+		end := 1
+		var v strings.Builder
+		for ; end < len(body); end++ {
+			if body[end] == '\'' {
+				if end+1 < len(body) && body[end+1] == '\'' {
+					v.WriteByte('\'')
+					end++
+					continue
+				}
+				break
+			}
+			v.WriteByte(body[end])
+		}
+		if end >= len(body) {
+			return nil, false
+		}
+		out = append(out, v.String())
+		body = body[end+1:]
+		if strings.HasPrefix(body, ",") {
+			body = body[1:]
+		} else if body != "" {
+			return nil, false
+		}
+	}
+	return out, len(out) > 0
 }
 
 // charLen extracts n from "char(n)"/"varchar(n)" (any case); ok=false otherwise.

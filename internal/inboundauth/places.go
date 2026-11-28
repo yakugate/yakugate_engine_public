@@ -39,6 +39,22 @@ type Places struct {
 	Password string `json:"password,omitempty"`
 }
 
+// SecretNames are the header, query and body names a credential of this door
+// may travel under (its places, its token header, the gateway's default
+// token header): a refused call's row masks their values (24 Nov 2026).
+func (e Endpoint) SecretNames() []string {
+	out := []string{DefaultTokenHeader}
+	if e.TokenHeader != "" {
+		out = append(out, e.TokenHeader)
+	}
+	for _, p := range []string{e.Places.Token, e.Places.JWT, e.Places.Password} {
+		if _, name, ok := strings.Cut(strings.TrimSpace(p), ":"); ok && name != "" {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
 // Empty reports whether no place is set.
 func (p Places) Empty() bool { return p == Places{} }
 

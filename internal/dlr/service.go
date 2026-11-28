@@ -154,6 +154,7 @@ type Service struct {
 	// vendor's own words for a status. Both nil = each vendor on its own.
 	groups     VendorGroups
 	statusMaps func(vendorID int64) map[string]string
+	statusFor  func(vendorID int64, raw string) map[string]string
 	// held is receipt work the record store could not take, done again
 	// until it can (hold.go).
 	held holdList

@@ -92,7 +92,28 @@ type Route struct {
 	// rule built without them: BuyRateCardID/SellRateCardID alone.
 	BuyCards  []int64 `json:",omitempty"`
 	SellCards []int64 `json:",omitempty"`
-	Disabled  bool
+	// PromoSellRateCardID is the rule's Promotional selling card
+	// (routes.promo_selling_rate_card_id, config/0186, customer scope PF-01), and
+	// PromoSellCards a vendor entry's Promotional ladder (its own Promotional
+	// card for this rule, then the rule's). A Promotional message walks it,
+	// then the account's Promotional card; none priced = sent, not charged.
+	PromoSellRateCardID int64   `json:",omitempty"`
+	PromoSellCards      []int64 `json:",omitempty"`
+	// SenderCards are the rule's cards per short code
+	// (route_sender_rate_cards, config/0194, Saleem 19 Nov 2026): sender ->
+	// selling card of the rule's direction. The first card a message of that
+	// short code is priced by (the account's card for it is next), whatever
+	// its type. A vendor entry of the rule carries the rule's.
+	SenderCards map[string]int64 `json:",omitempty"`
+	// SenderBuyCards are a vendor entry's buying cards for this rule per
+	// short code of the vendor (send_plan sender_buy_cards, 19 Nov 2026),
+	// and VendorSenderCards the vendor's own per short code
+	// (vendor_sender_rate_cards, config/0194: {MT, MO}). For the sender
+	// SENT to the vendor they come before every other buy card, in that
+	// order (BuyCardFor).
+	SenderBuyCards    map[string]int64    `json:",omitempty"`
+	VendorSenderCards map[string][2]int64 `json:",omitempty"`
+	Disabled          bool
 
 	// --- "Where to send" (config/0131, Saleem 2026-09-30) ---
 	// Levels is Main, then Backup 1, Backup 2…: each a way of choosing plus
@@ -241,4 +262,26 @@ func (m *Mem) RouteByID(id int64) *Route {
 		}
 	}
 	return nil
+}
+
+// SenderCard is the rule's card for a short code (0 = none).
+func (r *Route) SenderCard(sender string) int64 {
+	if r == nil || sender == "" {
+		return 0
+	}
+	return r.SenderCards[sender]
+}
+
+// SenderBuyLadder is the buying cards for the short code sent to the vendor,
+// in order: the plan vendor's card for it, then the vendor's own (its MT or
+// MO card by the rule's direction). Zeros are left in; PricedCard skips them.
+func (r *Route) SenderBuyLadder(sent string) []int64 {
+	if r == nil || sent == "" {
+		return nil
+	}
+	side := 0
+	if r.Direction == "MO" {
+		side = 1
+	}
+	return []int64{r.SenderBuyCards[sent], r.VendorSenderCards[sent][side]}
 }

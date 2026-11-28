@@ -127,6 +127,18 @@ var (
 	stRefApprovedSenders = addConfig("reference.approved_senders",
 		`SELECT account_id, sender FROM sender_ids
 		 WHERE status = 'approved' AND account_id IS NOT NULL`)
+	// The promotional senders (config/0183); every other sender is transactional.
+	stRefPromoSenders = addConfig("reference.promotional_senders",
+		`SELECT account_id, sender FROM sender_msg_types WHERE msg_type = N'promotional'`)
+	// The Promotional cards and the rates per short code (config/0186).
+	// How each account pays (config/0192), read apart.
+	stRefBundleUses = addConfig("reference.bundle_uses", `SELECT id, bundle_use FROM sms_service_config WHERE bundle_use <> N'bundle_first'`)
+	stRefPromoCards = addConfig("reference.promo_cards", `SELECT id, COALESCE(default_mt_promo_rate_card_id,0), COALESCE(default_mo_promo_rate_card_id,0)
+		  FROM sms_service_config
+		 WHERE default_mt_promo_rate_card_id IS NOT NULL OR default_mo_promo_rate_card_id IS NOT NULL`)
+	stRefRulePromoCards = addConfig("reference.rule_promo_cards", `SELECT id, promo_selling_rate_card_id FROM routes WHERE promo_selling_rate_card_id IS NOT NULL`)
+	stRefRateSenders    = addConfig("reference.rate_senders", `SELECT id, match_sender FROM rate_card_rates
+		 WHERE valid_to IS NULL AND match_sender IS NOT NULL AND match_sender <> N''`)
 	stRefHLRDefaults = addConfig("reference.hlr_defaults",
 		`SELECT name, value FROM gateway_settings
 		  WHERE name IN ('hlr_default_order','hlr_default_cache_ttl_days')`)
@@ -256,6 +268,26 @@ func (r *ReferenceData) Accounts(ctx context.Context) ([]dal.AccountRef, error) 
 
 func (r *ReferenceData) ApprovedSenders(ctx context.Context) ([]dal.ApprovedSender, error) {
 	rows, err := r.cfgRead(ctx).QueryContext(ctx, stRefApprovedSenders.SQL)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []dal.ApprovedSender
+	for rows.Next() {
+		var s dal.ApprovedSender
+		if err := rows.Scan(&s.AccountID, &s.Sender); err != nil {
+			return nil, dal.RowsError{Err: err}
+		}
+		out = append(out, s)
+	}
+	if err := rows.Err(); err != nil {
+		return out, dal.RowsError{Err: err}
+	}
+	return out, nil
+}
+
+func (r *ReferenceData) PromotionalSenders(ctx context.Context) ([]dal.ApprovedSender, error) {
+	rows, err := r.cfgRead(ctx).QueryContext(ctx, stRefPromoSenders.SQL)
 	if err != nil {
 		return nil, err
 	}
@@ -538,6 +570,10 @@ func (h *HLRNumbers) hlrRead() *sql.DB {
 var (
 	stHLRLookup = ConfigStmts.Add("reference.hlr_lookup",
 		"SELECT msisdn, mcc, mnc, COALESCE(operator_name, ''), COALESCE(ccc, ''), CAST(ported AS INT), last_check FROM [hlr_<first4>] WHERE msisdn = @p1 AND is_deleted = 0", true)
+	// reference.hlr_lookup_many: the IN list is one parameter a number,
+	// made for each read (hlrManyChunk at most).
+	stHLRLookupMany = ConfigStmts.Add("reference.hlr_lookup_many",
+		"SELECT msisdn, mcc, mnc, COALESCE(operator_name, ''), COALESCE(ccc, ''), CAST(ported AS INT), last_check FROM [hlr_<first4>] WHERE msisdn IN (@p1) AND is_deleted = 0", true)
 	stHLRShards = addConfig("reference.hlr_shards", `
 		SELECT name FROM sys.tables
 		WHERE name LIKE 'hlr[_]%' AND name <> 'hlr_template' AND schema_id = SCHEMA_ID()`)
@@ -595,6 +631,12 @@ func (h *HLRNumbers) Lookup(shard, msisdn string) (dal.HLRRow, bool) {
 		e.CheckedAt = lc.Time
 	}
 	return e, true
+}
+
+// LookupMany reads many numbers of one shard (a bulk prepare's batch, 20 Nov
+// 2026): lookupMany on the read instance when one is set.
+func (h *HLRNumbers) LookupMany(ctx context.Context, shard string, msisdns []string) (map[string]dal.HLRRow, error) {
+	return lookupMany(ctx, h.hlrRead(), shard, msisdns)
 }
 
 // shards lists the live hlr_<first4> tables (template excluded).
@@ -810,3 +852,87 @@ func (h *HLRNumbers) QueueDepth(ctx context.Context, t string) (dal.NullInt64, d
 }
 
 var _ dal.HLRNumbers = (*HLRNumbers)(nil)
+
+// The Promotional cards and the rates per short code (config/0186), read
+// apart from the accounts, rules and rates, so a store without the columns
+// loses only these.
+
+func (r *ReferenceData) BundleUses(ctx context.Context) ([]dal.BundleUseRef, error) {
+	rows, err := r.cfgRead(ctx).QueryContext(ctx, stRefBundleUses.SQL)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []dal.BundleUseRef
+	for rows.Next() {
+		var x dal.BundleUseRef
+		if err := rows.Scan(&x.AccountID, &x.Use); err != nil {
+			return nil, dal.RowsError{Err: err}
+		}
+		out = append(out, x)
+	}
+	if err := rows.Err(); err != nil {
+		return out, dal.RowsError{Err: err}
+	}
+	return out, nil
+}
+
+func (r *ReferenceData) PromoCards(ctx context.Context) ([]dal.PromoCardRef, error) {
+	rows, err := r.cfgRead(ctx).QueryContext(ctx, stRefPromoCards.SQL)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []dal.PromoCardRef
+	for rows.Next() {
+		var x dal.PromoCardRef
+		if err := rows.Scan(&x.AccountID, &x.MT, &x.MO); err != nil {
+			return nil, dal.RowsError{Err: err}
+		}
+		out = append(out, x)
+	}
+	if err := rows.Err(); err != nil {
+		return out, dal.RowsError{Err: err}
+	}
+	return out, nil
+}
+
+func (r *ReferenceData) RulePromoCards(ctx context.Context) ([]dal.CardOfRef, error) {
+	rows, err := r.cfgRead(ctx).QueryContext(ctx, stRefRulePromoCards.SQL)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []dal.CardOfRef
+	for rows.Next() {
+		var x dal.CardOfRef
+		if err := rows.Scan(&x.ID, &x.Card); err != nil {
+			return nil, dal.RowsError{Err: err}
+		}
+		out = append(out, x)
+	}
+	if err := rows.Err(); err != nil {
+		return out, dal.RowsError{Err: err}
+	}
+	return out, nil
+}
+
+func (r *ReferenceData) RateSenders(ctx context.Context) ([]dal.RateSenderRef, error) {
+	rows, err := r.cfgRead(ctx).QueryContext(ctx, stRefRateSenders.SQL)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []dal.RateSenderRef
+	for rows.Next() {
+		var x dal.RateSenderRef
+		if err := rows.Scan(&x.ID, &x.Sender); err != nil {
+			return nil, dal.RowsError{Err: err}
+		}
+		out = append(out, x)
+	}
+	if err := rows.Err(); err != nil {
+		return out, dal.RowsError{Err: err}
+	}
+	return out, nil
+}

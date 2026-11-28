@@ -599,7 +599,8 @@ func (s *Store) SentAwaitingDLRPage(ctx context.Context, vendorID int64, after s
 
 // SweepOpenMessages lets go of messages whose vendor's wait for a receipt
 // has run out: they stay `sent` on the log, and a receipt that comes later is
-// filed as an orphan. Returns how many were let go.
+// filed as an orphan. Returns how many were let go. The "told once" claims a
+// day old of messages that no longer wait go too (sweepTold).
 func (s *Store) SweepOpenMessages(ctx context.Context, limit int) (int64, error) {
 	if limit <= 0 {
 		limit = 5000
@@ -608,7 +609,16 @@ func (s *Store) SweepOpenMessages(ctx context.Context, limit int) (int64, error)
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return n, err
+	}
+	// The "told once" claims of messages that no longer wait go with them
+	// (hot/0091).
+	if _, err := s.sweepTold(ctx, limit); err != nil {
+		return n, err
+	}
+	return n, nil
 }
 
 // recordTableCheck refuses a table name that is not one of ours of the given

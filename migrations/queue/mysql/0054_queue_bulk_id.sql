@@ -1,0 +1,16 @@
+-- The bulk campaign rides the queued message (bulk campaigns, 19 Nov 2026): a
+-- campaign message is stamped with its campaign (bulk_campaigns.id) when the
+-- bulk-run role queues it, and it must still be there when the vendor role
+-- takes the message, so the summaries and the records written at submission
+-- and delivery land on the campaign's row. A Redis queue keeps the whole
+-- message; a MySQL queue row keeps its columns, so it gets one more. A copy of
+-- queue/0053 (msg_type). The twin of the mssql file of the same name.
+--
+--   bulk_id  bulk_campaigns.id; 0 = not a campaign message (live traffic, or a
+--            row queued by an older engine).
+--
+-- On the template: every vendor's queue table is brought up to it when the
+-- gateway starts (syncCloneColumns). Not on the incoming queue (mo_template,
+-- mo_queue): an MO is never a campaign message. Additive only; re-runnable
+-- (MySQL says the column is there and the statement is passed).
+ALTER TABLE queue_template ADD COLUMN bulk_id BIGINT NOT NULL DEFAULT 0;

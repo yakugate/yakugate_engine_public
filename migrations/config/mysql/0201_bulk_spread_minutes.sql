@@ -1,0 +1,16 @@
+-- Bulk campaigns: a spread in minutes (Saleem, 23 Nov 2026: "split into
+-- hourly should instead be split into minutes, configurable"). The twin of
+-- migrations/config/mssql/0201_bulk_spread_minutes.sql.
+--
+--   bulk_campaigns.spread_minutes  the length of the campaign's spread
+--                       window, 1..1440 minutes; per_hour is then "at most
+--                       this many messages in each window" (the column keeps
+--                       its name: renaming it is not additive). The default
+--                       60 is the clock hour of before, so a campaign saved
+--                       before this reads the same. Windows are counted from
+--                       UTC midnight (internal/bulk WindowStart).
+--
+-- One column per statement; run again, MySQL says the column is there and
+-- the statement is passed. Additive only: no triggers, no rows written. An
+-- older bulk-run reads per_hour as an hour, as before (it never reads this).
+ALTER TABLE bulk_campaigns ADD COLUMN spread_minutes INT NOT NULL DEFAULT 60;

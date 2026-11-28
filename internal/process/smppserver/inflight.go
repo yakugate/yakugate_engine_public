@@ -278,7 +278,7 @@ func (p *Process) admitSubmit(ctx context.Context, log *logging.Logger, s *sessi
 		p.captureSubmitResp(log, s.acctName(), seq, pdu.ESME_RTHROTTLED, "", "in-flight limit reached")
 		s.send(pdu.SubmitSMRespPDU(pdu.ESME_RTHROTTLED, seq, ""))
 		body, _ := pdu.DecodeSubmitSM(pd.Body)
-		p.recordSubmitRefusal(s, body, "IN_FLIGHT_LIMIT",
+		p.recordSubmitRefusal(s, pd.Header.SequenceNumber, body, "IN_FLIGHT_LIMIT",
 			"the gateway was already working on as many submits as it may at once ("+strconv.Itoa(l.limit)+")")
 		return
 	}

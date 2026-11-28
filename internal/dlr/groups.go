@@ -73,20 +73,37 @@ func (s *Service) members(vendorID int64) []int64 {
 	return []int64{vendorID}
 }
 
-// mapFor is the status map a receipt is read with: the one it came with, else
-// the receiving vendor's own (a receipt applied later from the orphans comes
-// with none, 2026-10-18), else that of the vendor that sent its message.
-func (s *Service) mapFor(statusMap map[string]string, sender, receiver int64) map[string]string {
-	if len(statusMap) > 0 || s.statusMaps == nil {
+// SetStatusFor gives the service each vendor's own words for ONE raw status
+// word: the door's value map, and the word its regex patterns give
+// (17 Nov 2026, callbackmap.Request.StatusMapFor). Set, it is asked instead
+// of SetStatusMaps' function.
+func (s *Service) SetStatusFor(of func(vendorID int64, raw string) map[string]string) {
+	if s != nil {
+		s.statusFor = of
+	}
+}
+
+// mapFor is the status map a receipt's raw word is read with: the one it came
+// with, else the receiving vendor's own (a receipt applied later from the
+// orphans comes with none, 2026-10-18), else that of the vendor that sent its
+// message.
+func (s *Service) mapFor(statusMap map[string]string, raw string, sender, receiver int64) map[string]string {
+	if len(statusMap) > 0 || (s.statusMaps == nil && s.statusFor == nil) {
 		return statusMap
 	}
-	if own := s.statusMaps(receiver); len(own) > 0 {
+	of := func(id int64) map[string]string {
+		if s.statusFor != nil {
+			return s.statusFor(id, raw)
+		}
+		return s.statusMaps(id)
+	}
+	if own := of(receiver); len(own) > 0 {
 		return own
 	}
 	if sender == 0 || sender == receiver {
 		return statusMap
 	}
-	return s.statusMaps(sender)
+	return of(sender)
 }
 
 // receiptKey is what a receipt names: the vendor row it came in on, the
@@ -96,6 +113,7 @@ type receiptKey struct {
 	vendorID int64
 	id, alt  string
 	number   string
+	token    string // the wire log's (ReceiptIn.WireToken)
 }
 
 // ids is the receipt's ids to look up, the main one first.

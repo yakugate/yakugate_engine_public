@@ -25,12 +25,13 @@ func (s *Store) StageMO(ctx context.Context, m model.Message) error {
 	_, err := s.writeOne(ctx,
 		`INSERT INTO mo_queue
 		 (msg_id,trace_id,vendor_id,account_id,route_id,sender,destination,body,encoding,segments,mcc,mnc,
-		  queue_owner,company_id,priced,status,priority,next_attempt_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'queued',9, NOW())`,
+		  queue_owner,company_id,priced,msg_type,status,priority,next_attempt_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'queued',9, NOW())`,
 		m.ID, orStr(m.TraceID, m.ID), m.VendorID, m.AccountID, nz(m.RouteID), m.Sender, m.Destination, m.Body,
 		orStr(m.Encoding, "gsm7"), orSeg(m.Segments), nsStr(m.MCC), nsStr(m.MNC),
 		nsStr(m.QueueOwner),  // the deployment that delivers it (queue/0037, D-121)
 		nz(m.CompanyID),      // whose record table it is (queue/0039, D-136)
-		pricedText(m.Priced)) // its price, for a record its delivery writes (queue/0048)
+		pricedText(m.Priced), // its price, for a record its delivery writes (queue/0048)
+		queueMsgType(m))      // its short code's type, for that record (queue/0053)
 	if err == nil {
 		queueflow.In(queueflow.MO, strconv.FormatInt(m.AccountID, 10), 1) // D-127
 	}
@@ -120,7 +121,7 @@ func (s *Store) claimMO(ctx context.Context, claims []model.MOClaim, minAgeSec, 
 			var priced string
 			if err := rows.Scan(&m.ID, &m.VendorID, &m.AccountID, &m.RouteID, &m.Sender, &m.Destination,
 				&m.Body, &m.Encoding, &m.Segments, &m.MCC, &m.MNC, &m.Attempts, &m.CreatedAt, &m.QueueOwner,
-				&m.CompanyID, &priced); err != nil {
+				&m.CompanyID, &priced, &m.MsgType); err != nil {
 				rows.Close()
 				return err
 			}

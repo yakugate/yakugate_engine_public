@@ -33,6 +33,11 @@ type entry struct {
 	// selling rate and the vendor's receipt cost.
 	SellRate int64 `json:"sell_rate,omitempty"`
 	BuyRate  int64 `json:"buy_rate,omitempty"`
+	// What SMS bundles paid for the message this receipt delivered (an
+	// account charged on delivery; hot/0087): on the closing row only.
+	BundleID    int64 `json:"bundle_id,omitempty"`
+	BundleUnits int64 `json:"bundle_units,omitempty"`
+	BundleLeft  int64 `json:"bundle_left,omitempty"`
 }
 
 // appendRaw files one receipt row: through the queue when it is set, else

@@ -549,5 +549,17 @@ func (s Store) UpdateRoute(ctx context.Context, id int64, r Route) (Placement, e
 	if err := tx.Commit(); err != nil {
 		return Placement{}, err
 	}
+	// An incoming rule given to another account keeps only the cards per
+	// short code that account allows (config/0194): its own short codes,
+	// cards of its company.
+	if r.AccountID != old.AccountID {
+		dropped, err := s.recheckRouteSenderCards(ctx, id, r.AccountID, r.Direction)
+		if err != nil {
+			return out, err
+		}
+		if len(dropped) > 0 {
+			out.Saved += fmt.Sprintf(" Its cards for short codes %s were dropped: they are not the new account's.", strings.Join(dropped, ", "))
+		}
+	}
 	return out, nil
 }

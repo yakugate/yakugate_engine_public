@@ -198,6 +198,18 @@ func encodeAfter(h []byte, text, wire, packing string, dc byte) ([]byte, byte) {
 // handset could not join them. An unpacked part belongs in short_message
 // (SMPP 3.4 allows 254 octets there; the SMSC packs the septets), with its
 // UDH and esm_class 0x40, as Kannel and Jasmin send it.
+// registeredDelivery is the registered_delivery a submit to the vendor carries
+// (Saleem, 28 Nov 2026: "made it closed sends delivery receipts, still
+// registered_delivery is 1 in pdu"): 1 = a final receipt asked for; 0 for a
+// vendor set to send none (dlr_config.receipts "no"), so it is not asked for
+// what nothing waits for. Read live with the vendor's other settings.
+func registeredDelivery(v vendorConn) byte {
+	if v.sendsNoReceipts {
+		return 0
+	}
+	return 1
+}
+
 func submitPDU(v vendorConn, m model.Message, short []byte, dc, esm byte, sar *pdu.SAR, reg byte, seq uint32, opt pdu.SubmitOptions) []byte {
 	if v.multipartMode == "payload" && esm&0x40 == 0 && len(short) > 140 {
 		return pdu.SubmitSMPayloadPDU(m.Sender, m.Destination, short, dc, priorityFlag(m.Priority), reg, seq, opt)

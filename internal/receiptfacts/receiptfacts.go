@@ -445,6 +445,7 @@ func ToRecordStore(h dal.ReceiptRecords) Sink {
 				DoneAt: w.DoneAt, Deployment: w.Deployment, At: time.UnixMilli(w.At), Part: w.Part,
 				Finalize: w.Finalize, FinalStatus: w.FinalStatus, RecordedOnly: w.RecordedOnly,
 				SellRateID: w.SellRate, BuyRateID: w.BuyRate, Ref: i, Source: w.Source,
+				BundleID: w.BundleID, BundleUnits: w.BundleUnits, BundleLeft: w.BundleLeft,
 			}
 		}
 		owedRows, err := h.WriteReceiptBatch(ctx, rows)

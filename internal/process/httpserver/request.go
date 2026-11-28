@@ -47,7 +47,7 @@ func parseFields(r *http.Request, d *dialect.Config) (map[string]any, int, strin
 	switch r.Method {
 	case http.MethodGet:
 		fields := map[string]any{}
-		for k, vs := range r.URL.Query() {
+		for k, vs := range clientQuery(r.URL.RawQuery) {
 			if len(vs) > 0 {
 				fields[k] = vs[0]
 			}
@@ -88,10 +88,9 @@ func parseFields(r *http.Request, d *dialect.Config) (map[string]any, int, strin
 				}
 				return nil, 400, "INVALID_REQUEST: could not read body"
 			}
-			form, err := url.ParseQuery(string(body))
-			if err != nil {
-				return nil, 400, "INVALID_REQUEST: malformed form body"
-			}
+			// Read as Kannel reads it: a % that is no escape is kept, never a
+			// reason to refuse the body (clientQuery).
+			form := clientQuery(string(body))
 			// The field this client wraps its request in, named by its own
 			// dialect (PO 2026-09-16: nothing hardcoded). Falling back to
 			// `xmldoc`, the name the first such API used and the only one
@@ -175,7 +174,7 @@ func elsewhere(r *http.Request) dialect.Elsewhere {
 				return v, true
 			}
 		case dialect.TokenSourceQuery:
-			for k, vs := range r.URL.Query() {
+			for k, vs := range clientQuery(r.URL.RawQuery) {
 				if len(vs) > 0 && strings.EqualFold(k, name) {
 					if v := strings.TrimSpace(vs[0]); v != "" {
 						return v, true
@@ -431,3 +430,64 @@ func normalizePath(p string) string {
 // client is still uploading resets the connection mid-request, so every exit
 // path — including early rejects — must drain.
 func drainBody(r *http.Request) { _, _ = io.Copy(io.Discard, r.Body) }
+
+// clientQuery reads a client's query string or form body as Kannel does
+// (Saleem, 25 Nov 2026: a Kannel client's dlr-url "…/dlr?to=%p%26status=%d…
+// %26id=46e1…" was never read, so the dialect's messageId and ap1 from it
+// were empty). Go's url.ParseQuery drops a whole pair whose value holds a %
+// that is no escape (%p, %d, %A — Kannel's own placeholders, which its
+// clients send unencoded), so dlr-url vanished without a word. Here a valid
+// %XX is decoded and "+" is a space, as before; a % that is no escape is
+// kept as typed; pairs are split on "&" only (a ";" stays in its value).
+func clientQuery(raw string) url.Values {
+	out := url.Values{}
+	for raw != "" {
+		var pair string
+		pair, raw, _ = strings.Cut(raw, "&")
+		if pair == "" {
+			continue
+		}
+		k, v, _ := strings.Cut(pair, "=")
+		k = lenientUnescape(k)
+		if k == "" {
+			continue
+		}
+		out.Add(k, lenientUnescape(v))
+	}
+	return out
+}
+
+// lenientUnescape decodes %XX and "+" and keeps any other % as it is.
+func lenientUnescape(s string) string {
+	if !strings.ContainsAny(s, "%+") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case c == '+':
+			b.WriteByte(' ')
+		case c == '%' && i+2 < len(s) && isHex(s[i+1]) && isHex(s[i+2]):
+			b.WriteByte(unhex(s[i+1])<<4 | unhex(s[i+2]))
+			i += 2
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+func isHex(c byte) bool {
+	return '0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F'
+}
+
+func unhex(c byte) byte {
+	switch {
+	case '0' <= c && c <= '9':
+		return c - '0'
+	case 'a' <= c && c <= 'f':
+		return c - 'a' + 10
+	}
+	return c - 'A' + 10
+}

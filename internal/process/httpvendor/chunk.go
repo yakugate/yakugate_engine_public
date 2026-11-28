@@ -67,6 +67,22 @@ func (p *Process) fileChunk(ctx context.Context, v vendorAdapter, chunk []model.
 	filed := make([]stamped, len(chunk))
 	recs := make([]dal.TerminalRecord, len(chunk))
 	msgIDs := make([]string, len(chunk))
+	// The facts of messages whose client is owed a submit notice are filed
+	// after the notices are queued (fileLate), so the vendor's final can
+	// never be matched, and queued, before its ACCEPTD (LOAD-F5b, 24 Nov
+	// 2026; smpp-vendor's noticesFirst). A receipt that comes in the moment
+	// between is looked for again (dlr lookAgainEvery).
+	type lateFact struct {
+		vmid, group string
+		msg         model.Message
+	}
+	var late []lateFact
+	fileLate := func() {
+		for _, f := range late {
+			p.noteSent(ctx, v.id, f.vmid, f.msg, f.group)
+		}
+		late = nil
+	}
 	for i, m := range chunk {
 		v.mark(&m)
 		msgIDs[i] = m.ID
@@ -94,6 +110,10 @@ func (p *Process) fileChunk(ctx context.Context, v vendorAdapter, chunk []model.
 					group = dlrsvc.GroupParts
 				}
 			}
+			if _, _, owed := p.submitNotice(v, filed[i].msg); owed && p.svc != nil && p.svc.Pusher() != nil {
+				late = append(late, lateFact{vmid: m.VendorMsgID, group: group, msg: filed[i].msg})
+				continue
+			}
 			p.noteSent(ctx, v.id, m.VendorMsgID, filed[i].msg, group)
 			continue
 		}
@@ -107,6 +127,7 @@ func (p *Process) fileChunk(ctx context.Context, v vendorAdapter, chunk []model.
 	if err != nil {
 		p.log.ForVendor(v.cid).Errorf("record", "record write of %d message(s) (first %s): %v (sent or refused, they have NO RECORD)",
 			len(chunk), msgIDs[0], err)
+		fileLate() // no notice goes, but their receipts still find them
 		return false
 	}
 	if !acked { // with the DB worker the ack was made with the records, in one step
@@ -140,6 +161,7 @@ func (p *Process) fileChunk(ctx context.Context, v vendorAdapter, chunk []model.
 	}
 	if p.svc != nil {
 		p.svc.PushMany(ctx, pushes)
+		fileLate()
 		// What those receipts book (dlr billing.go): the gateway's own ACCEPTD
 		// under all_levels, a refusal's receipt.
 		for _, x := range pushes {

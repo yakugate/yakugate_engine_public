@@ -49,6 +49,12 @@ type ReceiptFacts interface {
 	// CountPart adds n to a message's part counter and answers the count
 	// after; a counter made by this call is given life (a second call).
 	CountPart(ctx context.Context, key string, n int64, life time.Duration) (int64, error)
+	// CountPartOnce is CountPart for one part (1-based) of the message, in
+	// ONE call: the part is noted in the set seenKey, and n is added only the
+	// first time the part is noted; a repeat answers the counter unchanged
+	// and counted=false (NEWC-F3, 23 Nov 2026: a long message sent again
+	// whole had its parts' receipts counted twice). Both keys live for life.
+	CountPartOnce(ctx context.Context, key, seenKey string, part int, n int64, life time.Duration) (count int64, counted bool, err error)
 	// Gone says which of the keys are not there, in one round trip.
 	Gone(ctx context.Context, keys []string) (map[string]bool, error)
 	// DropOldKeys lets go, once for the whole gateway, of what the facts of

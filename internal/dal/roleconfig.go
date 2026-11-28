@@ -3,6 +3,7 @@ package dal
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/yakugate/yakugate/internal/platform/config"
@@ -52,6 +53,10 @@ type HTTPVendorRow struct {
 	DownAfterSec, RecheckAfterSec   int
 	OwnIntermediate                 int
 	DLRConfig                       string
+	// What a throttle does (25 Nov 2026, internal/throttlectl): the
+	// throttle_pause_sec column and protocol_config's throttle_* keys.
+	ThrottlePauseSec int
+	ProtocolConfig   string
 }
 
 // VendorRows is the vendors each vendor role loads: the active ones of its
@@ -79,6 +84,47 @@ type VendorName struct {
 type VendorNamer interface {
 	VendorNames(ctx context.Context) (map[int64]VendorName, error)
 }
+
+// VendorNameCache keeps every vendor's cid and name, read again at most every
+// VendorNamesEvery, and at once (at most every VendorNamesMiss) for a vendor
+// it does not know yet. The mo role's (4 Nov 2026), shared with the dlr role
+// since a receipt's webhook names its vendor too (24 Nov 2026). nil, or one
+// with no Read, knows no vendor.
+type VendorNameCache struct {
+	Read func(ctx context.Context) (map[int64]VendorName, error)
+	mu   sync.Mutex
+	m    map[int64]VendorName
+	at   time.Time
+}
+
+// How often a VendorNameCache reads the names again.
+const (
+	VendorNamesEvery = 60 * time.Second
+	VendorNamesMiss  = 5 * time.Second
+)
+
+// Of is the vendor's cid and name; empty when not known.
+func (v *VendorNameCache) Of(ctx context.Context, id int64) VendorName {
+	if v == nil || v.Read == nil || id <= 0 {
+		return VendorName{}
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	got, ok := v.m[id]
+	age := time.Since(v.at)
+	if age >= VendorNamesEvery || (!ok && age >= VendorNamesMiss) {
+		// Read under the lock: one read at a time, and a slow config store
+		// holds pushes for no longer than one read.
+		if m, err := v.Read(ctx); err == nil {
+			v.m, got = m, m[id]
+		}
+		v.at = time.Now()
+	}
+	return got
+}
+
+// AgeBy moves the time of the last read back by d (tests).
+func (v *VendorNameCache) AgeBy(d time.Duration) { v.mu.Lock(); v.at = v.at.Add(-d); v.mu.Unlock() }
 
 // ---- a vendor's calls (http_endpoints of type vendor) ----
 
@@ -138,6 +184,9 @@ type WebhookRow struct {
 	Deployments                            string
 	Name, Headers, Auth, BodyTemplate, TLS string
 	Config, ResponseMap                    string
+	// Username is the account's username (DLR rows only, 24 Nov 2026: a
+	// receipt's webhook may send it, source account.username).
+	Username string
 }
 
 // CustomerWebhooks is the receipt and MO webhooks the dlr and mo roles push

@@ -9,6 +9,8 @@ import (
 
 	dlrsvc "github.com/yakugate/yakugate/internal/dlr"
 	"github.com/yakugate/yakugate/internal/model"
+	"github.com/yakugate/yakugate/internal/ratelimit"
+	"github.com/yakugate/yakugate/internal/throttlectl"
 	"github.com/yakugate/yakugate/lib/smpp/window"
 )
 
@@ -29,9 +31,16 @@ type vendorState struct {
 	throttlePause  time.Duration                 // this vendor's configured throttle_pause_sec
 
 	submitted int64 // PDUs/messages put on the wire
-	accepted  int64 // submit_sm_resp classified "success"
-	failed    int64 // submit_sm_resp classified "permanent"
+	accepted  int64 // packets of messages whose submit_sm_resp was "success" (11 Nov 2026)
+	failed    int64 // packets of messages refused "permanent" (11 Nov 2026)
 	throttled int64 // submit_sm_resp classified "retry" (incl. ESME_RTHROTTLED)
+	countedIn int64 // receipts and MO the vendor sent that used its rate (tps_counts)
+
+	// What the session took from the queue and has not sent yet ("in
+	// memory", 28 Nov 2026): messages, their packets, the oldest's take.
+	heldMsgs    int
+	heldPackets int
+	heldOldest  time.Time
 
 	latencySumMs int64 // accepted-only submit->ack latency, for the average
 	latencyMaxMs int64
@@ -48,6 +57,12 @@ type vendorState struct {
 	// they have to be accumulated as it happens.
 	reconnections int64
 	timeouts      int64
+	// Long messages' refused parts (14 Nov 2026): sent again alone, refused
+	// again when sent again, handed over from another session or taken from
+	// the store (partresend.go).
+	partResends      int64
+	partResendFailed int64
+	partsAdopted     int64
 	// lastActivity is the last submit on this session, for three-state
 	// liveness. Distinct from lastChangeAt, which tracks the BIND flipping: a
 	// session can be bound for hours and carrying nothing, and those are
@@ -68,6 +83,40 @@ type vendorState struct {
 
 	tpsBuckets   [60]int64 // per-second submit counts, ring-indexed by unix-second%60
 	tpsBucketSec [60]int64 // which unix-second each bucket currently holds
+
+	// Receipts and MO a second over the last minute, per session (Saleem
+	// 2026-11-08: "cant find mo and dlr tps per session and per vendor in
+	// monitoring"); the totals above never said how fast.
+	receiptRate rate60
+	moRate      rate60
+}
+
+// rate60 counts events per second over the trailing minute, ring-indexed by
+// unix-second%60 (the same shape as the submit ring).
+type rate60 struct {
+	n   [60]int64
+	sec [60]int64
+}
+
+func (r *rate60) note(now time.Time, k int64) {
+	sec := now.Unix()
+	i := sec % 60
+	if r.sec[i] != sec {
+		r.n[i], r.sec[i] = 0, sec
+	}
+	r.n[i] += k
+}
+
+// perSec is the trailing minute's events a second.
+func (r *rate60) perSec(now time.Time) float64 {
+	nowSec := now.Unix()
+	var sum int64
+	for i := 0; i < 60; i++ {
+		if nowSec-r.sec[i] < 60 {
+			sum += r.n[i]
+		}
+	}
+	return float64(sum) / 60.0
 }
 
 // --- state mutators (all take Process.mu) ---
@@ -136,18 +185,24 @@ func (p *Process) setUnbound(key sessionKey, err string) {
 	}
 }
 
-// markThrottled pauses this session for its configured throttle_pause_sec
-// (default 1s when unset) and counts it.
+// markThrottled counts a throttle on this session and does what the vendor's
+// settings say (25 Nov 2026): pause the session for its throttle_pause_sec
+// (0 = no pause at all), or, in reduce mode, tell the vendor's controller,
+// which lowers its TPS.
 func (p *Process) markThrottled(key sessionKey) {
+	now := time.Now()
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	v := p.current[key.VendorID]
+	ctl := v.ctl
 	if s := p.state[key]; s != nil {
-		tp := s.throttlePause
-		if tp <= 0 {
-			tp = time.Second
+		if tp := s.throttlePause; tp > 0 {
+			s.throttledUntil = now.Add(tp)
 		}
-		s.throttledUntil = time.Now().Add(tp)
 		s.throttled++
+	}
+	p.mu.Unlock()
+	if ctl != nil {
+		ctl.Throttled(v.submitTPS, now)
 	}
 }
 
@@ -173,11 +228,14 @@ func (p *Process) countSubmitted(key sessionKey, n int64) {
 	})
 }
 
-func (p *Process) countAccepted(key sessionKey, latencyMs int64) {
-	monitor.Flow.NoteOut(1)
+// countAccepted / countFailed count a message's packets (Saleem, 11 Nov
+// 2026: packets everywhere); the latency is the message's, once.
+func (p *Process) countAccepted(key sessionKey, latencyMs int64, packets int) {
+	packets = max(packets, 1)
+	monitor.Flow.NoteOut(int64(packets))
 	monitor.Flow.NoteVendorLatency(time.Duration(latencyMs) * time.Millisecond)
 	p.bump(key, func(s *vendorState) {
-		s.accepted++
+		s.accepted += int64(packets)
 		s.latencySumMs += latencyMs
 		s.latencyCount++
 		if latencyMs > s.latencyMaxMs {
@@ -186,9 +244,19 @@ func (p *Process) countAccepted(key sessionKey, latencyMs int64) {
 	})
 }
 
-func (p *Process) countFailed(key sessionKey) {
-	monitor.Flow.NoteOutFailed(1)
-	p.bump(key, func(s *vendorState) { s.failed++ })
+func (p *Process) countFailed(key sessionKey, packets int) {
+	packets = max(packets, 1)
+	monitor.Flow.NoteOutFailed(int64(packets))
+	p.bump(key, func(s *vendorState) { s.failed += int64(packets) })
+}
+
+// sentPackets is how many PDUs m went out as: what the vendor was sent, else
+// the gateway's count.
+func sentPackets(m model.Message) int {
+	if m.SentParts > 0 {
+		return m.SentParts
+	}
+	return ratelimit.Packets(m.Segments, m.ConcatTotal)
 }
 
 // countTimeout records a submit whose response never arrived. Kept apart from
@@ -213,12 +281,12 @@ func (p *Process) countResp(key sessionKey, status uint32) {
 // countReceipt / countMO record inbound traffic on a session.
 func (p *Process) countReceipt(key sessionKey) {
 	monitor.Flow.NoteReceipt(1)
-	p.bump(key, func(s *vendorState) { s.receipts++ })
+	p.bump(key, func(s *vendorState) { s.receipts++; s.receiptRate.note(time.Now(), 1) })
 }
 
 func (p *Process) countMO(key sessionKey) {
 	monitor.Flow.NoteMO(1)
-	p.bump(key, func(s *vendorState) { s.moIn++ })
+	p.bump(key, func(s *vendorState) { s.moIn++; s.moRate.note(time.Now(), 1) })
 }
 
 // respCodeNames renders the response-code counts under their spec names
@@ -339,6 +407,18 @@ func (p *Process) MonitorSections() map[string]any {
 		if wsize > 0 && wdepth*10 >= wsize*8 {
 			underStress = true
 		}
+		// The TPS it is set to and the one it sends at now: lower while a
+		// throttle has it lowered (throttle_mode reduce, 25 Nov 2026).
+		vc := p.current[key.VendorID]
+		tpsSet, tpsActive, snap := vc.tpsNow(now)
+		reduced := tpsActive < tpsSet
+		if reduced {
+			underStress = true
+		}
+		status := sessionStatus(s, now)
+		if reduced && status == "CONNECTED" {
+			status = "REDUCED"
+		}
 		latencyAvg := int64(0)
 		if s.latencyCount > 0 {
 			latencyAvg = s.latencySumMs / s.latencyCount
@@ -362,28 +442,75 @@ func (p *Process) MonitorSections() map[string]any {
 			// status is a WORD, not a bool. "bound" answered "is the socket
 			// up"; an operator asks "what is this session doing", and
 			// connecting, throttled and failed are different answers.
-			"status":           sessionStatus(s, now),
-			"state":            string(monitor.State(s.lastActivity, now)),
-			"success":          success,
-			"success_rate_pct": round2(success.Percent),
-			"under_stress":     underStress,
-			"reconnections":    s.reconnections,
-			"timeouts":         s.timeouts,
-			"latency_avg_ms":   latencyAvg,
-			"latency_max_ms":   s.latencyMaxMs,
-			"tps_60s":          round2(s.windowedTPS(now)),
-			"uptime_sec":       upMs / 1000,
-			"downtime_sec":     downMs / 1000,
-			"encodings":        copyCounts(s.encodingCounts),
-			"receipts":         s.receipts,
-			"mo":               s.moIn,
+			"status":             status,
+			"state":              string(monitor.State(s.lastActivity, now)),
+			"success":            success,
+			"success_rate_pct":   round2(success.Percent),
+			"under_stress":       underStress,
+			"reconnections":      s.reconnections,
+			"timeouts":           s.timeouts,
+			"part_resends":       s.partResends,
+			"part_resend_failed": s.partResendFailed,
+			"parts_adopted":      s.partsAdopted,
+			"latency_avg_ms":     latencyAvg,
+			"latency_max_ms":     s.latencyMaxMs,
+			"tps_60s":            round2(s.windowedTPS(now)),
+			"uptime_sec":         upMs / 1000,
+			"downtime_sec":       downMs / 1000,
+			"encodings":          copyCounts(s.encodingCounts),
+			"receipts":           s.receipts,
+			"mo":                 s.moIn,
+			// DLR and MO a second on this session, last minute.
+			"receipts_tps_60s": round2(s.receiptRate.perSec(now)),
+			"mo_tps_60s":       round2(s.moRate.perSec(now)),
 			"submit_statuses":  respCodeNames(s.respCodes),
+			// What its rate counts (tps_counts, 12 Nov 2026) and how many of
+			// the receipts and MO it sent used it on this session.
+			"tps_counts": tpsCountsOf(p.current[key.VendorID].tpsCounts),
+			// What its TPS is for (tps_per, 14 Nov 2026) and the rate its
+			// sends were last dealt at in this process: the TPS, or the TPS
+			// times the live sessions when it is for each session.
+			"tps_per": tpsPerOf(p.current[key.VendorID].tpsPer),
+			// Whether its next batch waits for the last one's answers
+			// (wait_answers or YAKU_SMPP_WAIT_ANSWERS, 28 Nov 2026).
+			"wait_answers": p.waitsForAnswers(p.current[key.VendorID]),
+			// Sending evenly in packets (even.go): the packets of its last
+			// second (MT and the counted DLR/MO) against its limit.
+			"send_evenly": p.current[key.VendorID].evenly(),
+			// Taken from the queue, not sent yet (28 Nov 2026).
+			// Its packets of the last second and its limit (both 0 when
+			// it does not send evenly). No p.mu inside: the meter has its own.
+			"packets_1s":          p.packetsLastSecond(key, now),
+			"packet_limit":        p.packetLimit(key),
+			"in_memory":           s.heldMsgs,
+			"in_memory_packets":   s.heldPackets,
+			"in_memory_oldest_ms": heldAgeMs(s.heldOldest, now),
+			"rate_now":            p.rateNowOf(key.VendorID),
+			"counted_in":          s.countedIn,
+			// What a throttle does and where its TPS is (25 Nov 2026):
+			// tps_set the TPS it is set to, tps_active the one it sends at
+			// now (both in tps_per's unit; 0 = no rate), tps_state steady |
+			// reducing | recovering.
+			"throttle_mode": vc.throttle.Mode,
+			"tps_set":       tpsSet,
+			"tps_active":    tpsActive,
+			"tps_reduced":   reduced,
+			"tps_state":     tpsState(snap, reduced),
+		}
+		if !snap.ChangedAt.IsZero() {
+			row["tps_changed_at"] = snap.ChangedAt.UTC().Format(time.RFC3339)
 		}
 		if !s.boundSince.IsZero() && s.bound {
 			row["bound_since"] = s.boundSince.UTC().Format(time.RFC3339)
 		}
 		if s.lastError != "" {
 			row["last_error"] = s.lastError
+		}
+		// The login this vendor's binds use (23 Nov 2026, Monitoring's
+		// "System ID / Login" column): resolved, as bound. Never the password.
+		if sid := p.current[key.VendorID].systemID; sid != "" {
+			row["system_id"] = sid
+			row["system_id_from"] = map[string]string{"kind": "bind"}
 		}
 		if !s.lastActivity.IsZero() {
 			row["last_activity"] = s.lastActivity.UTC().Format(time.RFC3339)
@@ -439,6 +566,16 @@ func (p *Process) MonitorSections() map[string]any {
 		out["client_receipts_kept"] = n
 	}
 	return p.recQ.AddTo(out)
+}
+
+// tpsState names where a vendor's TPS is: steady at its set TPS, or lowered
+// and watching (reducing after a window with a throttle, recovering after a
+// quiet one).
+func tpsState(snap throttlectl.Snapshot, reduced bool) string {
+	if !reduced || snap.State == "" {
+		return throttlectl.StateSteady
+	}
+	return snap.State
 }
 
 func round2(f float64) float64 {

@@ -3,6 +3,7 @@ package concat
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,15 +17,22 @@ import (
 // YAKU_CONCAT_MT_STORE (a client's long message, smpp-server) and
 // YAKU_CONCAT_MO_STORE (a vendor's long incoming message, smpp-vendor).
 // Every part is written as it comes, never through the record queue.
+//
+// The SQL store is named by what it is, not by a brand (Saleem, 13 Nov 2026):
+// sqldatabase = the install's one SQL database, MySQL or SQL Server. The old
+// word mysql is still read, with the same meaning, so a settings file written
+// before keeps working on either database.
 const (
-	StoreMySQL  = "mysql"  // concat_assembly in the queue database
-	StoreRedis  = "redis"  // the MAIN Redis, shared by every gateway
-	StoreMemory = "memory" // the process's own memory, shared by its sessions
+	StoreSQL    = "sqldatabase" // concat_assembly in the queue database (MySQL or SQL Server)
+	StoreRedis  = "redis"       // the MAIN Redis, shared by every gateway
+	StoreMemory = "memory"      // the process's own memory, shared by its sessions
+
+	storeSQLOld = "mysql" // the word before 13 Nov 2026; read as sqldatabase
 )
 
-// StoreSetting reads the setting name: mysql, redis or memory (any case).
-// Unset is redis when a Redis is configured, else mysql. A word it does not
-// know is an error: the role says so and does not start.
+// StoreSetting reads the setting name: sqldatabase, redis or memory (any
+// case; mysql is read as sqldatabase). Unset is redis when a Redis is
+// configured, else sqldatabase. A word it does not know is an error.
 func StoreSetting(name string, redisSet bool) (string, error) {
 	v := strings.ToLower(strings.TrimSpace(os.Getenv(name)))
 	switch v {
@@ -32,8 +40,10 @@ func StoreSetting(name string, redisSet bool) (string, error) {
 		if redisSet {
 			return StoreRedis, nil
 		}
-		return StoreMySQL, nil
-	case StoreMySQL, StoreMemory:
+		return StoreSQL, nil
+	case StoreSQL, storeSQLOld:
+		return StoreSQL, nil
+	case StoreMemory:
 		return v, nil
 	case StoreRedis:
 		if !redisSet {
@@ -41,17 +51,45 @@ func StoreSetting(name string, redisSet bool) (string, error) {
 		}
 		return v, nil
 	}
-	return "", fmt.Errorf("%s=%q: it is mysql, redis or memory", name, v)
+	return "", fmt.Errorf("%s=%q: it is sqldatabase, redis or memory", name, v)
+}
+
+// How long a long message's parts wait for each other before the group is
+// recorded expired and dropped (Saleem, 13 Nov 2026: one wait for MT and one
+// for MO). YAKU_CONCAT_MT_TIMEOUT_SEC (smpp-server) or
+// YAKU_CONCAT_MO_TIMEOUT_SEC (smpp-vendor) first, then the shared
+// YAKU_CONCAT_ASSEMBLY_TIMEOUT_SEC (the only one until then), then 60 s.
+const (
+	TimeoutMTName     = "YAKU_CONCAT_MT_TIMEOUT_SEC"
+	TimeoutMOName     = "YAKU_CONCAT_MO_TIMEOUT_SEC"
+	TimeoutSharedName = "YAKU_CONCAT_ASSEMBLY_TIMEOUT_SEC"
+	DefaultTimeout    = 60 * time.Second
+)
+
+// TimeoutSetting is the wait for one side (mo = incoming) and the setting it
+// came from ("" = the default). A value that is not a whole number of seconds
+// of at least 1 is skipped, and the next in the order is read.
+func TimeoutSetting(mo bool) (time.Duration, string) {
+	own := TimeoutMTName
+	if mo {
+		own = TimeoutMOName
+	}
+	for _, name := range []string{own, TimeoutSharedName} {
+		if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv(name))); err == nil && n >= 1 {
+			return time.Duration(n) * time.Second, name
+		}
+	}
+	return DefaultTimeout, ""
 }
 
 // Open builds the buffer the store names: redis = the gateway's MAIN Redis
-// (not its queue Redis), mysql = the queue database of the install's SQL
-// database (MySQL, or SQL Server on an install on SQL Server: the setting's
-// word is kept), each opened by the DAL (dal.OpenConcatBuffer). mo picks the
+// (not its queue Redis), sqldatabase = the queue database of the install's
+// SQL database (MySQL or SQL Server), each opened by the DAL
+// (dal.OpenConcatBuffer). mo picks the
 // incoming side (its own keys and group identities).
 func Open(cfg config.Config, store string, mo bool, timeout time.Duration, logf func(string, ...any)) (Buffer, error) {
 	switch store {
-	case StoreRedis, StoreMySQL:
+	case StoreRedis, StoreSQL:
 		on := dal.SQL(cfg)
 		if store == StoreRedis {
 			on = config.BackendRedis
@@ -70,7 +108,7 @@ func Open(cfg config.Config, store string, mo bool, timeout time.Duration, logf 
 		}
 		return NewMemory(timeout, logf), nil
 	}
-	return nil, fmt.Errorf("concat store %q: it is mysql, redis or memory", store)
+	return nil, fmt.Errorf("concat store %q: it is sqldatabase, redis or memory", store)
 }
 
 // SetScope makes an MO buffer group parts under scope(vendor id) — the
@@ -91,8 +129,8 @@ var _ Buffer = (*Memory)(nil)
 
 // OpenFor is what a role calls: the setting read (YAKU_CONCAT_MO_STORE when mo,
 // else YAKU_CONCAT_MT_STORE), the buffer opened, and one line in the log
-// saying where the parts wait. For mysql the DAL opens the queue DSN when it
-// is a MySQL one. A setting it cannot use is said loudly and the default is
+// saying where the parts wait. For sqldatabase the DAL of the install's SQL
+// database opens its queue DSN. A setting it cannot use is said loudly and the default is
 // taken; a buffer that cannot be opened is nil (the role then takes each part
 // alone, as before an assembly buffer existed) — said loudly too.
 func OpenFor(cfg config.Config, mo bool, timeout time.Duration, logf func(string, ...any)) Buffer {
@@ -102,7 +140,7 @@ func OpenFor(cfg config.Config, mo bool, timeout time.Duration, logf func(string
 	}
 	store, err := StoreSetting(name, cfg.RedisEnabled())
 	if err != nil {
-		store = StoreMySQL
+		store = StoreSQL
 		if cfg.RedisEnabled() {
 			store = StoreRedis
 		}
@@ -116,6 +154,8 @@ func OpenFor(cfg config.Config, mo bool, timeout time.Duration, logf func(string
 	switch store {
 	case StoreMemory:
 		logf("%s=memory: long-message parts wait in this process's memory — lost if it restarts, not seen by another gateway", name)
+	case StoreSQL:
+		logf("%s=sqldatabase: long-message parts wait in concat_assembly in the queue database (%s)", name, dal.SQL(cfg))
 	default:
 		logf("%s=%s: long-message parts wait there", name, store)
 	}

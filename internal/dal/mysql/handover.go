@@ -95,12 +95,22 @@ func (s *Store) handOverQueue(ctx context.Context, sink RedisSink, vendor string
 // a customer never got. An error stops where it is; the rest moves at the next
 // start.
 func (s *Store) HandOverTo(ctx context.Context, sink RedisSink) (HandOverCounts, error) {
+	return s.HandOverToSkipping(ctx, sink, nil)
+}
+
+// HandOverToSkipping is HandOverTo leaving alone the queues of the vendors
+// skip names (nil = none): the pull vendors whose messages are kept in this
+// database on purpose (pull_store, 23 Nov 2026).
+func (s *Store) HandOverToSkipping(ctx context.Context, sink RedisSink, skip func(vendor string) bool) (HandOverCounts, error) {
 	var c HandOverCounts
 	vendors, err := s.QueueVendors(ctx)
 	if err != nil {
 		return c, err
 	}
 	for _, v := range vendors {
+		if skip != nil && skip(v) {
+			continue
+		}
 		n, err := s.handOverQueue(ctx, sink, v)
 		c.MT += n
 		if err != nil {
@@ -145,7 +155,7 @@ func (s *Store) HandOverTo(ctx context.Context, sink RedisSink) (HandOverCounts,
 	for {
 		rows, err := s.db.QueryContext(ctx, `SELECT msg_id,COALESCE(trace_id,''),vendor_id,account_id,COALESCE(route_id,0),
 			sender,destination,body,encoding,segments,COALESCE(mcc,''),COALESCE(mnc,''),COALESCE(queue_owner,''),
-			COALESCE(company_id,0)
+			COALESCE(company_id,0),COALESCE(msg_type,'')
 			FROM mo_queue WHERE status='queued' ORDER BY id LIMIT ?`, handOverPage)
 		if err != nil {
 			return c, err
@@ -154,7 +164,7 @@ func (s *Store) HandOverTo(ctx context.Context, sink RedisSink) (HandOverCounts,
 		for rows.Next() {
 			var m model.Message
 			if err := rows.Scan(&m.ID, &m.TraceID, &m.VendorID, &m.AccountID, &m.RouteID, &m.Sender, &m.Destination,
-				&m.Body, &m.Encoding, &m.Segments, &m.MCC, &m.MNC, &m.QueueOwner, &m.CompanyID); err != nil {
+				&m.Body, &m.Encoding, &m.Segments, &m.MCC, &m.MNC, &m.QueueOwner, &m.CompanyID, &m.MsgType); err != nil {
 				rows.Close()
 				return c, err
 			}

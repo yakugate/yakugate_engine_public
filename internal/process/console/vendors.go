@@ -60,7 +60,7 @@ func (p *Process) addVendor(ctx context.Context, sc *bufio.Scanner) {
 	v.CompanyID = cid
 
 	p.printf("  The cid names the vendor's queue table (queue_<cid>) and its webhook path,\n")
-	p.printf("  so it is fixed for life: lower-case letters, digits and underscores.\n")
+	p.printf("  so it is fixed for life: letters (any case), digits and underscores.\n")
 	name, ok := p.ask(sc, "cid")
 	if !ok || name == "0" || name == "" {
 		return
@@ -96,11 +96,9 @@ func (p *Process) addVendor(ctx context.Context, sc *bufio.Scanner) {
 		if v.Password, ok = p.ask(sc, "Password or reference"); !ok {
 			return
 		}
-		sessions, ok2 := p.askInt(sc, "Concurrent binds", 1)
-		if !ok2 {
-			return
-		}
-		v.Sessions = int(sessions)
+		// Its binds are asked per deployment below (12 Nov 2026); only a
+		// vendor placed on no deployment keeps a number of its own.
+		v.Sessions = 1
 
 	case "http", "soap":
 		// No JSON. An HTTP vendor is made first, then walked straight into
@@ -119,11 +117,20 @@ func (p *Process) addVendor(ctx context.Context, sc *bufio.Scanner) {
 	// rate on each (config/0124). Asked here, not left blank, because a
 	// vendor nobody has placed is one no routing rule from a placed account
 	// may point at.
-	deps, ok := p.askVendorDeployments(sc)
+	deps, ok := p.askVendorDeployments(sc, v.Transport == "smpp")
 	if !ok {
 		return
 	}
 	v.Deployments = deps
+	if v.Transport == "smpp" && len(deps) == 0 {
+		// No deployment is registered: the vendor's own number is the only
+		// place its binds can be set.
+		n, ok := p.askInt(sc, "Concurrent binds", 1)
+		if !ok {
+			return
+		}
+		v.Sessions = int(n)
+	}
 	id, err := p.store.CreateVendor(ctx, v)
 	if err != nil {
 		p.refusal(err)
@@ -227,6 +234,10 @@ func (p *Process) vendorMenu(ctx context.Context, sc *bufio.Scanner, r provision
 		opts = append(opts, item("4", "Disable"))
 		opts = append(opts, item("5", "Delete — permanent"))
 		opts = append(opts, item("6", "Inbound doors: their own paths"))
+		opts = append(opts, item("7", "Buying cards per short code"))
+		if provision.RebindProblem(d.Transport, d.Status) == "" {
+			opts = append(opts, item("8", "Restart its binds — on every gateway"))
+		}
 		opts = append(opts, item("0", "Back"))
 		choice, ok := p.choose(sc, "Choose", "", opts)
 		if !ok {
@@ -278,6 +289,15 @@ func (p *Process) vendorMenu(ctx context.Context, sc *bufio.Scanner, r provision
 			return
 		case "6":
 			p.doorPaths(ctx, sc, d)
+		case "7":
+			p.vendorSenderCards(ctx, sc, d)
+		case "8":
+			if _, err := p.store.RequestRebind(ctx, d.ID); err != nil {
+				p.refusal(err)
+				continue
+			}
+			p.okf("  Restart asked for. Every gateway restarts its binds to %q within 30 seconds;\n", d.CID)
+			p.okf("  submits waiting for an answer then are treated as timed out and may be sent again.\n")
 		case "0", "":
 			return
 		default:

@@ -3,8 +3,10 @@ package billing
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,6 +31,9 @@ type Moments struct {
 	rater *Rater
 	fx    *FXResolver
 	logf  func(string, ...any)
+	// bundles is the process's SMS bundles (SharedBundles); nil = none:
+	// every message pays as it goes.
+	bundles *Bundles
 
 	mu       sync.Mutex
 	kept     []keptBooking // refused by Redis before it ran: filed again
@@ -102,15 +107,21 @@ func books(b *dal.Billing) bool {
 
 // bookerOf is the booker of b: on the live balances when it has them (Redis
 // set), else on the SQL database's balance book.
+//
+// Either counts the process's postpaid credit limits (SharedCredit).
 func bookerOf(b *dal.Billing) *Booker {
+	var bk *Booker
 	if b.Live != nil {
-		return NewBooker(b.Live, b.Queue, b.Store, deployment.Owner(), LanesFromEnv())
+		bk = NewBooker(b.Live, b.Queue, b.Store, deployment.Owner(), LanesFromEnv())
+	} else {
+		bk = NewSQLBooker(b.Book, b.Queue, deployment.Owner(), LanesFromEnv())
 	}
-	return NewSQLBooker(b.Book, b.Queue, deployment.Owner(), LanesFromEnv())
+	bk.SetCredit(SharedCredit(b, nil))
+	return bk
 }
 
 func newMoments(ctx context.Context, b *dal.Billing, logf func(string, ...any)) *Moments {
-	m := &Moments{book: bookerOf(b), terms: NewTerms(b.Store), logf: logf}
+	m := &Moments{book: bookerOf(b), terms: NewTerms(b.Store), logf: logf, bundles: SharedBundles(b, logf)}
 	allMu.Lock()
 	all = append(all, m)
 	allMu.Unlock()
@@ -213,6 +224,10 @@ func (m *Moments) answered(ctx context.Context, msg *model.Message, vendorID int
 		company = t.Company
 	}
 	q, quoted := ParseQuote(msg.Quote)
+	// A rule or card saved just before the message was accepted: the
+	// accepting role read it (the Admin API nudged it), this role may not
+	// have yet (NEWA-F5).
+	m.rater.CatchUp(ctx, q.RV)
 	cur, _, _ := q.TermsOf(t)
 	parts := msg.SentParts
 	if parts < 1 {
@@ -230,29 +245,54 @@ func (m *Moments) answered(ctx context.Context, msg *model.Message, vendorID int
 		at = AcceptedAt(msg.ID)
 	}
 	rated := m.rater.RateFull(ctx, msg.RouteID, msg.Destination, msg.MCC, msg.MNC, parts, RateOpts{
-		CompanyCurrency: cur, CompanyID: company, FX: m.fx, BuySegments: parts, VendorID: vendorID, At: at, DefaultSellCard: t.MTSellCard})
+		CompanyCurrency: cur, CompanyID: company, FX: m.fx, BuySegments: parts, VendorID: vendorID, At: at,
+		DefaultSellCard: t.MTCardFor(msg.MsgType), MsgType: msg.MsgType, Sender: msg.AccountSender(),
+		SenderCard: t.MTSenderCard(msg.AccountSender()), SentSender: msg.Sender})
 	var buy *Side
 	if rated.Buy != nil {
 		buy = BuySide(*rated.Buy, rated.BuyCurrency, RateIDOf([]byte(rated.Detail), "buy")).With(BuyConvOf(rated))
 	}
 	var dlrBuy *Side
 	if rc := m.rater.RateFull(ctx, msg.RouteID, msg.Destination, msg.MCC, msg.MNC, 1, RateOpts{
-		CompanyCurrency: cur, CompanyID: company, FX: m.fx, BuySegments: 1, VendorID: vendorID, At: at, DLR: true}); rc.Buy != nil {
+		CompanyCurrency: cur, CompanyID: company, FX: m.fx, BuySegments: 1, VendorID: vendorID, At: at, DLR: true,
+		Sender: msg.AccountSender()}); rc.Buy != nil {
 		dlrBuy = BuySide(*rc.Buy, rc.BuyCurrency, RateIDOf([]byte(rc.Detail), "buy")).With(BuyConvOf(rc))
 	}
 	vp := m.terms.VendorPoint(vendorID)
 	rec := rated
 	mark := ChargeMark{Model: mdl}
+	// SMS bundles (18 Nov 2026): what bundles pay for at this answer — the
+	// message of an account charged on submit, or the bundles' part of a
+	// difference in parts of one charged at acceptance. Taken only when the
+	// answer is booked.
+	// A message no card priced is covered too (Saleem, 19 Nov 2026: "if
+	// bundle is there and active use bundle limits first then consume
+	// balance"): its units are booked with no money.
+	var subUses, corrUses []BundleUse
+	if book && quoted && accepted && company != 0 {
+		_, point, _ := q.TermsOf(t)
+		subUses, corrUses = m.answerBundles(ctx, msg, company, point, q, parts)
+	}
 	if quoted {
 		rec = q.MT.OnRating(rated, parts, q.Parts)
-		rec.Detail = WithQuoteDetail(rated.Detail, q)
 		_, point, _ := q.TermsOf(t)
+		var uses []BundleUse
+		switch point {
+		case PointAcceptance:
+			uses = append(append(uses, q.Bundles...), corrUses...)
+		case PointSubmit:
+			uses = subUses
+		}
+		rec.Detail = withQuoteDetail(rated.Detail, q, point, parts, uses)
 		if q.MT != nil {
 			switch {
 			case point == PointAcceptance:
 				mark.MT, mark.Held = q.ChargeFor(parts), q.Held
+				if len(q.Bundles) > 0 || len(corrUses) > 0 {
+					mark.MT = q.chargeOrZero(parts - int(UnitsOf(q.Bundles)+UnitsOf(corrUses)))
+				}
 			case point == PointSubmit && accepted:
-				mark.MT = q.ChargeFor(parts)
+				mark.MT = q.chargeOrZero(parts - int(UnitsOf(subUses)))
 			}
 			if q.HLR != nil {
 				mark.HLR = RoundLedger(q.HLR.Charge)
@@ -261,16 +301,116 @@ func (m *Moments) answered(ctx context.Context, msg *model.Message, vendorID int
 	}
 	note := NoteFor(mdl, q, quoted, t, parts, vp, buy, dlrBuy)
 	note.Took = accepted
+	note.Sender = SenderOf(msg.Sender)
+	note.MsgType = model.MsgTypeOf(msg.MsgType)
+	note.AcctSender, note.Net = msg.AccountSender(), NetOf(msg.MCC, msg.MNC)
 	if !note.Empty() {
 		mark.Note = &note
 	}
 	msg.Priced = &model.Priced{Buy: rec.Buy, Sell: rec.Sell, Currency: rec.Currency, Detail: rec.Detail, Charge: mark.String()}
 	if book && quoted && company != 0 {
 		m.bookAll(ctx, company, VendorEvents(VendorAnswer{MsgID: msg.ID, Company: company, Account: msg.AccountID,
-			Vendor: vendorID, Model: mdl, Segments: msg.Segments, SentParts: parts, Accepted: accepted,
-			Quote: q, Quoted: true, Terms: t, VendorPoint: vp, Buy: buy}))
+			Vendor: vendorID, Sender: msg.Sender, MsgType: model.MsgTypeOf(msg.MsgType), Model: mdl, Segments: msg.Segments, SentParts: parts, Accepted: accepted,
+			Quote: q, Quoted: true, Terms: t, VendorPoint: vp, Buy: buy, SubmitBundles: subUses, CorrBundles: corrUses}))
 	}
 	return note
+}
+
+// NetOf is a network as a note keeps it ("mcc:mnc"; "" = not known).
+func NetOf(mcc, mnc string) string {
+	if mcc == "" {
+		return ""
+	}
+	return mcc + ":" + mnc
+}
+
+// answerBundles is what bundles pay for at a vendor's accepted answer: the
+// message's parts when its account is charged on submit (sub), or the
+// bundles' part of a difference in parts of a message charged at acceptance
+// (corr: units taken for parts sent above those counted, units given back —
+// negative — for fewer: the parts paid as they go are given back first, then
+// the bundles', the last bundle first). The record's mark is set for a
+// message charged on submit.
+//
+// How the account pays (config/0192): balance_only uses no bundle here;
+// bundle_only was covered whole at acceptance (its quote's point), so only
+// a difference in parts moves units — more parts are covered as far as the
+// bundles go and the rest is NOT charged (such an account never pays money
+// for an MT; Claude's choice, 19 Nov 2026), fewer give units back.
+func (m *Moments) answerBundles(ctx context.Context, msg *model.Message, company int64, point string, q Quote, parts int) (sub, corr []BundleUse) {
+	if m.bundles == nil || q.BundleUse() == BalanceOnly {
+		return nil, nil
+	}
+	switch point {
+	case PointSubmit:
+		sub, _ = m.bundles.Cover(ctx, CoverOf(msg, company, parts))
+		msg.Bundle = MarkOf(sub, model.BundleAtSubmit)
+		return sub, nil
+	case PointAcceptance:
+		quoted := q.Parts
+		if quoted < 1 {
+			quoted = 1
+		}
+		switch {
+		case parts > quoted && len(q.Bundles) > 0:
+			// More parts than counted: a bundle that paid for the message
+			// pays for the rest as far as it goes (a message that paid as it
+			// went keeps paying so).
+			corr, _ = m.bundles.Cover(ctx, CoverOf(msg, company, parts-quoted))
+		case parts < quoted && len(q.Bundles) > 0:
+			back := int64(quoted-parts) - int64(quoted-int(UnitsOf(q.Bundles)))
+			var give []BundleUse
+			for i := len(q.Bundles) - 1; i >= 0 && back > 0; i-- {
+				u := min(back, q.Bundles[i].Units)
+				if u <= 0 {
+					continue
+				}
+				give = append(give, BundleUse{ID: q.Bundles[i].ID, Units: u})
+				corr = append(corr, BundleUse{ID: q.Bundles[i].ID, Units: -u})
+				back -= u
+			}
+			m.bundles.Give(ctx, give)
+		}
+	}
+	return nil, corr
+}
+
+// CoverFinal is what bundles pay for at a message's final when its account
+// is charged on delivery and the client is told it was delivered (dlr's
+// finalBill): f.Bundles is set from the bundles that cover it.
+func (m *Moments) CoverFinal(ctx context.Context, f *Final) {
+	if m == nil || m.bundles == nil || f == nil || !f.BundleDue() || len(f.Bundles) > 0 {
+		return
+	}
+	f.Bundles, _ = m.bundles.Cover(ctx, f.Note.CoverOfNote(f.Company, f.Account))
+}
+
+// GiveBackUnbooked gives back the bundle units of bookings that were worked
+// out and will not be booked (a receipt that did not close its message, an
+// MO that could not be taken in).
+func (m *Moments) GiveBackUnbooked(ctx context.Context, bs []Booking) {
+	if m == nil || m.bundles == nil {
+		return
+	}
+	var give []BundleUse
+	for _, b := range bs {
+		for _, e := range b.Events {
+			for _, u := range e.Bundles {
+				if u.Units > 0 {
+					give = append(give, u)
+				}
+			}
+		}
+	}
+	m.bundles.Give(ctx, give)
+}
+
+// Bundles is this process's SMS bundles (nil = none).
+func (m *Moments) Bundles() *Bundles {
+	if m == nil {
+		return nil
+	}
+	return m.bundles
 }
 
 // NoteOf reads the note a record's charge carries ("" = none).
@@ -336,14 +476,54 @@ func (m *Moments) PriceMO(ctx context.Context, msg *model.Message) (int64, []Boo
 		parts = 1
 	}
 	rated := m.rater.RateFull(ctx, msg.RouteID, msg.Destination, msg.MCC, msg.MNC, parts, RateOpts{
-		CompanyCurrency: t.Currency, CompanyID: company, FX: m.fx, DefaultSellCard: t.MOSellCard, VendorID: msg.VendorID})
+		CompanyCurrency: t.Currency, CompanyID: company, FX: m.fx, VendorID: msg.VendorID,
+		// Its short code's type (config/0183) and cards (config/0194): the
+		// short code is the message's destination.
+		DefaultSellCard: t.MOCardFor(msg.MsgType), MsgType: msg.MsgType, Sender: msg.Destination,
+		SenderCard: t.MOSenderCard(msg.Destination), SentSender: msg.Destination})
 	mdl := t.ModelOf()
 	mark := ChargeMark{Model: mdl}
 	e := NewEvent(EventMO, msg.ID, company, msg.AccountID, msg.VendorID)
+	// An incoming message's sender is the short code it came in on (its
+	// destination), as summary_mo.sender_id keeps it.
+	e.Sender = SenderOf(msg.Destination)
+	// Its transaction type is its short code's (mo.Service stamps it).
+	e.MsgType = model.MsgTypeOf(msg.MsgType)
 	e.Items, e.Parts = 1, int64(parts)
+	// SMS bundles that cover incoming messages pay for its parts first —
+	// priced by a card or not (Saleem, 19 Nov 2026): taken now; the caller
+	// books it once it is taken in, or gives the units back
+	// (GiveBackUnbooked).
+	//
+	// How the account pays (config/0192): balance_only uses no bundle;
+	// bundle_only takes units only when its bundles cover every part, and
+	// is never charged money — an incoming message no bundle covers in full
+	// is delivered and not charged (the units of a part cover go back).
+	use := NormalBundleUse(t.BundleUse)
+	var uses []BundleUse
+	payg := parts
+	if company != 0 && m.bundles != nil && use != BalanceOnly {
+		uses, payg = m.bundles.Cover(ctx, CoverOf(msg, company, parts))
+		if use == BundleOnly && payg > 0 {
+			m.bundles.Give(ctx, uses)
+			uses, payg = nil, parts
+		}
+		if len(uses) > 0 {
+			e.Bundles = uses
+			msg.Bundle = MarkOf(uses, model.BundleAtAcceptance)
+		}
+	}
+	if use == BundleOnly {
+		rated = (*Price)(nil).OnRating(rated, parts, parts) // no money, whatever a card says
+		rated.Detail = bundleOnlyDetail(rated.Detail, uses, parts)
+	}
 	if sc := rated.SellCharge; sc != nil && *sc > 0 {
-		mark.MO = RoundLedger(*sc)
-		e.Sell = SellSide(*sc, t.Currency, mdl, RateIDOf([]byte(rated.Detail), "sell")).With(SellConvOf(rated))
+		charge := *sc
+		if len(uses) > 0 {
+			charge = RoundLedger(charge * float64(payg) / float64(parts))
+		}
+		mark.MO = RoundLedger(charge)
+		e.Sell = SellSide(charge, t.Currency, mdl, RateIDOf([]byte(rated.Detail), "sell")).With(SellConvOf(rated))
 	}
 	if rated.Buy != nil {
 		e.Buy = BuySide(*rated.Buy, rated.BuyCurrency, RateIDOf([]byte(rated.Detail), "buy")).With(BuyConvOf(rated))
@@ -593,6 +773,15 @@ func (m *Moments) notSent(err error) bool {
 // rate that priced it and the exchange rate used (summary_mt reads
 // $.sell.rate_id), and a line saying where the price came from.
 func WithQuoteDetail(detail string, q Quote) string {
+	_, point, _ := q.TermsOf(AccountTerms{})
+	return withQuoteDetail(detail, q, point, q.Parts, q.Bundles)
+}
+
+// withQuoteDetail is WithQuoteDetail with what bundles paid for at the
+// message's charge point (uses; nil = none yet) and the parts sent: a
+// message no card priced that a bundle covered says so, not "not charged"
+// (19 Nov 2026).
+func withQuoteDetail(detail string, q Quote, point string, parts int, uses []BundleUse) string {
 	m := map[string]any{}
 	if detail != "" {
 		if json.Unmarshal([]byte(detail), &m) != nil {
@@ -603,9 +792,38 @@ func WithQuoteDetail(detail string, q Quote) string {
 	delete(m, "fx")
 	delete(m, "not_priced")
 	note := map[string]any{"at": "acceptance", "parts": q.Parts}
-	if q.MT == nil {
+	units := UnitsOf(uses)
+	if units > 0 {
+		note["bundle_id"], note["bundle_units"] = uses[0].ID, units
+	}
+	if parts < 1 {
+		parts = 1
+	}
+	if q.MT == nil && q.BundleUse() == BundleOnly {
+		// A bundle_only account (config/0192): never money; the units were
+		// taken at acceptance (and for parts sent above those counted, as
+		// far as the bundles went).
+		note["price"] = "none: the account pays with bundles only"
+		if units >= int64(parts) {
+			note["note"] = fmt.Sprintf("the account pays with bundles only: covered by %s (%d unit(s)), no money taken", bundleNames(uses), units)
+		} else {
+			note["note"] = fmt.Sprintf("the account pays with bundles only: %d of its %d part(s) covered by %s, the other part(s) are not charged",
+				units, parts, bundleNames(uses))
+		}
+	} else if q.MT == nil {
 		note["price"] = "none"
-		note["note"] = "no rate priced this message when it was accepted, so it is not charged"
+		switch {
+		case units > 0 && units >= int64(parts):
+			note["note"] = fmt.Sprintf("no rate priced this message when it was accepted; covered by %s (%d unit(s)), no money taken",
+				bundleNames(uses), units)
+		case units > 0:
+			note["note"] = fmt.Sprintf("no rate priced this message when it was accepted; %d of its %d part(s) covered by %s, the other part(s) are not charged",
+				units, parts, bundleNames(uses))
+		case NormalPoint(point) == PointDelivery && q.BundleUse() != BalanceOnly:
+			note["note"] = "no rate priced this message when it was accepted: a bundle that covers it when it is delivered pays for it, else it is not charged"
+		default:
+			note["note"] = "no rate priced this message when it was accepted, so it is not charged"
+		}
 	} else {
 		var qd map[string]any
 		if len(q.MT.Detail) > 0 && json.Unmarshal(q.MT.Detail, &qd) == nil {
@@ -628,6 +846,23 @@ func WithQuoteDetail(detail string, q Quote) string {
 		return detail
 	}
 	return string(b)
+}
+
+// bundleNames is the bundles of uses as a record's note names them
+// ("bundle #12", "bundles #12, #14").
+func bundleNames(uses []BundleUse) string {
+	var ids []string
+	seen := map[int64]bool{}
+	for _, u := range uses {
+		if u.Units > 0 && !seen[u.ID] {
+			seen[u.ID] = true
+			ids = append(ids, "#"+strconv.FormatInt(u.ID, 10))
+		}
+	}
+	if len(ids) == 1 {
+		return "bundle " + ids[0]
+	}
+	return "bundles " + strings.Join(ids, ", ")
 }
 
 // Unsent is the moment a message leaves without any vendor having taken it
@@ -666,7 +901,11 @@ func (m *Moments) Unsent(ctx context.Context, msg *model.Message) BillNote {
 		}
 	}
 	rec := q.MT.OnRating(Rated{}, parts, q.Parts)
-	rec.Detail = WithQuoteDetail("", q)
+	var uses []BundleUse
+	if point == PointAcceptance {
+		uses = q.Bundles
+	}
+	rec.Detail = withQuoteDetail("", q, point, parts, uses)
 	mark := ChargeMark{Model: mdl}
 	if q.MT != nil {
 		if point == PointAcceptance {
@@ -701,7 +940,9 @@ func (m *Moments) GiveBackRefused(ctx context.Context, msg model.Message) {
 		company = t.Company
 	}
 	q, quoted := ParseQuote(msg.Quote)
-	if !quoted || q.MT == nil || company == 0 {
+	// A message no card priced has nothing to give back but the units
+	// bundles paid for (19 Nov 2026).
+	if !quoted || (q.MT == nil && len(q.Bundles) == 0) || company == 0 {
 		return
 	}
 	cur, point, _ := q.TermsOf(t)
@@ -719,7 +960,7 @@ func (m *Moments) GiveBackRefused(ctx context.Context, msg model.Message) {
 	q.Cur, q.Point = cur, point
 	var back []Event
 	for _, e := range AcceptEvents(Accepted{MsgID: msg.ID, Company: company, Account: msg.AccountID, Vendor: msg.VendorID,
-		Model: mdl, Parts: parts, Quote: q}) {
+		Sender: msg.Sender, MsgType: model.MsgTypeOf(msg.MsgType), Model: mdl, Parts: parts, Quote: q, Bundles: q.Bundles}) {
 		if e.Kind == EventMT {
 			back = append(back, e.Negated())
 		}
@@ -727,4 +968,29 @@ func (m *Moments) GiveBackRefused(ctx context.Context, msg model.Message) {
 	if len(back) > 0 {
 		m.bookAll(ctx, company, []Booking{{Events: back}})
 	}
+	// The bundle units it took at acceptance go back too (SMS bundles).
+	if m.bundles != nil && len(q.Bundles) > 0 {
+		m.bundles.Give(ctx, q.Bundles)
+	}
+}
+
+// bundleOnlyDetail is the audit JSON of an incoming message of a bundle_only
+// account (config/0192): no selling side, and a line saying what paid.
+func bundleOnlyDetail(detail string, uses []BundleUse, parts int) string {
+	m := map[string]any{}
+	if detail != "" && json.Unmarshal([]byte(detail), &m) != nil {
+		m = map[string]any{}
+	}
+	delete(m, "sell")
+	delete(m, "fx")
+	if UnitsOf(uses) > 0 {
+		m["bundle"] = fmt.Sprintf("the account pays with bundles only: covered by %s (%d unit(s)), no money taken", bundleNames(uses), UnitsOf(uses))
+	} else {
+		m["bundle"] = fmt.Sprintf("the account pays with bundles only and no bundle covered its %d part(s): delivered and not charged", max(parts, 1))
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return detail
+	}
+	return string(b)
 }

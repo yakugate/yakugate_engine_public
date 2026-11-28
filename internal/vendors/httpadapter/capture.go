@@ -152,7 +152,24 @@ var SecretName = regexp.MustCompile(`(?i)(authori[sz]ation|cookie|token|secret|p
 
 // MaskHeaders is the headers as "Name: value" lines, by name, a secret's
 // value masked. host, when set, comes first (Go sends it apart from Header).
-func MaskHeaders(h http.Header, host string) string {
+func MaskHeaders(h http.Header, host string) string { return MaskHeadersWith(h, host, nil) }
+
+// secretOr says a name is a secret by SecretName or by extra (names a door
+// was told to read a credential from, any letter case).
+func secretOr(name string, extra []string) bool {
+	if SecretName.MatchString(name) {
+		return true
+	}
+	for _, e := range extra {
+		if e != "" && strings.EqualFold(e, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// MaskHeadersWith is MaskHeaders, the extra names' values masked too.
+func MaskHeadersWith(h http.Header, host string, extra []string) string {
 	var lines []string
 	if host != "" {
 		lines = append(lines, "Host: "+host)
@@ -164,7 +181,7 @@ func MaskHeaders(h http.Header, host string) string {
 	sort.Strings(names)
 	for _, k := range names {
 		for _, v := range h[k] {
-			if SecretName.MatchString(k) {
+			if secretOr(k, extra) {
 				v = maskedValue(v)
 			}
 			lines = append(lines, k+": "+v)
@@ -179,6 +196,31 @@ func maskedValue(v string) string {
 		return scheme + " " + MaskedSecret
 	}
 	return MaskedSecret
+}
+
+// MaskQueryWith is a raw query string with its secret values (by SecretName
+// or extra) masked; one that does not parse is kept out ("" ).
+func MaskQueryWith(raw string, extra []string) string {
+	if raw == "" {
+		return ""
+	}
+	q, err := url.ParseQuery(raw)
+	if err != nil {
+		return ""
+	}
+	changed := false
+	for k := range q {
+		if secretOr(k, extra) {
+			for i := range q[k] {
+				q[k][i] = MaskedSecret
+			}
+			changed = true
+		}
+	}
+	if !changed {
+		return raw
+	}
+	return q.Encode()
 }
 
 // MaskURL is the URL with a password and secret query values masked.
@@ -220,7 +262,10 @@ var (
 )
 
 // MaskBody is a body with its secret values masked.
-func MaskBody(b []byte) []byte {
+func MaskBody(b []byte) []byte { return MaskBodyWith(b, nil) }
+
+// MaskBodyWith is MaskBody, the extra names' values masked too.
+func MaskBodyWith(b []byte, extra []string) []byte {
 	t := bytes.TrimSpace(b)
 	if len(t) == 0 {
 		return b
@@ -229,7 +274,7 @@ func MaskBody(b []byte) []byte {
 	case '{', '[':
 		return jsonSecret.ReplaceAllFunc(b, func(m []byte) []byte {
 			s := jsonSecret.FindSubmatch(m)
-			if !SecretName.Match(s[2]) {
+			if !secretOr(string(s[2]), extra) {
 				return m
 			}
 			return append(append([]byte{}, s[1]...), []byte(`"`+MaskedSecret+`"`)...)
@@ -237,7 +282,7 @@ func MaskBody(b []byte) []byte {
 	case '<':
 		return xmlSecret.ReplaceAllFunc(b, func(m []byte) []byte {
 			s := xmlSecret.FindSubmatch(m)
-			if !SecretName.Match(s[2]) || !bytes.Equal(s[2], s[5]) {
+			if !secretOr(string(s[2]), extra) || !bytes.Equal(s[2], s[5]) {
 				return m
 			}
 			return append(append(append([]byte{}, s[1]...), MaskedSecret...), s[4]...)
@@ -247,7 +292,7 @@ func MaskBody(b []byte) []byte {
 		return formSecret.ReplaceAllFunc(b, func(m []byte) []byte {
 			s := formSecret.FindSubmatch(m)
 			name, _ := url.QueryUnescape(string(s[2]))
-			if !SecretName.MatchString(name) {
+			if !secretOr(name, extra) {
 				return m
 			}
 			return append(append(append([]byte{}, s[1]...), s[2]...), []byte("="+MaskedSecret)...)

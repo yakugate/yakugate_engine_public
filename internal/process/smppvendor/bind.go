@@ -35,6 +35,12 @@ import (
 // session (nil in tests): it is told which connection the session holds.
 func (p *Process) runVendor(ctx context.Context, v vendorConn, key sessionKey, host string, h *supHandle) {
 	v = p.withLive(v)
+	// The session's window and record writer outlive each bind (line.go,
+	// 16 Nov 2026): a send whose bind dropped before its answer waits for it
+	// on the next bind, then times out and is tried again or failed. When the
+	// session ends for good, what still waits is timed out at once.
+	l := p.openLine(ctx, v, key)
+	defer func() { p.closeLine(ctx, p.withLive(v), key, l) }()
 	baseBackoff := retryBase(v)
 	backoff := baseBackoff
 	attempts := 0
@@ -118,9 +124,13 @@ func (p *Process) runVendor(ctx context.Context, v vendorConn, key sessionKey, h
 			// to be per process, so two smpp-vendor processes sent a carrier
 			// twice its contracted rate. Better read here than inferred from
 			// a carrier complaint, in either direction.
+			per := "this deployment"
+			if v.tpsPer == "session" {
+				per = "each session of this deployment"
+			}
 			p.log.ForVendor(v.cid).Infof("rate_limit",
-				"submit rate capped at %d/s for this deployment (%s), %s",
-				v.submitTPS, deployment.ID(), rateUnit(p.rateShared, "smpp-vendor"))
+				"submit rate capped at %d/s for %s (%s), %s",
+				v.submitTPS, per, deployment.ID(), rateUnit(p.rateShared, "smpp-vendor"))
 		}
 		h.holds(cl)
 		boundAt := time.Now()
@@ -138,7 +148,7 @@ func (p *Process) runVendor(ctx context.Context, v vendorConn, key sessionKey, h
 		} else {
 			homeWait, triedHome = 0, false // on its own host: the next time away starts afresh
 		}
-		ended := p.serveVendor(sctx, v, key, cl)
+		ended := p.serveVendor(sctx, v, key, cl, l)
 		stopWatch()
 		cl.Close()
 		h.holds(nil)

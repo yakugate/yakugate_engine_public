@@ -78,6 +78,10 @@ var qEnqueueCols = []qCol{
 	{"send_round", qkInt}, {"route_level", qkInt}, {"tried_vendors", qkNText},
 	{"billing_model", qkNText}, {"queue_owner", qkNText}, {"quote", qkNText}, {"company_id", qkNInt},
 	{"hlr_source", qkNText}, {"hlr_ported", qkInt}, {"error_text", qkNText}, {"ip_address", qkNText}, {"shortcode", qkText},
+	// The sender's transaction type, stamped at acceptance (queue/0053).
+	{"msg_type", qkText},
+	// Its bulk campaign, 0 = none (queue/0054).
+	{"bulk_id", qkInt},
 }
 
 // qValueExpr is how a parameter is written for its column's kind.
@@ -139,7 +143,7 @@ const qSelectCols = `{p}id,{p}msg_id,{p}request_id,{p}trace_id,{p}account_id,{p}
 	COALESCE({p}send_round,0),COALESCE({p}route_level,0),COALESCE({p}tried_vendors,N''),
 	COALESCE({p}billing_model,N''),COALESCE({p}queue_owner,N''),COALESCE({p}quote,N''),COALESCE({p}company_id,0),
 	COALESCE({p}hlr_source,N''),COALESCE({p}hlr_ported,0),COALESCE({p}error_text,N''),COALESCE({p}ip_address,N''),
-	COALESCE({p}shortcode,N'')`
+	COALESCE({p}shortcode,N''),COALESCE({p}msg_type,N''),COALESCE({p}bulk_id,0)`
 
 // qRawCols is every column qSelectCols reads, for a take's CTE (OUTPUT can
 // only name the CTE's columns).
@@ -148,7 +152,7 @@ const qRawCols = `id,msg_id,request_id,trace_id,account_id,username,route_id,sen
 	no_receipt,failure_receipt_only,want_intermediate_receipt,bind_slot,idempotency_key,mask_body,spam_flag,
 	gsm7,orig_sender,orig_destination,orig_body,valid_until,campaign_id,campaign_hash,code_reroute,template_id,
 	deployment_id,sender_by,client_sender,send_round,route_level,tried_vendors,billing_model,queue_owner,quote,company_id,
-	hlr_source,hlr_ported,error_text,ip_address,shortcode,pick_at`
+	hlr_source,hlr_ported,error_text,ip_address,shortcode,msg_type,bulk_id,pick_at`
 
 func qCols(prefix string) string { return strings.ReplaceAll(qSelectCols, "{p}", prefix) }
 
@@ -212,14 +216,15 @@ OUTPUT deleted.id,deleted.account_id,deleted.client_msg_id,deleted.status,COALES
 
 // The MO claim, the same way (MySQL's moClaimHead + its lease).
 var qMOClaim = `WITH yk_take AS (SELECT TOP (@p1) id,msg_id,vendor_id,account_id,route_id,sender,destination,body,
-		encoding,segments,mcc,mnc,attempts,received_at,queue_owner,company_id,priced,next_attempt_at
+		encoding,segments,mcc,mnc,attempts,received_at,queue_owner,company_id,priced,msg_type,next_attempt_at
 	FROM mo_queue WITH (ROWLOCK, UPDLOCK, READPAST, INDEX(idx_mo_claim))
 	WHERE status = 'queued' AND {scope} AND (next_attempt_at IS NULL OR next_attempt_at <= SYSUTCDATETIME()){age}{own}
 	ORDER BY id)
 UPDATE yk_take SET attempts = {attempts}, next_attempt_at = ` + qSecsFromNow("60") + `
 OUTPUT deleted.msg_id,deleted.vendor_id,deleted.account_id,COALESCE(deleted.route_id,0),deleted.sender,deleted.destination,deleted.body,
 	deleted.encoding,deleted.segments,COALESCE(deleted.mcc,N''),COALESCE(deleted.mnc,N''),inserted.attempts,deleted.received_at,
-	COALESCE(deleted.queue_owner,N''),COALESCE(deleted.company_id,0),COALESCE(deleted.priced,N''),deleted.id`
+	COALESCE(deleted.queue_owner,N''),COALESCE(deleted.company_id,0),COALESCE(deleted.priced,N''),deleted.id,
+	COALESCE(deleted.msg_type,N'')`
 
 // qOneClaim is a claim's text in its registered form: one account, the
 // owner's condition, no age, a plain count.
@@ -280,12 +285,17 @@ var (
 				spam_flag,NULLIF(@p10, N''),NULLIF(@p11, N''),NULLIF(@p12, N''),next_attempt_at,created_at,hlr_refreshed,
 				JSON_MODIFY(COALESCE(tried_vendors, N'[]'), 'append $', @p13),
 				campaign_id,campaign_hash,code_reroute,sender_by,client_sender,send_round,@p14,deployment_id,billing_model,queue_owner,quote,
-				company_id,hlr_source,hlr_ported,error_text,ip_address,N'',SYSUTCDATETIME()
+				company_id,hlr_source,hlr_ported,error_text,ip_address,N'',SYSUTCDATETIME(),msg_type,bulk_id
 			FROM {src} WHERE id = @yk_id;
 			DELETE FROM {src} WHERE id = @yk_id;
 		END
 		COMMIT;
 		SELECT CASE WHEN @yk_id IS NULL THEN 0 ELSE 1 END`, false)
+	// One waiting message taken off its queue, only while it still waits
+	// and no sender holds it (as the move takes it): the first half of a
+	// move to the other store (pull vendors, 23 Nov 2026).
+	stQDrop = QueueStmts.Add("queue.mt.drop", `DELETE TOP (1) FROM [queue_<cid>] WITH (ROWLOCK, UPDLOCK, READPAST)
+		WHERE msg_id = @p1 AND `+qReady, false)
 	stQTablesIn = QueueStmts.Add("queue.mt.tables_in", "SELECT name FROM sys.tables WHERE name IN (@p1)", false)
 	stQFindOne  = QueueStmts.Add("queue.mt.find", `SELECT TOP (1) `+qCols("")+`, @p1 AS q_vendor,
 		COALESCE(DATEDIFF(SECOND, SYSUTCDATETIME(), pick_at), 0) AS q_wait FROM [queue_<cid>] WHERE msg_id = @p2 AND account_id = @p3`, false)
@@ -299,7 +309,7 @@ var (
 		SELECT @yk_depth = COUNT_BIG(*), @yk_ready = SUM(CASE WHEN `+qReady+` THEN 1 ELSE 0 END),
 			@yk_age = DATEDIFF_BIG(SECOND, MIN(CASE WHEN `+qReady+` THEN pick_at END), SYSUTCDATETIME())
 			FROM [queue_<cid>] WHERE 1=1{own};
-		IF @yk_depth <= @p1 SELECT @yk_tried = COUNT_BIG(*) FROM [queue_<cid>] WHERE attempts > 0{own};
+		IF @yk_depth <= @p1 SELECT @yk_tried = COUNT_BIG(*) FROM [queue_<cid>] WHERE (attempts > 0 OR send_round > 0){own};
 		SELECT @yk_depth, COALESCE(@yk_ready, 0), @yk_age, @yk_tried`, false)
 	stQCount = QueueStmts.Add("queue.mt.count", "SELECT COUNT(*) FROM [queue_<cid>]", false)
 
@@ -331,9 +341,9 @@ var (
 	// second, as MySQL's NOW(): due at once.
 	stQMOStage = QueueStmts.Add("queue.mo.stage", `INSERT INTO mo_queue
 		(msg_id,trace_id,vendor_id,account_id,route_id,sender,destination,body,encoding,segments,mcc,mnc,
-		 queue_owner,company_id,priced,status,priority,next_attempt_at)
+		 queue_owner,company_id,priced,msg_type,status,priority,next_attempt_at)
 		VALUES (@p1,@p2,@p3,@p4,NULLIF(@p5, 0),@p6,@p7,@p8,@p9,@p10,NULLIF(@p11, N''),NULLIF(@p12, N''),
-		 NULLIF(@p13, N''),NULLIF(@p14, 0),NULLIF(@p15, N''),'queued',9,`+qSecsFromNow("0")+`)`, true)
+		 NULLIF(@p13, N''),NULLIF(@p14, 0),NULLIF(@p15, N''),@p16,'queued',9,`+qSecsFromNow("0")+`)`, true)
 	stQMOClaim   = QueueStmts.Add("queue.mo.claim", qOneClaim(qMOClaim), true)
 	stQMOAck     = QueueStmts.Add("queue.mo.ack", "DELETE t FROM "+qIDsMsg+"mo_queue AS t ON t.msg_id = j.v", true)
 	stQMOResched = QueueStmts.Add("queue.mo.reschedule", "UPDATE mo_queue SET next_attempt_at = "+qSecsFromNow("@p1")+" WHERE msg_id = @p2", false)
@@ -357,7 +367,7 @@ const qMoveCols = `msg_id,trace_id,request_id,account_id,username,vendor_id,rout
 	idempotency_key,valid_until,attempts,no_receipt,failure_receipt_only,want_intermediate_receipt,bind_slot,mask_body,
 	spam_flag,orig_sender,orig_destination,orig_body,next_attempt_at,created_at,hlr_refreshed,tried_vendors,
 	campaign_id,campaign_hash,code_reroute,sender_by,client_sender,send_round,route_level,deployment_id,billing_model,queue_owner,quote,
-	company_id,hlr_source,hlr_ported,error_text,ip_address,shortcode,pick_at`
+	company_id,hlr_source,hlr_ported,error_text,ip_address,shortcode,pick_at,msg_type,bulk_id`
 
 // qText is a value for a text column (NVARCHAR(MAX): one declaration for
 // every call, see qkText).

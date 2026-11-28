@@ -40,6 +40,7 @@ func CheckOneSQL(cfg config.Config) error {
 		{"YAKU_HOT_BACKEND", cfg.HotBackend},
 		{"YAKU_QUEUE_BACKEND", cfg.QueueBackend},
 		{"YAKU_HLR_BACKEND", cfg.HLRBackend},
+		{"YAKU_CAMPAIGN_BACKEND", campaignBackend(cfg)},
 	}
 	var bad []string
 	for _, s := range stores {
@@ -53,6 +54,14 @@ func CheckOneSQL(cfg config.Config) error {
 		return fmt.Errorf("one SQL database per install: the config store is %s, but %s", want, strings.Join(bad, ", "))
 	}
 	return nil
+}
+
+// campaignBackend is the campaign store's database for CheckOneSQL: ""
+// when campaigns are off (no YAKU_CAMPAIGN_DSN), so a backend line with no
+// DSN is not a second database.
+func campaignBackend(cfg config.Config) config.Backend {
+	b, _ := cfg.CampaignStore()
+	return b
 }
 
 // QueuesOn says which DAL serves the queue family: Redis when the settings
@@ -69,7 +78,9 @@ func QueuesOn(cfg config.Config) config.Backend {
 	return SQL(cfg)
 }
 
-// OpenQueues opens the queue family on the DAL QueuesOn picks.
+// OpenQueues opens the queue family on the DAL QueuesOn picks. When the
+// install can reach both queue stores (VendorStoresOn) it is the pull
+// vendors' router in front of it; InstallQueues gives the store itself.
 func OpenQueues(cfg config.Config) (Queues, config.Backend, error) {
 	on := QueuesOn(cfg)
 	d, ok := Lookup(on)
@@ -82,6 +93,11 @@ func OpenQueues(cfg config.Config) (Queues, config.Backend, error) {
 	q, err := d.Queues(cfg)
 	if err != nil {
 		return nil, on, fmt.Errorf("dal: queues on %s: %w", on, err)
+	}
+	// Pull vendors (23 Nov 2026): when both queue stores can be reached, a
+	// pull vendor's queue may be in the other one (vendorstores.go).
+	if VendorStoresOn(cfg) {
+		return wrapVendorStores(cfg, q, on), on, nil
 	}
 	return q, on, nil
 }

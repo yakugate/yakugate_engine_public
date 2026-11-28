@@ -87,12 +87,17 @@ var Packages = map[string]Lane{
 	"internal/dedupe":             ClientEdge,
 	"internal/auth":               ClientEdge,
 	"internal/lockout":            ClientEdge,
+	"internal/blockhist":          ClientEdge, // the login block history (12 Nov 2026)
 	"internal/hlr":                ClientEdge,
 	"internal/senderid":           ClientEdge,
 	"internal/sendplan":           ClientEdge,
 	"internal/callbackmap":        ClientEdge, // (nearest) the DLR/MO side of dialect
 	"internal/webhookauth":        ClientEdge, // (nearest) inbound callback credentials, beside inboundauth
 	"internal/audit":              ClientEdge, // (nearest) http-server's admin endpoints
+	"internal/acceptwire":         ClientEdge, // what the accept pipeline needs, built once (19 Nov 2026)
+	"internal/process/bulkprep":   ClientEdge, // bulk campaigns: prepare (19 Nov 2026)
+	"internal/process/bulkrun":    ClientEdge, // bulk campaigns: send (19 Nov 2026)
+	"internal/pulldialect":        ClientEdge, // (nearest) the pull dialect, beside dialect and callbackmap (23 Nov 2026)
 
 	// vendor-edge: the vendor binds and calls, and the queues they read.
 	"internal/process/smppvendor": VendorEdge,
@@ -100,6 +105,7 @@ var Packages = map[string]Lane{
 	"internal/process/blackhole":  VendorEdge,
 	"internal/vendors/...":        VendorEdge,
 	"lib/smpp/...":                VendorEdge, // its own module
+	"internal/wire/wirekit":       VendorEdge, // hands the wire log the SMPP codec and HTTP masking
 	"internal/reroute":            VendorEdge,
 	"internal/vendorquality":      VendorEdge,
 	"internal/vendorhealth":       VendorEdge,
@@ -109,6 +115,7 @@ var Packages = map[string]Lane{
 	"internal/queuecheck":         VendorEdge,
 	"internal/queueflow":          VendorEdge,
 	"internal/ackkeep":            VendorEdge, // (nearest) vendor acks kept by both vendor roles
+	"internal/process/pullvendor": VendorEdge, // pull vendors (23 Nov 2026)
 
 	// receipts-records: receipts, MO, records and billing.
 	"internal/dlr":              ReceiptsRecords,
@@ -120,7 +127,6 @@ var Packages = map[string]Lane{
 	"internal/receiptpolicy":    ReceiptsRecords,
 	"internal/concat":           ReceiptsRecords,
 	"internal/billing":          ReceiptsRecords,
-	"internal/attemptcap":       ReceiptsRecords,
 	"internal/webhookalert":     ReceiptsRecords,
 	"internal/pushcall":         ReceiptsRecords,
 	"internal/pushpool":         ReceiptsRecords,
@@ -131,6 +137,7 @@ var Packages = map[string]Lane{
 	"internal/billingq":         ReceiptsRecords, // (nearest) the billing queue
 	"internal/billingstore/...": ReceiptsRecords, // (nearest) billing's hot-store types
 	"internal/handoff":          ReceiptsRecords, // (nearest) receipts and MO for another gateway
+	"internal/bulk":             ReceiptsRecords, // bulk campaigns' rules and money (19 Nov 2026)
 
 	// data: every DAL, the stores' openers and the migrations.
 	"internal/dal/...":            Data,
@@ -146,6 +153,8 @@ var Packages = map[string]Lane{
 	"internal/refdata":              ConfigOps,
 	"internal/monitor":              ConfigOps,
 	"internal/process/backup":       ConfigOps,
+	"internal/ftpstore":             ConfigOps, // the backup server (daily backup, restore)
+	"internal/restorereq":           ConfigOps, // the restore request rule (shared with the Admin API)
 	"internal/process/retention":    ConfigOps,
 	"internal/abuse":                ConfigOps,
 	"internal/abusecount":           ConfigOps,
@@ -178,8 +187,13 @@ var Packages = map[string]Lane{
 	"internal/tlsconf":          Shared,
 	"internal/mask":             Shared,
 	"internal/ratematch":        Shared,
+	"internal/wire":             Shared, // (nearest) the wire log, used by three lanes (12 Nov 2026)
+	"internal/doorlog":          Shared, // the doors' refused calls, used by three lanes (24 Nov 2026)
+	"internal/doorlog/...":      Shared, // (nearest) its test helper
+	"internal/throttlectl":      Shared, // a vendor's pace when it throttles us, used by three lanes (25 Nov 2026)
 	"internal/testenv":          Shared, // test settings: skip unless a local store is named
 	"internal/platform/version": Shared, // (nearest) the build stamp
+	"internal/brand":            Shared, // the product's name from settings (customer scope NF-09, 18 Nov 2026)
 	"internal/platform/outhttp": Shared, // (nearest) the outbound HTTP client
 	"internal/lanes/...":        Shared, // (nearest) this table
 }
@@ -222,13 +236,37 @@ var AllowedToday = []Crossing{
 	{"internal/process/smppserver", "internal/monitor", "reports its flows and states to monitor directly"},
 	{"internal/process/smppserver", "internal/refdata", "opens and syncs the reference cache (refdata.New, NewSyncer)"},
 	{"internal/process/smppserver", "internal/seclog", "writes security events (seclog)"},
+	// bulk campaigns (19 Nov 2026): the accept pipeline's wiring, built once
+	// for the doors and the campaign roles (a role may not import a role),
+	// and the two campaign roles, which run the accept path's stages.
+	{"internal/acceptwire", "internal/abusecount", "counts traffic for the abuse rules (abusecount)"},
+	{"internal/acceptwire", "internal/billing", "wires the acceptance reservers, rater and FX (billing)"},
+	{"internal/acceptwire", "internal/campaignwin", "the live campaign window (campaignwin)"},
+	{"internal/acceptwire", "internal/crypto", "encrypts and decrypts message bodies (crypto.FromEnv, Service)"},
+	{"internal/acceptwire", "internal/dal/redis", "opens Redis itself (dal/redis.Store), not through the dal interface"},
+	{"internal/acceptwire", "internal/dal/runtimequeue", "opens the runtime queue (runtimequeue.HandOver), not through the dal interface"},
+	{"internal/acceptwire", "internal/recordq", "queues its records for the db-worker (recordq.ForRole)"},
+	{"internal/acceptwire", "internal/refdata", "opens and syncs the reference cache (refdata.New, NewSyncer)"},
+	{"internal/acceptwire", "internal/vendorhealth", "reads vendor health for routing (vendorhealth.View)"},
+	{"internal/process/bulkprep", "internal/billing", "charges paid lookups and quotes prices (billing events, Quote)"},
+	{"internal/process/bulkprep", "internal/bulk", "the campaign rules and money (bulk)"},
+	{"internal/process/bulkprep", "internal/crypto", "opens and seals campaign text (crypto.Service)"},
+	{"internal/process/bulkprep", "internal/deployment", "which deployment owns the traffic (deployment.ID, Owner)"},
+	{"internal/process/bulkprep", "internal/refdata", "account lookups in the reference cache (refdata.Account)"},
+	{"internal/process/bulkrun", "internal/billing", "the bundle units a row uses (billing.BundleUse)"},
+	{"internal/process/bulkrun", "internal/bulk", "the campaign rules and money (bulk)"},
+	{"internal/process/bulkrun", "internal/crypto", "opens sealed campaign text (crypto.Service)"},
+	{"internal/process/bulkrun", "internal/deployment", "which deployment owns the traffic (deployment.ID, Owner)"},
+	{"internal/process/bulkrun", "internal/refdata", "account lookups in the reference cache (refdata.Account)"},
+	{"internal/process/bulkprep", "internal/monitor", "reports its work to monitor directly (monitor.Counter, status)"},
+	{"internal/process/bulkrun", "internal/monitor", "reports its work to monitor directly (monitor.Counter, status)"},
+	{"internal/process/httpserver", "internal/bulk", "holds and gives back a campaign's money (/admin/bulk/*)"},
+	{"internal/bulk", "internal/crypto", "tells sealed campaign cells (crypto.IsCiphertext)"},
 	// vendor-edge -> receipts-records (26)
-	{"internal/process/blackhole", "internal/attemptcap", "caps a message's attempts (attemptcap.Apply)"},
 	{"internal/process/blackhole", "internal/billing", "books money moments where it decides them (billing.Moments)"},
 	{"internal/process/blackhole", "internal/dlr", "pushes the simulated receipt (dlr.ClientPusher)"},
 	{"internal/process/blackhole", "internal/giveup", "refuses a message whose validity or tries ran out (giveup)"},
 	{"internal/process/blackhole", "internal/recordq", "queues its records for the db-worker (recordq.ForRole)"},
-	{"internal/process/httpvendor", "internal/attemptcap", "caps a message's attempts (attemptcap.Apply)"},
 	{"internal/process/httpvendor", "internal/billing", "books money moments where it decides them (billing.Moments)"},
 	{"internal/process/httpvendor", "internal/dlr", "reads and matches vendor receipts (dlr)"},
 	{"internal/process/httpvendor", "internal/giveup", "refuses a message whose validity or tries ran out (giveup)"},
@@ -236,7 +274,6 @@ var AllowedToday = []Crossing{
 	{"internal/process/httpvendor", "internal/receiptfacts", "records what a receipt said (receiptfacts)"},
 	{"internal/process/httpvendor", "internal/receiptpolicy", "decides a receipt outcome (receiptpolicy.Decide)"},
 	{"internal/process/httpvendor", "internal/recordq", "queues its records for the db-worker (recordq.ForRole)"},
-	{"internal/process/smppvendor", "internal/attemptcap", "caps a message's attempts (attemptcap.Apply)"},
 	{"internal/process/smppvendor", "internal/billing", "books money moments where it decides them (billing.Moments)"},
 	{"internal/process/smppvendor", "internal/concat", "assembles multi-part messages (concat.Buffer)"},
 	{"internal/process/smppvendor", "internal/dlr", "reads and matches vendor receipts (dlr)"},
@@ -429,6 +466,28 @@ var AllowedToday = []Crossing{
 	{"internal/process/httpvendor", "internal/dal/runtimequeue", "opens the runtime queue (runtimequeue.HandOver), not through the dal interface"},
 	{"internal/process/smppvendor", "internal/dal/redis", "opens Redis itself (dal/redis.Store), not through the dal interface"},
 	{"internal/process/smppvendor", "internal/dal/runtimequeue", "opens the runtime queue (runtimequeue.HandOver), not through the dal interface"},
+	// pull-vendor (23 Nov 2026): the same crossings as the other vendor roles,
+	// plus its own inbound door (the pull door) and the pull dialect.
+	{"internal/process/pullvendor", "internal/billing", "books money moments where it decides them (billing.Moments)"},
+	{"internal/process/pullvendor", "internal/dlr", "reads and matches vendor receipts (dlr)"},
+	{"internal/process/pullvendor", "internal/giveup", "refuses a message whose validity or tries ran out (giveup)"},
+	{"internal/process/pullvendor", "internal/handoff", "hands receipts and MO to the gateway that serves the client (handoff)"},
+	{"internal/process/pullvendor", "internal/receiptfacts", "records what a receipt said (receiptfacts)"},
+	{"internal/process/pullvendor", "internal/receiptpolicy", "decides a receipt outcome (receiptpolicy.Decide)"},
+	{"internal/process/pullvendor", "internal/recordq", "queues its records for the db-worker (recordq.ForRole)"},
+	{"internal/process/pullvendor", "internal/crypto", "encrypts and decrypts message bodies (crypto.FromEnv, Service)"},
+	{"internal/process/pullvendor", "internal/deployment", "which deployment owns the traffic (deployment.ID, Owner)"},
+	{"internal/process/pullvendor", "internal/monitor", "reports its flows and states to monitor directly"},
+	{"internal/process/pullvendor", "internal/provision", "reads pull settings (provision.CleanPullStore, CleanPullMax)"},
+	{"internal/process/pullvendor", "internal/seclog", "writes security events (seclog)"},
+	{"internal/process/pullvendor", "internal/auth", "auth.NewIPResolver for the caller's address"},
+	{"internal/process/pullvendor", "internal/inboundauth", "guards its pull door (inboundauth)"},
+	{"internal/process/pullvendor", "internal/lockout", "the lockout and spray guard on its pull door (lockout.New, NewSprayGuard)"},
+	{"internal/process/pullvendor", "internal/ratelimit", "uses the shared rate granter (ratelimit.NewShared)"},
+	{"internal/process/pullvendor", "internal/webhookauth", "splits the pull door's path (webhookauth.SplitPath)"},
+	{"internal/process/pullvendor", "internal/pulldialect", "reads and answers in the pull dialect (pulldialect)"},
+	{"internal/process/pullvendor", "internal/dal/redis", "opens Redis itself (dal/redis.Store), not through the dal interface"},
+	{"internal/process/pullvendor", "internal/dal/runtimequeue", "opens the runtime queue (runtimequeue.HandOver), not through the dal interface"},
 	// core -> config-ops (3)
 	{"internal/dal", "internal/crypto", "core carries crypto.TenantConfig for encrypted columns"},
 	{"internal/dal", "internal/kms", "core carries kms.Endpoint"},

@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,6 +31,12 @@ type RecordStoreOpts struct {
 	// Cleanup clears what the run wrote for its company, account and vendor
 	// (their day tables, their waiting and orphan rows).
 	Cleanup func(company, account, vendor int64)
+	// SubRows counts a message's sub_ rows in its company's day table (the
+	// suite has no read of them); nil skips the cases that need it.
+	SubRows func(company int64, msgID string) (int, error)
+	// ForgetTold removes a run's told_once rows (nil = they stay; they go
+	// with the sweep a day later).
+	ForgetTold func(msgIDs ...string)
 }
 
 // RunRecordStore is the record store's contract.
@@ -251,6 +259,100 @@ func RunRecordStore(t *testing.T, a, b dal.RecordStore, o RecordStoreOpts) {
 			if got := dal.AwaitDays(c.wait); got != c.want {
 				t.Errorf("AwaitDays(%s) = %d, want %d", c.wait, got, c.want)
 			}
+		}
+	})
+
+	// "Told once" without Redis (hot/0091, MIG-F7, 24 Nov 2026): the first
+	// claim of a message wins, from either process, and is read back.
+	t.Run("told once is claimed once", func(t *testing.T) {
+		ta, okA := a.(dal.ToldOnce)
+		tb, okB := b.(dal.ToldOnce)
+		if !okA || !okB {
+			t.Fatal("the record store keeps no told once (dal.ToldOnce): a gateway without Redis can never tell a receipt policy's answer")
+		}
+		m := msg(model.StatusSent, 0)
+		other := msg(model.StatusSent, 0)
+		if o.ForgetTold != nil {
+			t.Cleanup(func() { o.ForgetTold(m.ID, other.ID) })
+		}
+		if st, err := tb.ToldStatus(ctx, m.Ref()); err != nil || st != "" {
+			t.Fatalf("nothing told yet: %q %v", st, err)
+		}
+		// Eight claims at once, from both processes: exactly one wins.
+		var wins atomic.Int32
+		var wg sync.WaitGroup
+		errs := make(chan error, 8)
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				s := ta
+				if i%2 == 1 {
+					s = tb
+				}
+				mine, err := s.SetTold(ctx, m.Ref(), model.StatusFailed, "NO_DLR", "no_receipt")
+				if err != nil {
+					errs <- err
+					return
+				}
+				if mine {
+					wins.Add(1)
+				}
+			}(i)
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("a claim failed: %v", err)
+		}
+		if wins.Load() != 1 {
+			t.Fatalf("%d claims won, want exactly 1", wins.Load())
+		}
+		if st, err := ta.ToldStatus(ctx, m.Ref()); err != nil || st != "failed" {
+			t.Fatalf("read back: %q %v, want failed", st, err)
+		}
+		if mine, err := tb.SetTold(ctx, m.Ref(), model.StatusDelivered, "", "on_accepted"); err != nil || mine {
+			t.Fatalf("a later claim: mine=%v %v, want false", mine, err)
+		}
+		if st, _ := tb.ToldStatus(ctx, m.Ref()); st != "failed" {
+			t.Fatalf("a later claim changed what was told: %q", st)
+		}
+		if st, err := tb.ToldStatus(ctx, other.Ref()); err != nil || st != "" {
+			t.Fatalf("another message reads told: %q %v", st, err)
+		}
+	})
+
+	// Every send of a part is its own sub_ row (hot/0092, NEWC-F2, 24 Nov
+	// 2026): a part refused again at a new send time is a row; the same
+	// answer written again stays one.
+	t.Run("a part refused again is a row of its own, a repeated write is not", func(t *testing.T) {
+		if o.SubRows == nil {
+			t.Skip("the harness gives no read of sub_")
+		}
+		m := msg(model.StatusQueued, 0)
+		if err := a.WriteAccepted(ctx, []model.Message{m}); err != nil {
+			t.Fatal(err)
+		}
+		refusal := func(at time.Time) model.SubmitAnswer {
+			return model.SubmitAnswer{MsgID: m.ID, AccountID: account, CompanyID: company, Part: 2, Parts: 3, Attempt: 1,
+				VendorID: vendor, VendorProtocol: "smpp", HasStatus: true, CommandStatus: 0x58, Result: model.AnswerNotNow,
+				Code: "SMPP_58", SentAt: at, AnsweredAt: at.Add(20 * time.Millisecond)}
+		}
+		first, again := refusal(now.Add(-6*time.Second)), refusal(now.Add(-3*time.Second))
+		for i := 0; i < 2; i++ { // the first refusal written twice (a record task run again)
+			if err := a.WriteAnswers(ctx, []model.SubmitAnswer{first}); err != nil {
+				t.Fatalf("write %d: %v", i+1, err)
+			}
+		}
+		if err := b.WriteAnswers(ctx, []model.SubmitAnswer{first, again, again}); err != nil {
+			t.Fatal(err)
+		}
+		n, err := o.SubRows(company, m.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n != 2 {
+			t.Fatalf("%d sub_ row(s), want 2: the first refusal once (written three times), the refusal at the new send once (written twice)", n)
 		}
 	})
 

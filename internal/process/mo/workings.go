@@ -9,6 +9,7 @@ import (
 	"github.com/yakugate/yakugate/internal/dal"
 	"github.com/yakugate/yakugate/internal/deployment"
 	"github.com/yakugate/yakugate/internal/dialect"
+	"github.com/yakugate/yakugate/internal/doorlog"
 	"github.com/yakugate/yakugate/internal/reloadgate"
 	"github.com/yakugate/yakugate/internal/webhookalert"
 	"os"
@@ -17,8 +18,10 @@ import (
 	"github.com/yakugate/yakugate/internal/crypto"
 	"github.com/yakugate/yakugate/internal/inboundauth"
 	"github.com/yakugate/yakugate/internal/ratelimit"
+	"github.com/yakugate/yakugate/internal/wire"
 	"github.com/yakugate/yakugate/lib/encoding"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -112,8 +115,16 @@ func (p *Process) Run(ctx context.Context) error {
 	p.drain.Add(1)
 	go func() { defer p.drain.Done(); p.postClientMO(ctx) }() // mo_url delivery for unbound/HTTP clients
 	go p.sweepGiveUp(ctx)                                     // and the backstop for MO nobody is claiming
+	// A request the HTTP server refuses by itself (a space not encoded in
+	// the URL, no Host) is a door refusal too (24 Nov 2026): the listener
+	// keeps it (doorlog.Wrap).
+	ln, err := net.Listen("tcp", p.addr)
+	if err != nil {
+		return fmt.Errorf("mo listen on %s: %w", p.addr, err)
+	}
+	ln = doorlog.Wrap(ln, dal.DoorMO, deployment.ID(), func(_, code string) { p.hooks.Refused(unknownVendor, code) })
 	p.log.Printf("MO webhook listening on %s", p.addr)
-	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
+	if err := srv.Serve(ln); err != http.ErrServerClosed {
 		return err
 	}
 	return ctx.Err()
@@ -129,6 +140,7 @@ func (p *Process) Step(ctx context.Context) error { return nil }
 func (p *Process) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	cid, urlToken := webhookauth.SplitPath(strings.TrimPrefix(r.URL.Path, "/mo/"))
 	if cid == "" {
+		p.doorRefused(r, peekBody(r), 0, "", http.StatusNotFound, dal.DoorUnknownPath, "the path names no vendor", nil, "")
 		http.Error(w, "missing vendor", http.StatusNotFound)
 		return
 	}
@@ -156,11 +168,92 @@ func (p *Process) handleDoorPath(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !p.doors.Loaded() {
+		p.doorRefused(r, nil, 0, "", http.StatusServiceUnavailable, dal.DoorNotLoaded, "inbound endpoints not loaded yet", nil, "")
 		http.Error(w, "inbound endpoints not loaded yet", http.StatusServiceUnavailable)
 		return
 	}
 	p.hooks.Note(unknownVendor, "unknown_path")
+	p.doorRefused(r, peekBody(r), 0, "", http.StatusNotFound, dal.DoorUnknownPath, "no MO door or MO dialect answers this path", nil, "")
 	http.NotFound(w, r)
+}
+
+// secretsOf are the credential names of every door at a dialect URL: a
+// call refused there is masked by all of them.
+func secretsOf(doors []inboundauth.Endpoint) []string {
+	var out []string
+	for _, d := range doors {
+		out = append(out, d.SecretNames()...)
+	}
+	return out
+}
+
+// doorRefused keeps a call this door refused or could not read (24 Nov 2026):
+// a door_rejects row (internal/doorlog; folded in a flood, the request
+// masked). The vendor's answer is unchanged.
+func (p *Process) doorRefused(r *http.Request, body []byte, vendorID int64, cid string, status int, code, reason string,
+	secrets []string, pathToken string) {
+	ip := ""
+	if p.guard != nil {
+		ip = p.guard.ClientIP(r)
+	}
+	doorlog.Refused(doorlog.Call{Door: dal.DoorMO, VendorID: vendorID, VendorCID: cid, Status: status, Code: code,
+		Reason: reason, IP: ip, Request: r, Body: body, Deployment: deployment.ID(),
+		Secrets: append(secrets, inboundauth.DefaultTokenHeader), PathToken: pathToken})
+}
+
+// peekBody reads the body of a call refused before it was read (an unknown
+// path), at most what a refusal's row keeps.
+func peekBody(r *http.Request) []byte {
+	if r.Body == nil {
+		return nil
+	}
+	b, _ := io.ReadAll(io.LimitReader(r.Body, doorlog.BodyMax+1))
+	return b
+}
+
+// unreadableRec is the answer writer of a call the door has let in: it keeps
+// the status the answer gave and why a message of it could not be read.
+type unreadableRec struct {
+	http.ResponseWriter
+	status int
+	why    string
+}
+
+func (u *unreadableRec) WriteHeader(code int) {
+	u.status = code
+	u.ResponseWriter.WriteHeader(code)
+}
+
+// Unwrap lets http.ResponseController reach the writer beneath.
+func (u *unreadableRec) Unwrap() http.ResponseWriter { return u.ResponseWriter }
+
+// markUnreadable says on the answer writer, when it is the door's, why the
+// call (or a message of it) could not be read; the first reason is kept.
+func markUnreadable(w http.ResponseWriter, why string) {
+	for w != nil {
+		if u, ok := w.(*unreadableRec); ok {
+			if u.why == "" {
+				u.why = why
+			}
+			return
+		}
+		un, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return
+		}
+		w = un.Unwrap()
+	}
+}
+
+// unreadableOf counts the items of a call that name no sender or receiver.
+func unreadableOf(items []callbackmap.Item) int {
+	n := 0
+	for _, it := range items {
+		if it.Values["from"] == "" || it.Values["to"] == "" {
+			n++
+		}
+	}
+	return n
 }
 
 // serveDialect takes an MO callback to an MO dialect's own URL (27 Oct,
@@ -175,7 +268,8 @@ func (p *Process) serveDialect(w http.ResponseWriter, r *http.Request, doors []i
 	if !res.OK {
 		p.log.Printf("REFUSED MO at the dialect URL %s from %s: %s", doors[0].DialectURL, r.RemoteAddr, res.Reason)
 		// ONE bucket: no door was named.
-		p.hooks.Note(unknownVendor, "refused")
+		p.hooks.Refused(unknownVendor, res.Code)
+		p.doorRefused(r, body, 0, "", res.Status, res.Code, "at the dialect URL "+doors[0].DialectURL+": "+res.Reason, secretsOf(doors), urlToken)
 		if res.RetryAfter > 0 {
 			w.Header().Set("Retry-After", strconv.Itoa(res.RetryAfter))
 		}
@@ -202,7 +296,7 @@ func (p *Process) serveDoor(w http.ResponseWriter, r *http.Request, cid, urlToke
 		p.serveFound(w, r, cid, door, body, urlToken)
 		return
 	}
-	res := inboundauth.Result{Status: http.StatusServiceUnavailable, Reason: "inbound endpoints not loaded yet"}
+	res := inboundauth.Result{Status: http.StatusServiceUnavailable, Reason: "inbound endpoints not loaded yet", Code: dal.DoorNotLoaded}
 	if p.doors.Loaded() {
 		// No such vendor. Answered with the SAME 403 a wrong secret gets, so
 		// a caller cannot map our vendors by watching the status code — the
@@ -213,12 +307,13 @@ func (p *Process) serveDoor(w http.ResponseWriter, r *http.Request, cid, urlToke
 		// the MO matrix pins.) Not read yet (the 503 above): refuse rather
 		// than let a callback through unauthenticated, and say so plainly
 		// for the operator.
-		res = inboundauth.Result{Status: http.StatusForbidden, Reason: "unknown vendor"}
+		res = inboundauth.Result{Status: http.StatusForbidden, Reason: "no vendor " + cid + " with an MO door", Code: dal.DoorUnknownVendor}
 	}
 	p.log.Printf("REFUSED MO for vendor %s from %s: %s", cid, r.RemoteAddr, res.Reason)
 	// An unknown cid goes in ONE bucket: the path is caller-controlled, and a
 	// per-cid entry would let anyone grow this map without limit.
 	p.hooks.Note(unknownVendor, "unknown_vendor")
+	p.doorRefused(r, body, 0, cid, res.Status, res.Code, res.Reason, nil, urlToken)
 	http.Error(w, http.StatusText(res.Status), res.Status)
 }
 
@@ -228,13 +323,37 @@ func (p *Process) serveDoor(w http.ResponseWriter, r *http.Request, cid, urlToke
 func (p *Process) serveFound(w http.ResponseWriter, r *http.Request, cid string, door inboundauth.Endpoint, body []byte, urlToken string) {
 	if res := p.guard.Check(r, body, door, urlToken); !res.OK {
 		p.log.Printf("REFUSED MO for vendor %s from %s: %s", cid, r.RemoteAddr, res.Reason)
-		p.hooks.Note(cid, "refused")
+		p.hooks.Refused(cid, res.Code)
+		p.doorRefused(r, body, door.VendorID, cid, res.Status, res.Code, res.Reason, door.SecretNames(), urlToken)
 		if res.RetryAfter > 0 {
 			w.Header().Set("Retry-After", strconv.Itoa(res.RetryAfter))
 		}
 		http.Error(w, http.StatusText(res.Status), res.Status)
 		return
 	}
+	// The wire log (12 Nov 2026): the vendor's call and our answer, kept
+	// under the MO it becomes, when the vendor keeps one.
+	if wire.Vendor(door.VendorID) {
+		token := wire.NewToken()
+		tw := wire.NewTapWriter(w)
+		w = tw
+		r = r.WithContext(wire.WithToken(r.Context(), token))
+		start := time.Now()
+		defer func() {
+			wire.Hold(token, wire.HTTPIn(dal.WireRow{VendorID: door.VendorID, Kind: dal.WireMO, Side: dal.WireVendor, Way: dal.WireIn, At: start},
+				r, body, tw.Status, tw.Header(), tw.Body.B, time.Since(start)))
+		}()
+	}
+	// A call that could not be read is a door refusal too (24 Nov 2026):
+	// kept with the status the door's answer gave, once the answer is
+	// written.
+	ur := &unreadableRec{ResponseWriter: w, status: http.StatusOK}
+	w = ur
+	defer func() {
+		if ur.why != "" {
+			p.doorRefused(r, body, door.VendorID, cid, ur.status, dal.DoorUnreadable, ur.why, door.SecretNames(), urlToken)
+		}
+	}()
 	// The door's own answer, when it has one (config/0125); nil answers as
 	// always — 200 when kept, 503 when it must be resent.
 	reply := door.Reply
@@ -248,12 +367,13 @@ func (p *Process) serveFound(w http.ResponseWriter, r *http.Request, cid string,
 	text := firstNonEmpty(fields, "text", "message", "content", "body")
 	if src == "" || dst == "" {
 		p.hooks.Note(cid, "unreadable")
+		markUnreadable(w, "no sender or receiver under the default names (from/source/msisdn/sender, to/destination/shortcode/receiver)")
 		// Nothing usable to route: answered as taken unless the dialect has
 		// a rule for an unreadable call.
 		reply.Write(w, callbackmap.Outcome{Reason: callbackmap.ReasonUnreadable})
 		return
 	}
-	monitor.Flow.NoteMO(1)
+	monitor.Flow.NoteMO(int64(moTextPackets(text))) // packets, not messages (11 Nov 2026)
 	// The door knows its vendor (loaded with the doors). It was looked up in
 	// MySQL on every call, and with MySQL away the lookup gave 0: an MO for a
 	// rule pinned to the vendor matched nothing, its orphan could not be
@@ -279,7 +399,8 @@ func (p *Process) serveFound(w http.ResponseWriter, r *http.Request, cid string,
 		enc = "gsm7"
 	}
 	id, staged, err := p.svc.Ingest(r.Context(), mosvc.Inbound{
-		VendorID: vid, Source: src, Dest: dst, Text: text, Encoding: enc, Transport: model.TransportHTTP})
+		VendorID: vid, Source: src, Dest: dst, Text: text, Encoding: enc, Transport: model.TransportHTTP,
+		WireTokens: wire.Tokens(r.Context())})
 	if err != nil {
 		p.hooks.Note(cid, "error")
 		p.log.Printf("mo ingest vendor=%s: %v", cid, err)
@@ -318,6 +439,9 @@ func (p *Process) ingestMapped(w http.ResponseWriter, r *http.Request, cid strin
 		p.hooks.Note(cid, "unreadable")
 		if err != nil {
 			p.log.Printf("mo vendor=%s: %v", cid, err)
+			markUnreadable(w, "the door's dialect could not read it: "+err.Error())
+		} else {
+			markUnreadable(w, "the door's dialect read no message from it")
 		}
 		door.Reply.Write(w, callbackmap.Outcome{Reason: callbackmap.ReasonUnreadable})
 		return
@@ -339,19 +463,28 @@ func (p *Process) ingestMapped(w http.ResponseWriter, r *http.Request, cid strin
 		src, dst, text := it.Values["from"], it.Values["to"], it.Values["text"]
 		if src == "" || dst == "" {
 			p.hooks.Note(cid, "unreadable")
+			markUnreadable(w, fmt.Sprintf("%d of %d messages had no sender or receiver after the door's dialect", unreadableOf(items), len(items)))
 			continue
 		}
 		readable++
-		monitor.Flow.NoteMO(1)
+		monitor.Flow.NoteMO(int64(moTextPackets(text))) // packets, not messages (11 Nov 2026)
 		enc, _, err := encoding.Plan(text, "")
 		if err != nil || enc == "" {
 			enc = "gsm7"
 		}
-		in := mosvc.Inbound{VendorID: vid, Source: src, Dest: dst, Text: text, Encoding: enc, Transport: model.TransportHTTP}
+		in := mosvc.Inbound{VendorID: vid, Source: src, Dest: dst, Text: text, Encoding: enc, Transport: model.TransportHTTP,
+			WireTokens: wire.Tokens(r.Context())}
 		// The network the handset is on, when the vendor says: "41001" is
-		// MCC 410 + MNC 01, and routes can then match on it.
-		if op := strings.TrimSpace(it.Values["operator"]); len(op) >= 5 && len(op) <= 6 {
-			in.MCC, in.MNC = op[:3], op[3:]
+		// MCC 410 + MNC 01, and routes can then match on it. Only 5-6 digits
+		// (17 Nov 2026): a vendor's own name for its smsc ("mobilink_tw3",
+		// "ufone") is not split into a made-up MCC and MNC — the door's
+		// dialect maps it (a value map entry or a regex pattern).
+		if op := strings.TrimSpace(it.Values["operator"]); op != "" {
+			if mcc, mnc, ok := mccMncOf(op); ok {
+				in.MCC, in.MNC = mcc, mnc
+			} else if _, seen := p.badOperator.LoadOrStore(cid, true); !seen {
+				p.log.Printf("mo vendor=%s: operator %q is not an MCC+MNC — add a map entry or a pattern on the door's dialect (the network is left out; said once per door)", cid, op)
+			}
 		}
 		id, staged, err := p.svc.Ingest(r.Context(), in)
 		vendorRef := it.Values["message_id"]
@@ -483,8 +616,17 @@ func (p *Process) postClientMO(ctx context.Context) {
 			key := ratelimit.MOKey(acct, deployment.ID())
 			tgt := (*targets.Load())[acct]
 			limit := tgt.moThroughput
+			// Units are packets (Saleem, 11 Nov 2026): a 3-part MO costs 3.
+			// Asked for one a message, settled after the claim; what an
+			// earlier claim owes is paid first.
 			if p.grant != nil && limit > 0 {
-				n = p.grant.Grant(key, limit, n)
+				want := n
+				got := p.moOwed.Pay(key, p.grant.Grant(key, limit, want+p.moOwed.Of(key)))
+				if got > want {
+					p.grant.Return(key, got-want)
+					got = want
+				}
+				n = got
 				if n == 0 {
 					if p.rateHeld.Note(acct) {
 						p.log.Info(logging.SystemScope, "mo_rate_held", "held by its MO rate on this gateway: waits in its queue for the next second",
@@ -499,7 +641,15 @@ func (p *Process) postClientMO(ctx context.Context) {
 				p.log.Printf("claim mo acct=%d: %v", acct, err)
 			}
 			if p.grant != nil && limit > 0 {
-				p.grant.Return(key, n-len(jobs))
+				used := 0
+				for _, m := range jobs {
+					used += ratelimit.Packets(m.Segments, 0)
+				}
+				if used > n {
+					p.moOwed.Add(key, used-n) // a long MO is never held back halfway
+				} else {
+					p.grant.Return(key, n-used)
+				}
 			}
 			return jobs, err
 		},
@@ -572,7 +722,7 @@ func (p *Process) pushMO(ctx context.Context, client *http.Client, tgt moTarget,
 	// Past the account's limit already (its bind used the tries, or the
 	// limit was lowered): given up without one more try (config/0173).
 	if tgt.maxAttempts > 0 && m.Attempts > tgt.maxAttempts {
-		p.retryOrGiveUp(ctx, m, tgt, "no tries left", false)
+		p.retryOrGiveUp(ctx, m, tgt, "no tries left", 0, false)
 		return
 	}
 	// An encrypted company's MO is staged encrypted and opened only for the
@@ -603,7 +753,7 @@ func (p *Process) pushMO(ctx context.Context, client *http.Client, tgt moTarget,
 		// P6-B1: back off by the policy, then abandon. Previously a
 		// failed delivery simply waited for the 60s lease to lapse and
 		// tried again, for ever.
-		p.retryOrGiveUp(ctx, m, tgt, failure, final)
+		p.retryOrGiveUp(ctx, m, tgt, failure, try.HTTPStatus, final)
 		return
 	}
 	// It answered: the endpoint is not failing, whatever it was doing before.
@@ -684,6 +834,14 @@ func (p *Process) deliver(ctx context.Context, client *http.Client, tgt moTarget
 	code, call, err := tgt.ep.SendCaptured(tgt.ep.Client(client), req)
 	// The call as it went, request and answer, on its try (D-140).
 	pushcall.Fill(&try, call, p.callMode)
+	// The wire log (12 Nov 2026): the same call, under the MO, when the
+	// account keeps one (sealed for an encrypted company: its text is in it).
+	if wire.Account(m.AccountID) {
+		wire.Note(wire.FromCall(dal.WireRow{MsgID: m.ID, CompanyID: m.CompanyID, AccountID: m.AccountID,
+			Kind: dal.WireMO, Side: dal.WireClient, Way: dal.WireOut, Privacy: dal.PrivacyOf(m)}, call.Method, call.URL,
+			call.ReqHeaders, call.ReqBody, call.ReqCut, call.Status, call.RespHeaders, call.RespBody, call.RespCut,
+			call.SentAt, call.Took))
+	}
 	if capturing {
 		f := logging.Fields{"messageId": m.ID, "url": moURL}
 		msg := "client accepted"
@@ -706,12 +864,14 @@ func (p *Process) deliver(ctx context.Context, client *http.Client, tgt moTarget
 // retryOrGiveUp applies the endpoint's retry policy to one failed MO delivery:
 // delay the next attempt, or abandon the message and record the failing
 // endpoint for the Admin API to tell the company about (the engine has no
-// mailer, and the Admin API may not read the queue store).
-func (p *Process) retryOrGiveUp(ctx context.Context, m model.Message, tgt moTarget, failure string, final bool) {
+// mailer, and the Admin API may not read the queue store). answered is the
+// HTTP status the webhook gave on this try (0 = no answer): a give-up after
+// an answer is WEBHOOK_REFUSED, after none WEBHOOK_UNREACHABLE.
+func (p *Process) retryOrGiveUp(ctx context.Context, m model.Message, tgt moTarget, failure string, answered int, final bool) {
 	// The webhook's own tries, not the bind's (webhookTries).
 	tries := webhookTries(m.Attempts, tgt.minAttempts)
 	up, why := tgt.policy.GiveUp(tries, m.CreatedAt, time.Now())
-	code := "WEBHOOK_UNREACHABLE"
+	code := pushcall.GiveUpCode(answered)
 	if final {
 		up, why = true, "the endpoint's answer is final (not one of its retry codes)"
 	}
@@ -966,4 +1126,28 @@ func (p *Process) moText(ctx context.Context, body string) (string, error) {
 		return "", errors.New("the message is encrypted and this process has no encryption")
 	}
 	return p.cry.Decrypt(ctx, body)
+}
+
+// moTextPackets is how many SMS parts an MO's text fills: what a vendor
+// that posts the whole text would have sent as packets (Saleem, 11 Nov 2026:
+// counting in packets everywhere). At least one.
+func moTextPackets(text string) int {
+	if _, segs, err := encoding.Plan(text, ""); err == nil && segs > 1 {
+		return segs
+	}
+	return 1
+}
+
+// mccMncOf reads "41001" / "410010" as MCC 410 + MNC 01 / 010: five or six
+// digits, nothing else (17 Nov 2026).
+func mccMncOf(op string) (string, string, bool) {
+	if len(op) < 5 || len(op) > 6 {
+		return "", "", false
+	}
+	for i := 0; i < len(op); i++ {
+		if op[i] < '0' || op[i] > '9' {
+			return "", "", false
+		}
+	}
+	return op[:3], op[3:], true
 }

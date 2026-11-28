@@ -123,7 +123,7 @@ func (p *Process) reconcile(ctx context.Context, wg *sync.WaitGroup) {
 				continue
 			}
 			if changed {
-				p.log.ForVendor(v.cid).Infof("bind_restart", "session %d connection settings changed; restarting bind", i)
+				p.log.ForVendor(v.cid).Infof("bind_restart", "session %d connection settings changed or a restart was asked for (rebind_at %q); restarting bind", i, v.rebindAt)
 				p.stopSession(key)
 			}
 			cctx, cancel := context.WithCancel(ctx)

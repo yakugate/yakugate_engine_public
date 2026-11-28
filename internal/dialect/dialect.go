@@ -125,6 +125,11 @@ type Field struct {
 	Source  string            `json:"source"`
 	Default string            `json:"default,omitempty"`
 	Map     map[string]string `json:"map,omitempty"`
+	// Patterns translate the values Map does not list (request fields only;
+	// patterns.go): RE2 rules tried in order, the first match wins.
+	Patterns Patterns `json:"patterns,omitempty"`
+	// compiled is Patterns ready to run (CompilePatterns, at load).
+	compiled []compiledPattern
 	// SentIn says WHERE this field travels, which is as much a part of a
 	// client's shape as what it is called (PO 2026-09-16). On a REQUEST:
 	// "header", "query" or "body"; empty searches all three, body first, so
@@ -409,12 +414,32 @@ func (c *Config) Validate() error {
 	if total > maxMappings {
 		return fmt.Errorf("dialect: %d field mappings exceed the %d cap", total, maxMappings)
 	}
-	for _, f := range c.Request {
+	for i := range c.Request {
+		f := &c.Request[i]
 		if err := checkDepth("request source", f.Source); err != nil {
 			return err
 		}
 		if len(f.Else) > 0 || f.When != "" {
 			return fmt.Errorf("dialect: request alias %q: else and when belong to a reply field", f.Alias)
+		}
+		// Regex value patterns (17 Nov 2026), compiled once here.
+		if err := f.CompilePatterns(nil); err != nil {
+			return fmt.Errorf("dialect: %w", err)
+		}
+	}
+	// A reply's values are ours, a fixed set: an exact map says it all.
+	for _, list := range [][]Field{c.Response.Fields, c.Response.Success} {
+		for _, f := range list {
+			if len(f.Patterns) > 0 {
+				return fmt.Errorf("dialect: reply field %q: patterns are for a request field (a reply's values are ours; use its value map)", f.Alias)
+			}
+		}
+	}
+	for code, rule := range c.Response.Errors {
+		for _, f := range rule.Fields {
+			if len(f.Patterns) > 0 {
+				return fmt.Errorf("dialect: error %q field %q: patterns are for a request field", code, f.Alias)
+			}
 		}
 	}
 	if err := checkFieldDepths(c.Response.Fields); err != nil {
@@ -726,8 +751,10 @@ func MapRequestFrom(in map[string]any, c *Config, look Elsewhere) map[string]any
 			}
 			v = f.Default
 		}
-		if len(f.Map) > 0 {
-			if mapped, ok := f.Map[toString(v)]; ok {
+		// The exact map, then the regex patterns (17 Nov 2026). A value
+		// nothing translates keeps its own type.
+		if f.HasValueRules() {
+			if mapped, how := f.MapValue(toString(v)); how != "none" {
 				v = mapped
 			}
 		}

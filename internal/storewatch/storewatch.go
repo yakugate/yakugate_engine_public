@@ -326,6 +326,9 @@ func mysqlTargets(cfg config.Config) []*mysqlTarget {
 	if b, d := cfg.HLRStore(); sqlKind(b) != "" && b != "" && d != "" && strings.TrimSpace(d) != strings.TrimSpace(cfg.QueueDSN) {
 		uses = append(uses, use{"hlr", d, b})
 	}
+	if b, d := cfg.CampaignStore(); b != "" {
+		uses = append(uses, use{"campaign", d, b})
+	}
 	// The read DSN beside each store (YAKU_<STORE>_READ_DSN, one per store,
 	// 2026-10-13): watched as a server of its own, by its own
 	// address — it is the one the reads go to, and the one that can fall
@@ -336,7 +339,8 @@ func mysqlTargets(cfg config.Config) []*mysqlTarget {
 		kindOf[u.use] = u.kind
 	}
 	for _, rd := range []use{{"config (read)", cfg.ConfigReadDSN, kindOf["config"]}, {"queue (read)", cfg.QueueReadDSN, kindOf["queue"]},
-		{"hot (read)", cfg.HotReadDSN, kindOf["hot"]}, {"hlr (read)", cfg.HLRReadDSN, kindOf["hlr"]}} {
+		{"hot (read)", cfg.HotReadDSN, kindOf["hot"]}, {"hlr (read)", cfg.HLRReadDSN, kindOf["hlr"]},
+		{"campaign (read)", cfg.CampaignReadDSN, kindOf["campaign"]}} {
 		if strings.TrimSpace(rd.dsn) != "" && rd.kind != "" {
 			uses = append(uses, rd)
 		}
@@ -899,7 +903,10 @@ func RulesFromEnv() Rules {
 		}
 	}
 	read("YAKU_MONITOR_STORE_PING_MS", &r.PingMS)
+	// The connections limit is the SQL database's, MySQL or SQL Server:
+	// YAKU_MONITOR_SQL_CONN_PCT (13 Nov 2026), else its old name.
 	read("YAKU_MONITOR_MYSQL_CONN_PCT", &r.MySQLConnPct)
+	read("YAKU_MONITOR_SQL_CONN_PCT", &r.MySQLConnPct)
 	read("YAKU_MONITOR_REDIS_MEM_PCT", &r.RedisMemPct)
 	read("YAKU_MONITOR_REPLICA_LAG_SEC", &r.ReplicaLagSec)
 	return r

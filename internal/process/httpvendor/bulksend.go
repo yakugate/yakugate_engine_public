@@ -141,7 +141,7 @@ func (p *Process) deliverChunk(ctx context.Context, v vendorAdapter, chunk []mod
 	// a bulk vendor reported `vendors: []` while it delivered 44,936 messages
 	// in the 2026-09-10 load run — the same omission the P13 capture comment
 	// above describes, made a second time.
-	n := int64(len(chunk))
+	n := int64(packetsOf(chunk)) // packets, not messages (11 Nov 2026)
 	p.stats.noteSubmit(v.cid, v.ad.SubmitURL(), chunk[0].Encoding, n)
 	startedAt := time.Now()
 	// The call as it went is kept with each message's answer (hot/0077).
@@ -150,6 +150,7 @@ func (p *Process) deliverChunk(ctx context.Context, v vendorAdapter, chunk []mod
 	answeredAt := time.Now()
 	took := answeredAt.Sub(startedAt).Milliseconds()
 	sent := p.sendFactsOf(ctx, calls, chunk, startedAt, answeredAt)
+	p.wireCall(v, calls, chunk) // the wire log (12 Nov 2026)
 	answers := httpAnswers(v, chunk, ids, sendErr, sent)
 	p.noteHealth(v, sendErr)
 	if sendErr != nil {
@@ -187,6 +188,16 @@ func (p *Process) deliverChunk(ctx context.Context, v vendorAdapter, chunk []mod
 	// The vendor has answered: from here a record that cannot be written is
 	// tried again until this time, never left to the lease at once.
 	recordUntil := time.Now().Add(recordRetryFor)
+	if sendErr != nil {
+		// The vendor's own Status Codes first (14 Nov 2026, codeactions.go).
+		var done bool
+		if sendErr, done = p.byCode(ctx, v, chunk, sendErr, func() []model.SubmitAnswer { return answers }); done {
+			return
+		}
+		if sendErr == nil || isRuledRefusal(sendErr) { // accepted or refused by the row: its answers say so
+			answers = httpAnswers(v, chunk, ids, sendErr, sent)
+		}
+	}
 	if sendErr != nil {
 		if errors.Is(sendErr, httpadapter.ErrPermanent) {
 			p.log.ForVendor(v.cid).Errorf("send", "bulk send (%d msgs): %v (permanent — failing chunk)", len(chunk), sendErr)

@@ -32,7 +32,9 @@ func (s *schema) ApplyMigration(ctx context.Context, version, body string, appli
 		if len(stmts) > 1 && applied[marker] {
 			continue
 		}
-		if _, err := db.ExecContext(ctx, stmt); err != nil {
+		// A table held by another session: tried again, with a log line,
+		// and never left waiting on the server (MIG-F2, schema_lockwait.go).
+		if err := execWaiting(ctx, db, fmt.Sprintf("migration %s statement %d", version, i+1), stmt, log); err != nil {
 			// GW-08/GW-09 (2026-08-27): an ALTER against a table that does
 			// not exist on THIS deployment — seed-created clones
 			// (queue_testvendor) or another machine's daily partitions

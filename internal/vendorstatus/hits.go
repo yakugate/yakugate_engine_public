@@ -23,6 +23,7 @@ import (
 type hitKey struct {
 	vendor              int64
 	scope, code, action string
+	muted               bool // the row's mute_alert: counted, but no event
 }
 
 type hitWindow struct {
@@ -48,8 +49,8 @@ func (w *hitWindow) total(now int64) (n int64) {
 }
 
 // note counts one match of a rule.
-func (c *Cache) note(vendorID int64, scope, code, action string, at time.Time) {
-	k := hitKey{vendor: vendorID, scope: scope, code: canonical(code), action: action}
+func (c *Cache) note(vendorID int64, scope, code, action string, muted bool, at time.Time) {
+	k := hitKey{vendor: vendorID, scope: scope, code: canonical(code), action: action, muted: muted}
 	c.hitMu.Lock()
 	if c.hits == nil {
 		c.hits = map[hitKey]*hitWindow{}
@@ -71,6 +72,7 @@ type Hit struct {
 	Code     string
 	Action   string
 	Count    int64 // matches in the last 60 seconds
+	Muted    bool  // its row raises no vendor_code event (config/0207)
 }
 
 // Hits lists the rules that matched in the last minute, busiest first.
@@ -89,7 +91,7 @@ func (c *Cache) Hits(now time.Time) []Hit {
 			delete(c.hits, k)
 			continue
 		}
-		out = append(out, Hit{VendorID: k.vendor, Vendor: names[k.vendor], Scope: k.scope, Code: k.code, Action: k.action, Count: n})
+		out = append(out, Hit{VendorID: k.vendor, Vendor: names[k.vendor], Scope: k.scope, Code: k.code, Action: k.action, Count: n, Muted: k.muted})
 	}
 	c.hitMu.Unlock()
 	sort.Slice(out, func(i, j int) bool {
@@ -117,6 +119,11 @@ func (c *Cache) Section() []map[string]any {
 			"vendor_id": h.VendorID, "cid": h.Vendor, "scope": h.Scope, "code": h.Code,
 			"action": h.Action, "hits_60s": h.Count,
 		})
+		if h.Muted {
+			// Monitoring lists it, and raises no vendor_code event for it
+			// (monitor/queues.go, 26 Nov 2026).
+			out[len(out)-1]["muted"] = true
+		}
 	}
 	return out
 }

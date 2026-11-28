@@ -349,6 +349,9 @@ func (p *Process) setPrice(ctx context.Context, sc *bufio.Scanner, cardID int64,
 		p.errf("  There is no choice %d.\n", n)
 		return
 	}
+	// No short code here (Saleem, 19 Nov 2026): a price for one short code
+	// is a card of its own on the account (Accounts → an account → Short
+	// codes) or on a rule.
 
 	p.printf("\n  The price is per message part, in %s. A long message is several parts\n", currency)
 	p.printf("  and is charged for each of them. Free traffic is 0.00, not 0 — on every\n")
@@ -497,7 +500,20 @@ func (p *Process) assignCard(ctx context.Context, sc *bufio.Scanner, r provision
 		}
 	}
 
-	if err := p.store.AssignRateCard(ctx, what, id, r.ID, r.Type); err != nil {
+	// A sell card for MT or MO may go in the account's Promotional slot
+	// (config/0186): it then prices the account's Promotional messages.
+	promo := false
+	if what == "account" && (strings.EqualFold(r.Type, "MT") || strings.EqualFold(r.Type, "MO")) {
+		slot, ok := p.choose(sc, "Which messages of the account does it price?", "1", []opt{
+			item("1", "Transactional messages (and every message, unless a Promotional card is set)"),
+			item("2", "Promotional messages — none set means they are sent and not charged"),
+		})
+		if !ok || slot == "0" {
+			return
+		}
+		promo = slot == "2"
+	}
+	if err := p.store.AssignRateCard(ctx, what, id, r.ID, r.Type, promo); err != nil {
 		p.refusal(err)
 		return
 	}

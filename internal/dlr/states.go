@@ -234,6 +234,12 @@ func LevelChoices() []string {
 // still gated by the client's registered_delivery at the call site.
 func SuppressOwnSubmit(levels string) bool { return levels == LevelsFinalsOnly || levels == LevelsNone }
 
+// CampaignSilent says a message is a bulk campaign's whose account pushes
+// no campaign receipts (push_receipts off: queued with NoReceipt): no
+// notice of any kind goes to the client, the account's progress receipt
+// included (review, 19 Nov 2026). Live traffic's NoReceipt keeps its rules.
+func CampaignSilent(m model.Message) bool { return m.BulkID != 0 && m.NoReceipt }
+
 // SubmitNotice decides the notice a client gets when the vendor takes its
 // message (2026-09-29): the account's progress rule if it has one (ACCEPTD or
 // ENROUTE, sent to every client — the operator asked for it), else the

@@ -9,6 +9,7 @@ package smppserver
 import (
 	"context"
 	"errors"
+	"github.com/yakugate/yakugate/internal/acceptwire"
 	"os"
 	"strconv"
 	"sync"
@@ -45,6 +46,7 @@ import (
 	"github.com/yakugate/yakugate/internal/seclog"
 	"github.com/yakugate/yakugate/internal/vendorhealth"
 	"github.com/yakugate/yakugate/internal/vendorquality"
+	"github.com/yakugate/yakugate/internal/wire"
 )
 
 // boundQueue is what smpp-server needs to drain client_dlr + mo_queue to its
@@ -78,6 +80,12 @@ type Process struct {
 	gateway string
 	// moHeld, dlrHeld count the checks an account's rate gave 0 (rate_held).
 	moHeld, dlrHeld ratelimit.Holds
+	// moOwed is the MO packets a claim took past its grant (a long MO is
+	// claimed whole), paid out of the next (claimMOPaced; 11 Nov 2026).
+	moOwed ratelimit.Owed
+	// wireIsPart marks the wire log's held submits that are parts of a long
+	// message (wirelog.go), until their answer.
+	wireIsPart sync.Map
 	// When each leg last said a claim failed (claimFailed).
 	dlrClaimSaid, moClaimSaid atomic.Int64
 	cfg                       config.Config
@@ -349,20 +357,8 @@ func New(cfg config.Config) worker.Worker {
 	// pipeline gets crypto.Broken, which refuses every message 503 — the start
 	// error used to be discarded, and the process then stored everything in
 	// plain text without a word. [P1-CRYPTO]
-	var enc pipeline.Encryptor
-	var cry *crypto.Service
-	if cs, err := dal.OpenDataKeys(cfg); err == nil {
-		c, cerr := crypto.FromEnv(context.Background(), cs, config.Secrets)
-		switch {
-		case cerr != nil:
-			logging.New("smpp-server").Error(logging.SystemScope, "crypto",
-				"encryption is required but failed to start — every message will be refused 503 until it is fixed",
-				logging.Fields{"error": cerr.Error()})
-			enc = crypto.Broken{Err: cerr}
-		case c != nil:
-			enc, cry = c, c
-		}
-	}
+	// The shared wiring (internal/acceptwire, 19 Nov 2026).
+	cry, enc := acceptwire.Crypto(cfg, "smpp-server")
 
 	// Synchronous balance reservation (2026-07-23) — shared with httpserver's
 	// wiring; see pipeline.Reserver's doc comment. Off by default.
@@ -403,6 +399,16 @@ func New(cfg config.Config) worker.Worker {
 			reserver = sr
 		} else {
 			reserver = billing.DBReserver{DB: bs.Store}
+		}
+		// SMS bundles (18 Nov 2026): the accept path takes units from them
+		// (and lets a covered message through a balance of nothing).
+		if sb, ok := reserver.(interface{ SetBundles(*billing.Bundles) }); ok {
+			sb.SetBundles(billing.SharedBundles(bs, logging.New("smpp-server").Printf))
+		}
+		// Postpaid credit limits (config/0196): counted where the money is
+		// booked, refused at the credit stage in stop mode.
+		if sc, ok := reserver.(interface{ SetCredit(*billing.Credit) }); ok {
+			sc.SetCredit(billing.SharedCredit(bs, logging.New("smpp-server").Printf))
 		}
 	}
 
@@ -495,17 +501,19 @@ func New(cfg config.Config) worker.Worker {
 	// backend keeps the classic inline per-part path, logged so the difference
 	// is visible. Timeout is choice A on both: incomplete groups are recorded
 	// expired and dropped, never flushed part-by-part.
-	assemblyTimeoutSec, err := strconv.Atoi(env("YAKU_CONCAT_ASSEMBLY_TIMEOUT_SEC", "60"))
-	if err != nil || assemblyTimeoutSec < 1 {
-		assemblyTimeoutSec = 60
-	}
-	assemblyTimeout := time.Duration(assemblyTimeoutSec) * time.Second
+	// How long the parts wait: YAKU_CONCAT_MT_TIMEOUT_SEC, else the shared
+	// YAKU_CONCAT_ASSEMBLY_TIMEOUT_SEC, else 60 s (concat.TimeoutSetting).
+	assemblyTimeout, timeoutFrom := concat.TimeoutSetting(false)
 	alog := logging.New("smpp-server")
+	if timeoutFrom == "" {
+		timeoutFrom = "default"
+	}
+	alog.Printf("long-message parts wait %s for each other (%s)", assemblyTimeout, timeoutFrom)
 
 	// Where a client's long-message parts wait: YAKU_CONCAT_MT_STORE (Saleem,
-	// 28 Oct 2026) — mysql, redis (the MAIN Redis) or memory (this process's
-	// own, shared by all its sessions); the main Redis by default when one is
-	// set, else MySQL. No buffer = each part goes through the pipeline alone.
+	// 28 Oct 2026) — sqldatabase (MySQL or SQL Server), redis (the MAIN
+	// Redis) or memory (this process's own, shared by all its sessions); the
+	// main Redis by default when one is set, else the SQL database. No buffer = each part goes through the pipeline alone.
 	// The DAL opens it: the main Redis, or the queue database's pool.
 	assembler := concat.OpenFor(cfg, false, assemblyTimeout, alog.Printf)
 	if assembler == nil {
@@ -656,6 +664,12 @@ func New(cfg config.Config) worker.Worker {
 		if p.recQ == nil {
 			_, p.recQ = recordq.ForRole(context.Background(), cfg, h, logging.New("smpp-server").Printf)
 		}
+		// The wire log (12 Nov 2026), on the role's record writer.
+		if p.recQ != nil {
+			wire.Use(p.recQ, logging.New("smpp-server").Printf)
+		} else {
+			wire.Use(h, logging.New("smpp-server").Printf)
+		}
 		if env("YAKU_LOG_REJECTS", "on") != "off" {
 			p.rejects = h
 			if p.recQ != nil {
@@ -708,49 +722,7 @@ func (p *Process) Step(context.Context) error { return nil }
 // It does not: config on MySQL with queue and HLR on SQL Server is a perfectly
 // ordinary deployment, and this is what makes it work.
 func buildLoader(cfg config.Config) (refdata.Loader, hlr.Store) {
-	log := logging.New("smpp-server")
-	var loader refdata.Loader
-	var hlrStore hlr.Store
-
-	if dal.ConfigOnSQL(cfg) {
-		if l, err := refdata.For(cfg); err == nil {
-			loader = l
-			// HLR from the HLR store when it is MySQL (YAKU_HLR_DSN, else the
-			// queue database — D-124).
-			if cfg.HLRStoreMySQL() {
-				hlrStore = l
-			}
-		} else {
-			log.Error(logging.SystemScope, "refdata_loader", "reference loader ("+string(dal.SQL(cfg))+") init failed", logging.Fields{"error": err.Error()})
-		}
-	}
-
-	// HLR on SQL Server, whatever the config store is (register rows 1.6.1 and
-	// 1.6.2, migration queue/mssql/0004). Shards are memory-optimized when the
-	// migration has been applied; this reader works against either shape.
-	if hb, hd := cfg.HLRStore(); hlrStore == nil && hb == config.BackendMSSQL && hd != "" {
-		if s, err := dal.OpenHLRShards(cfg); err == nil { // the same store HLRStore names
-			hlrStore = hlr.FromShards(s)
-		} else {
-			log.Error(logging.SystemScope, "hlr_store", "HLR store (mssql) init failed — every lookup will miss",
-				logging.Fields{"error": err.Error()})
-		}
-	}
-
-	if loader == nil {
-		// Worth saying loudly. With no reference loader the account cache is
-		// empty, so EVERY request fails to authenticate — the gateway comes up
-		// and then refuses all traffic, which reads like a credentials problem
-		// rather than a configuration one.
-		log.Error(logging.SystemScope, "refdata_loader",
-			"no reference loader for this config backend — the account cache stays EMPTY and every request will be refused 401",
-			logging.Fields{"configBackend": cfg.ConfigBackend})
-	}
-	if hlrStore == nil {
-		log.Warn(logging.SystemScope, "hlr_store", "no HLR store (YAKU_HLR_DSN, else the queue database); operator lookups will always miss",
-			logging.Fields{"queueBackend": cfg.QueueBackend})
-	}
-	return loader, hlrStore
+	return acceptwire.Loader(cfg, "smpp-server") // the shared wiring (19 Nov 2026)
 }
 
 func buildQueue(cfg config.Config) pipeline.QueueWriter {
@@ -767,7 +739,7 @@ func buildQueue(cfg config.Config) pipeline.QueueWriter {
 			logging.Fields{"queueBackend": on, "error": err.Error()})
 		return unavailableQueue{}
 	}
-	if rs, ok := q.(*redis.Store); ok {
+	if rs, ok := dal.InstallQueues(q).(*redis.Store); ok {
 		if err := rs.Ping(context.Background()); err != nil {
 			log.Error(logging.SystemScope, "queue_backend", "queue Redis unreachable — enqueues will fail until it returns",
 				logging.Fields{"addr": cfg.ForQueueRedis().RedisWhere(), "error": err.Error()})

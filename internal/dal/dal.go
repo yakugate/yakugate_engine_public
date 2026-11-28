@@ -84,6 +84,9 @@ type Driver struct {
 	// ConcatBuffer opens the buffer a long message's parts wait in, MT or
 	// MO (concat.go): the main Redis, or the queue database.
 	ConcatBuffer func(cfg config.Config, mo bool) (ConcatBuffer, error)
+	// PartResends opens the records of long messages' parts waiting to be
+	// sent again (partresend.go): the main Redis, or the queue database.
+	PartResends func(cfg config.Config) (PartResends, error)
 	// VendorQuality opens the counts quality routing reads (traffic.go): the
 	// main Redis, or the hot store.
 	VendorQuality func(cfg config.Config) (VendorQuality, error)
@@ -127,6 +130,18 @@ type Driver struct {
 	// (backup.go).
 	TableDumps func(dsn string) (TableDumps, error)
 	Restorer   func(ctx context.Context, dsn string) (Restorer, error)
+	// DayBackups opens the daily backup's and the restore requests' rows of
+	// the config store (daybackup.go), on its one pool.
+	DayBackups func(cfg config.Config) (DayBackups, error)
+	// Bundles opens the SMS bundles' rows of the config store (bundles.go,
+	// config/0187); LiveBundles their live counters (the main Redis).
+	Bundles     func(cfg config.Config) (BundleStore, error)
+	LiveBundles func(cfg config.Config) (LiveBundles, error)
+	// CreditStore opens a postpaid company's credit limit rows of the config
+	// store (credit.go, config/0196); LiveCredit its live counts (the main
+	// Redis).
+	CreditStore func(cfg config.Config) (CreditStore, error)
+	LiveCredit  func(cfg config.Config) (LiveCredit, error)
 
 	// AbuseData opens the abuse monitor's data (abuse.go): the config and
 	// hot stores' pools of this process, and the hot store's read instance.
@@ -145,6 +160,9 @@ type Driver struct {
 	LiveParts     func(cfg config.Config) (*LiveParts, error)
 	MonitorReader func(dsn string) (MonitorReader, error)
 	ServerSetup   func() ServerSetup
+	// DayKeys opens the hot store at dsn for the console's "Search keys for
+	// past days" (daykeys.go, hot/0094, 25 Nov 2026).
+	DayKeys func(dsn string) (DayKeys, error)
 
 	// BalanceBook opens the balance of record and the billing queue kept in
 	// one SQL database, for an install with no Redis (billing.go): a balance
@@ -166,6 +184,11 @@ type Driver struct {
 	// VendorSessions opens the HTTP vendors' login sessions in the HLR store
 	// at dsn (datakeys.go).
 	VendorSessions func(dsn string) (VendorSessions, error)
+
+	// BulkCampaigns opens the bulk campaigns' rows of the config store, and
+	// CampaignStore the campaign database (bulk.go, 19 Nov 2026).
+	BulkCampaigns func(cfg config.Config) (BulkCampaigns, error)
+	CampaignStore func(cfg config.Config) (CampaignStore, error)
 }
 
 var (

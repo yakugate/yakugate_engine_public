@@ -44,6 +44,7 @@ var (
 		 WHERE rate_card_id = ? AND valid_to IS NULL
 		   AND match_mcc IS NOT DISTINCT FROM ? AND match_mnc IS NOT DISTINCT FROM ?
 		   AND destination_country_code IS NOT DISTINCT FROM ?
+		   AND COALESCE(match_sender,N'') = N''
 		 ORDER BY id DESC`)
 	stRateSnapshot = addConfig("config.ratecards.snapshot", `
 		SELECT match_mcc, match_mnc, destination_country_code, price_per_segment,
@@ -53,9 +54,9 @@ var (
 	stRateInsert = addConfig("config.ratecards.insert_rate", `
 		INSERT INTO rate_card_rates (rate_card_id, version, match_mcc, match_mnc,
 		                             destination_country_code, price_per_segment, tax_percentage,
-		                             valid_from, effective_from)
+		                             valid_from, effective_from, created_by)
 		OUTPUT INSERTED.id
-		VALUES (?,?,?,?,?,?,?,?,?)`)
+		VALUES (?,?,?,?,?,?,?,?,?,?)`)
 	stRateCorrectWaiting = addConfig("config.ratecards.correct_waiting", `
 			UPDATE rate_card_rates SET price_per_segment = ?, tax_percentage = ?, effective_from = ?`+stampRate+`
 			 WHERE id = ?`)
@@ -64,7 +65,8 @@ var (
 	stRateMaxVersion = addConfig("config.ratecards.max_version", `
 			SELECT COALESCE(MAX(version),0) FROM rate_card_rates
 			 WHERE rate_card_id = ? AND match_mcc IS NOT DISTINCT FROM ? AND match_mnc IS NOT DISTINCT FROM ?
-			   AND destination_country_code IS NOT DISTINCT FROM ?`)
+			   AND destination_country_code IS NOT DISTINCT FROM ?
+			   AND COALESCE(match_sender,N'') = N''`)
 	stRateSupersedeClose = addConfig("config.ratecards.supersede_close",
 		"UPDATE rate_card_rates SET valid_to = SYSUTCDATETIME(), superseded_by = ?"+stampRate+" WHERE id = ?")
 	stRateSupersede = addConfig("config.ratecards.supersede",
@@ -80,6 +82,7 @@ var (
 		SELECT COUNT(*) FROM rate_card_rates
 		 WHERE rate_card_id = ? AND valid_to IS NULL
 		   AND match_mcc IS NULL AND match_mnc IS NULL AND destination_country_code IS NULL
+		   AND COALESCE(match_sender,N'') = N''
 		   AND (effective_from IS NULL OR effective_from <= SYSUTCDATETIME())`)
 	stRateCardNotice = addConfig("config.ratecards.notice_settings",
 		"SELECT kind, COALESCE(notify_customers,1) FROM rate_cards WHERE id = ?")
@@ -106,7 +109,8 @@ var (
 	stRateCardPlanUsers = addConfig("config.ratecards.plan_users", "WITH "+planNodes+`
 		SELECT COUNT(*) FROM routes WHERE send_plan IS NOT NULL AND (
 		       id IN (`+planHasNumber("buy_rate_card_id", "?")+`)
-		    OR id IN (`+planHasNumber("sell_rate_card_id", "?")+`))`)
+		    OR id IN (`+planHasNumber("sell_rate_card_id", "?")+`)
+		    OR id IN (`+planHasNumber("promo_sell_rate_card_id", "?")+`))`)
 	stRateListHead = `
 		SELECT id, COALESCE(version,1), COALESCE(match_mcc,''), COALESCE(match_mnc,''),
 		       COALESCE(destination_country_code,''), price_per_segment, COALESCE(tax_percentage,0),
@@ -126,6 +130,9 @@ var (
 		"SELECT COUNT(*) FROM rate_card_rates WHERE rate_card_id = ?")
 	stRateCardDelete = addConfig("config.ratecards.delete",
 		"DELETE FROM rate_cards WHERE id = ?")
+	// What a card given to a short code must be (config/0194).
+	stRateCardState = addConfig("config.ratecards.state",
+		"SELECT kind, COALESCE(type,''), COALESCE(name,''), COALESCE(is_disabled,0), COALESCE(company_id,0) FROM rate_cards WHERE id = ?")
 	stRateCardOwner = addConfig("config.ratecards.owner",
 		"SELECT COALESCE(company_id,0), COALESCE(name,'') FROM rate_cards WHERE id = ?")
 	stSellCardAccountCompany = addConfig("config.ratecards.account_company",
@@ -249,7 +256,7 @@ func (c configQ) RateSnapshotRow(ctx context.Context, id int64) (dal.RateSnapsho
 func (c configQ) InsertRate(ctx context.Context, r dal.RateInsert) (int64, error) {
 	return c.insertID(ctx, stRateInsert.SQL,
 		r.CardID, r.Version, nullTrim(r.MCC), nullTrim(r.MNC), nullTrim(r.Prefix),
-		r.Price, r.Tax, Time(r.ValidFrom), cfgNullTime(r.Effective))
+		r.Price, r.Tax, Time(r.ValidFrom), cfgNullTime(r.Effective), nullTrim(r.CreatedBy))
 }
 
 func (c configQ) CorrectWaitingRate(ctx context.Context, id int64, price, tax string, effective dal.NullTime) error {
@@ -347,7 +354,7 @@ func (c configQ) RateCardColumnUsers(ctx context.Context, table string, cols []s
 }
 
 func (c configQ) RateCardPlanUsers(ctx context.Context, id int64) (int, error) {
-	return c.count(ctx, stRateCardPlanUsers, id, id)
+	return c.count(ctx, stRateCardPlanUsers, id, id, id)
 }
 
 func (c configQ) RateList(ctx context.Context, cardID int64, history bool) ([]dal.RateListRow, error) {
@@ -385,6 +392,14 @@ func (c configQ) RateCardPriceCount(ctx context.Context, id int64) (int, error) 
 
 func (c configQ) DeleteRateCardRow(ctx context.Context, id int64) (int64, error) {
 	return c.execRows(ctx, stRateCardDelete.SQL, id)
+}
+
+func (c configQ) RateCardState(ctx context.Context, id int64) (dal.RateCardStateRow, error) {
+	var r dal.RateCardStateRow
+	var off int
+	err := c.q.QueryRowContext(ctx, stRateCardState.SQL, id).Scan(&r.Kind, &r.Type, &r.Name, &off, &r.Company)
+	r.Disabled = off != 0
+	return r, err
 }
 
 func (c configQ) RateCardOwner(ctx context.Context, cardID int64) (company int64, name string, err error) {

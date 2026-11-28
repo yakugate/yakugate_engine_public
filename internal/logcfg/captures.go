@@ -16,6 +16,7 @@ import (
 	"context"
 	"os"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/yakugate/yakugate/internal/dal"
@@ -32,8 +33,10 @@ const CaptureInterval = 5 * time.Second
 // 20,000 is about 950 messages of history at the measured 21 records per
 // message — enough to see what led up to a problem, small enough that a
 // capture left running on a busy account cannot swamp the config store.
-// Override with YAKU_CAPTURE_MAX_RECORDS.
-var maxCaptureRecords = envInt("YAKU_CAPTURE_MAX_RECORDS", 20000)
+// Override with YAKU_CAPTURE_MAX_RECORDS. Read on first use, after
+// yakugate.config is loaded: a package-level read saw only real environment
+// variables (Raza, 26 Nov 2026).
+var maxCaptureRecords = sync.OnceValue(func() int { return envInt("YAKU_CAPTURE_MAX_RECORDS", 20000) })
 
 func envInt(k string, def int) int {
 	if v := os.Getenv(k); v != "" {

@@ -430,6 +430,9 @@ func (p *Process) planScreen(ctx context.Context, sc *bufio.Scanner, accountID i
 		if specialCount(v) > 1 {
 			opts = append(opts, item("8", "Move a special case up or down"))
 		}
+		if len(v.Rules) > 0 {
+			opts = append(opts, item("9", "Cards per short code of a rule"))
+		}
 		opts = append(opts, item("0", "Back"))
 		p.printf("\n")
 		choice, ok := p.choose(sc, "Choose", "", opts)
@@ -461,6 +464,10 @@ func (p *Process) planScreen(ctx context.Context, sc *bufio.Scanner, accountID i
 			p.putInOrder(ctx, sc, v)
 		case "8":
 			p.moveSpecial(ctx, sc, v)
+		case "9":
+			if r, ok := p.pickRule(sc, v, "Which rule"); ok {
+				p.ruleSenderCards(ctx, sc, r.ID)
+			}
 		case "0", "":
 			return
 		default:

@@ -31,6 +31,7 @@ package httpserver
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -331,7 +332,7 @@ func (p *Process) priceCheck(ctx context.Context, acct *refdata.Account, req sen
 		m.Segments = max(req.Segments, 1)
 	}
 	if m.Priority == 0 {
-		m.Priority = 9 // what enqueue applies when nothing set one
+		m.Priority = pipeline.DefaultPriority // what enqueue applies when nothing set one
 	}
 	pipe := pipeline.NewPriceCheck(p.checkDeps, pipeline.DryRunOptions{LiveHLR: req.LiveHLR})
 	e := &pipeline.Envelope{Msg: m, Account: acct}
@@ -376,10 +377,10 @@ func checkMessageFor(sr sendRequest, acct *refdata.Account) *model.Message {
 func messageOf(e *pipeline.Envelope) *checkMessage {
 	m := e.Msg
 	// 0 means "not set yet": the enqueue stage (not run by a check) gives it
-	// the default 9. Show what the message would actually carry.
+	// the default (5 since 19 Nov 2026). Show what the message would carry.
 	prio := m.Priority
 	if prio == 0 {
-		prio = 9
+		prio = pipeline.DefaultPriority
 	}
 	return &checkMessage{From: m.Sender, To: m.Destination, Text: m.Body, Encoding: m.Encoding,
 		Segments: m.Segments, Priority: prio, MCC: m.MCC, MNC: m.MNC, HLRSource: m.HLRSource,
@@ -443,15 +444,30 @@ func (p *Process) checkPriceOf(ctx context.Context, m *model.Message, acct *refd
 		out.Note = "prices cannot be read: the config store is not reachable"
 		return out
 	}
+	def := p.defaultSellCard(ctx, acct.ID)
+	if m.MsgType == model.MsgPromotional {
+		// A Promotional message: the account's Promotional card only
+		// (config/0186); none = not charged.
+		def = acct.DefaultMTPromoSellCard
+	}
 	rated := p.rater.RateFull(ctx, m.RouteID, m.Destination, m.MCC, m.MNC, m.Segments, billing.RateOpts{
-		DefaultSellCard: p.defaultSellCard(ctx, acct.ID),
+		DefaultSellCard: def,
 		CompanyCurrency: acct.CompanyCurrency,
 		FX:              p.fx,
 		VendorID:        m.VendorID,
+		MsgType:         m.MsgType,
+		Sender:          m.AccountSender(),
+		SenderCard:      acct.MTSenderCard(m.AccountSender()),
+		SentSender:      m.Sender,
 	})
 	out.Buy, out.BuyCurrency = roundPtr(rated.Buy), rated.BuyCurrency
+	use, covered := p.bundlesFor(ctx, m, acct)
 	if rated.Sell == nil {
 		out.Note = "no selling price: the route has no selling rate card (and the account no default card), or no rate in it covers this number"
+		if m.MsgType == model.MsgPromotional {
+			out.Note = "no selling price: the sender is Promotional and no Promotional selling card prices it (the short code's own card on the rule or the account, the plan vendor's, the rule's or the account's), so it is sent and not charged"
+		}
+		out.Note = withBundleNote(out.Note, use, covered, out.Segments, false)
 		return out
 	}
 	out.Priced = true
@@ -464,7 +480,52 @@ func (p *Process) checkPriceOf(ctx context.Context, m *model.Message, acct *refd
 		out.ChargeCurrency = acct.CompanyCurrency
 	}
 	out.FromAccountDefault = strings.Contains(rated.Detail, `"source":"account_default"`)
+	out.Note = withBundleNote(out.Note, use, covered, out.Segments, true)
+	if use == billing.BundleOnly {
+		// Never charged money: nothing comes off the balance.
+		out.Charge = nil
+	}
 	return out
+}
+
+// bundlesFor is how the account pays (bundle_use, config/0192) and how many
+// of the message's parts its bundles have units for now (a look, nothing
+// taken; 0 for balance_only, which never uses them).
+func (p *Process) bundlesFor(ctx context.Context, m *model.Message, acct *refdata.Account) (string, int) {
+	use := billing.NormalBundleUse(acct.BundleUse)
+	if use == billing.BalanceOnly || p.bundles == nil {
+		return use, 0
+	}
+	return use, p.bundles.PeekParts(ctx, billing.CoverOf(m, acct.CompanyID, max(m.Segments, 1)))
+}
+
+// withBundleNote is a price's note with what bundles would do (19 Nov 2026):
+// a bundle_only account is refused unless they cover every part and never
+// pays money; a bundle_first account's covered parts take units (at its
+// charge point), the rest is charged when priced, else free; a balance_only
+// account's note is left as it is.
+func withBundleNote(note, use string, covered, parts int, priced bool) string {
+	parts = max(parts, 1)
+	switch use {
+	case billing.BundleOnly:
+		if covered >= parts {
+			return fmt.Sprintf("the account pays with bundles only: its %d part(s) are covered by its bundles, so no money is taken", parts)
+		}
+		return "refused: bundle only, no bundle covers it"
+	case billing.BalanceOnly:
+		return note
+	}
+	switch {
+	case covered <= 0:
+		return note
+	case !priced && covered >= parts:
+		return fmt.Sprintf("no selling price, but its bundles cover every part: it takes %d bundle unit(s) at its charge point and no money", parts)
+	case !priced:
+		return fmt.Sprintf("%s; %d of its %d part(s) are covered by its bundles (units taken at its charge point), the other part(s) are sent and not charged", note, covered, parts)
+	case covered >= parts:
+		return fmt.Sprintf("its bundles cover every part (%d unit(s) taken at its charge point), so no money is taken for it", parts)
+	}
+	return fmt.Sprintf("%d of its %d part(s) are covered by its bundles (units taken at its charge point); the rest is charged at this price", covered, parts)
 }
 
 // defaultSellCard is the account's default MT selling card — the one setting

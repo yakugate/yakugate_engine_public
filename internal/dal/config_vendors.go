@@ -31,6 +31,9 @@ type Vendors interface {
 	VendorRouteCount(ctx context.Context, id int64) (int, error)
 	// SetVendorChargePoint writes charge_point.
 	SetVendorChargePoint(ctx context.Context, id int64, point string) error
+	// SetVendorWireLog writes wire_log (config/0177): 1 keeps the vendor
+	// side's PDUs and HTTP calls in the wire log.
+	SetVendorWireLog(ctx context.Context, id int64, on int) error
 	// SetVendorDLRConfig sets one key (path) of dlr_config, keeping the rest.
 	SetVendorDLRConfig(ctx context.Context, id int64, path string, value any) error
 	// SetVendorName writes the display name.
@@ -42,11 +45,20 @@ type Vendors interface {
 	// RemoveVendorProtocolPath removes one key (path) of protocol_config
 	// when it is there.
 	RemoveVendorProtocolPath(ctx context.Context, id int64, path string) error
+	// SetVendorProtocolPath sets one key (path) of protocol_config, keeping
+	// the rest (tps_counts, 12 Nov 2026).
+	SetVendorProtocolPath(ctx context.Context, id int64, path string, value any) error
 	// MergeVendorEncodings merges an object (JSON text) into
 	// protocol_config's encodings, making them when missing.
 	MergeVendorEncodings(ctx context.Context, id int64, encJSON string) error
 	// SetVendorQueueConfig sets one key (path) of queue_config.
 	SetVendorQueueConfig(ctx context.Context, id int64, path string, value any) error
+	// VendorThrottle is what the console's throttle settings are judged
+	// against (25 Nov 2026): the vendor's throttle_pause_sec, its
+	// protocol_config and its deployments (JSON text, "" when NULL).
+	VendorThrottle(ctx context.Context, id int64) (VendorThrottleRow, error)
+	// SetVendorThrottlePause writes throttle_pause_sec (0 = no pause).
+	SetVendorThrottlePause(ctx context.Context, id int64, sec int) error
 	// DeleteVendorRow removes the vendor's row.
 	DeleteVendorRow(ctx context.Context, id int64) error
 	// VendorAdapterConfig is adapter_config as text ("{}" when NULL).
@@ -64,6 +76,17 @@ type Vendors interface {
 	SetVendorQueueSplit(ctx context.Context, id int64, split string) error
 	// SetVendorShortCodes writes short_codes (JSON text; NULL when not Valid).
 	SetVendorShortCodes(ctx context.Context, id int64, codes NullString) error
+	// VendorSenderCardRows are the vendor's short codes that have a buying
+	// card (vendor_sender_rate_cards, config/0194), by sender. A store
+	// without the table answers its error (MissingTable).
+	VendorSenderCardRows(ctx context.Context, vendorID int64) ([]SenderCardRow, error)
+	// PutVendorSenderCards writes one short code's MT and MO buying cards
+	// (insert or replace; 0 = NULL). The caller deletes the row when both
+	// are 0.
+	PutVendorSenderCards(ctx context.Context, vendorID int64, sender string, mt, mo int64, by string) error
+	// DeleteVendorSenderCards removes the cards of these short codes of the
+	// vendor; n = rows removed.
+	DeleteVendorSenderCards(ctx context.Context, vendorID int64, senders []string) (n int64, err error)
 
 	// ---- HTTP calls (http_endpoints) ----
 
@@ -152,6 +175,12 @@ type EndpointProfileRow struct {
 	Headers, Auth          string
 	TimeoutMS, CacheTTLSec int
 	Config, BodyTemplate   string
+}
+
+// VendorThrottleRow is a vendor's throttle settings as stored.
+type VendorThrottleRow struct {
+	PauseSec                    int
+	Protocol, Deployments, Kind string // Kind = transport
 }
 
 // VendorDetailRow is one vendor's row in full; Inbound is "token" when one

@@ -80,6 +80,9 @@ type Process struct {
 	// without Redis or a config store (see billInert).
 	bill      *billingq.Workers
 	billInert string
+	// bundles is the SMS bundles this role sweeps each minute (expiry,
+	// rollover, used up); nil = the store keeps none.
+	bundles *billing.Bundles
 	// billDurable is what is wrong with the Redis the money events wait in.
 	billDurable atomic.Value
 	// inert says why this role writes nothing, "" when it can.
@@ -237,4 +240,9 @@ func (p *Process) openBilling(cfg config.Config) {
 	// and one check books at most YAKU_QUEUE_BILLING_PER_INTERVAL (issue 7).
 	bc := queuecheck.For(queuecheck.Billing)
 	p.bill.SetPace(bc.Every, bc.PerInterval)
+	// SMS bundles (18 Nov 2026): with Redis the live counters are the truth
+	// and bundles.units_used follows them, booked here with the money
+	// events' units; without Redis the units were taken on the row itself.
+	p.bill.SetKeepUsed(bs.LiveBundles != nil)
+	p.bundles = billing.SharedBundles(bs, p.log.Printf)
 }

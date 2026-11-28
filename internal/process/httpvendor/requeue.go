@@ -32,10 +32,6 @@ type enqueuer interface {
 	Enqueue(ctx context.Context, m model.Message) error
 }
 
-type capReader interface {
-	MaxAttempts(vendor string) int
-}
-
 // partsWait is how long the parts of a long message wait on their queue for
 // the rest of their parts.
 const partsWait = 5 * time.Second
@@ -54,7 +50,7 @@ func (p *Process) take(ctx context.Context, v vendorAdapter, n int) ([]model.Mes
 	if len(msgs) == 0 {
 		return nil, err
 	}
-	send, expired, exhausted := giveup.Sort(msgs, time.Now(), p.maxAttempts(v.cid))
+	send, expired, exhausted := giveup.Sort(msgs, time.Now(), &p.retries)
 	if len(expired)+len(exhausted) > 0 {
 		d := p.refuser()
 		for _, m := range expired {
@@ -68,11 +64,11 @@ func (p *Process) take(ctx context.Context, v vendorAdapter, n int) ([]model.Mes
 }
 
 // tryAgain counts one more try of each message and puts it back after its
-// gap, or refuses it when its tries are used up.
+// rule's wait, or refuses it when its rule's retries are used up.
 func (p *Process) tryAgain(ctx context.Context, v vendorAdapter, ms ...model.Message) {
-	d, max := p.refuser(), p.maxAttempts(v.cid)
+	d := p.refuser()
 	for _, m := range ms {
-		d.Again(ctx, m, max)
+		d.Again(ctx, m)
 	}
 }
 
@@ -84,17 +80,10 @@ func (p *Process) later(ctx context.Context, ms []model.Message, after time.Dura
 	}
 }
 
-func (p *Process) maxAttempts(cid string) int {
-	if c, ok := p.queue.(capReader); ok {
-		return c.MaxAttempts(cid)
-	}
-	return 0
-}
-
 // refuser refuses and puts back messages with this role's record, receipt
 // and billing paths.
 func (p *Process) refuser() giveup.Deps {
-	d := giveup.Deps{Rec: p.rec(), Push: p.svc.Pusher(), Bill: p.bill, Policies: p.policies, Logf: p.log.Printf}
+	d := giveup.Deps{Rec: p.rec(), Push: p.svc.Pusher(), Bill: p.bill, Policies: p.policies, Retries: &p.retries, Logf: p.log.Printf}
 	if q, ok := p.queue.(enqueuer); ok {
 		d.Requeue = q.Enqueue
 	}

@@ -87,6 +87,20 @@ func (r *Rejection) Error() string {
 }
 func (r *Rejection) Unwrap() error { return ErrPermanent }
 
+// Transient is an answer whose status the call lists as retryable ("not
+// now"). It carries the status, so the vendor's Status Codes row for it is
+// found and the record says HTTP_<status> (NEWC-F1, 23 Nov 2026: a listed
+// 503 was read as VENDOR_ERROR, so a "503 permanent" row never applied).
+// It is not ErrPermanent.
+type Transient struct {
+	Code int
+	Body string
+}
+
+func (t *Transient) Error() string {
+	return fmt.Sprintf("vendor transient (http %d): %.160s", t.Code, t.Body)
+}
+
 // RejectionCode is the HTTP status behind a permanent refusal, when the error
 // carries one; ok=false for a permanent error of any other origin.
 func RejectionCode(err error) (int, bool) {
@@ -277,7 +291,7 @@ func classify(call Call, body string, code int) (ok bool, err error) {
 	}
 	for _, c := range call.RetryCodes {
 		if code == c {
-			return false, fmt.Errorf("vendor transient http %d: %.160s", code, body)
+			return false, &Transient{Code: code, Body: body}
 		}
 	}
 	if len(call.RetryCodes) > 0 {
@@ -1001,7 +1015,7 @@ func newRequest(ctx context.Context, call Call, base string, c map[string]string
 		body, ctype = strings.NewReader(q.Encode()), "application/x-www-form-urlencoded"
 	case "json":
 		if call.Body != "" {
-			bc := withVars(c, call.BodyVars) // the body's own variable mappings
+			bc := withVars(c, call.BodyVars, call.BodyVarElse) // the body's own variable mappings
 			body, ctype = strings.NewReader(renderEscaped(withLists(call.Body, bc), bc, jsonEscape)), "application/json"
 		} else {
 			m := map[string]any{}
@@ -1018,7 +1032,7 @@ func newRequest(ctx context.Context, call Call, base string, c map[string]string
 		}
 	case "xml":
 		if call.Body != "" {
-			body = strings.NewReader(renderEscaped(call.Body, withVars(c, call.BodyVars), xmlEscape))
+			body = strings.NewReader(renderEscaped(call.Body, withVars(c, call.BodyVars, call.BodyVarElse), xmlEscape))
 		} else {
 			// No body template: the Request Parameters become the XML
 			// document (QA EP-006 — they were dropped and the vendor got an

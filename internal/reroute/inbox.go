@@ -207,6 +207,33 @@ func (mv *Mover) nextInRound(ctx context.Context, m model.Message, code, from st
 		return true
 	}
 	retry := mv.rr.RetryFor(m)
+	if mv.rr.OnlyVendor(m, from) {
+		// Its rule has no other vendor (Saleem, 14 Nov 2026: "if next is set
+		// for single vendor rule, rtry on the same"): the same vendor again,
+		// a round of its rule — after the rule's wait, while the rule has
+		// retries left (16 Nov 2026: "rule always"; it took the vendor's tries
+		// and a fixed doubling gap until then).
+		if !retry.TriesLeft(m) {
+			return mv.fail(ctx, m, receiptpolicy.CodeMaxAttempts, fmt.Sprintf("%s answered %s; try %d failed and its rule allows %d retries",
+				from, answered(code, m), model.TryOf(m), retry.Rounds))
+		}
+		back := m
+		back.Status = model.StatusQueued
+		back.TriedVendors = nil
+		back.Attempts++
+		back.SendRound++
+		wait := retry.Wait(back.SendRound)
+		back.NextAttemptAt = time.Now().Add(wait)
+		if err := mv.inbox.Enqueue(ctx, back); err != nil {
+			lg.Warnf("reroute", "message %s: could not put it back on %s: %v (kept in the re-route inbox)", m.ID, from, err)
+			return false
+		}
+		mv.ack(ctx, m.ID)
+		mv.inboxBack.Add(1)
+		lg.Infof("reroute", "message %s: %s could not take it now (%s) and its rule has no other vendor; try %d of %d on %s in %s",
+			m.ID, from, code, back.Attempts+1, retry.Rounds+1, from, wait)
+		return true
+	}
 	m.SendRound++
 	if m.SendRound > retry.Rounds {
 		// The vendor's answer first: it is what the reader is looking for.
@@ -292,7 +319,7 @@ func (mv *Mover) fail(ctx context.Context, m model.Message, code, why string) bo
 			// word the client was told; a policy's progress word in place
 			// of the failure books nothing.
 			mv.bill.Final(ctx, billing.Final{MsgID: m.ID, Company: m.CompanyID, Account: m.AccountID, Vendor: m.VendorID,
-				Note: note, Status: string(model.StatusFailed), ToClient: true})
+				Sender: m.Sender, MsgType: model.MsgTypeOf(m.MsgType), Note: note, Status: string(model.StatusFailed), ToClient: true})
 		}
 	}
 	return true

@@ -153,11 +153,12 @@ func routeMismatch(r *refdata.Route, e *Envelope) string {
 	}
 	if r.PriorityRegex != nil && r.PriorityRegex.Match != nil {
 		// An HTTP client that sent no priority carries the 0 sentinel until
-		// the enqueue stage makes it 9 (stage_enqueue.go); the rule is
-		// judged on the priority the message will really have.
+		// the enqueue stage makes it defaultPriority (5 since 19 Nov 2026,
+		// stage_enqueue.go); the rule is judged on the priority the message
+		// will really have.
 		p := e.Msg.Priority
 		if p == 0 {
-			p = 9
+			p = defaultPriority
 		}
 		if !r.PriorityRegex.Match.MatchString(strconv.Itoa(p)) {
 			return "priority " + strconv.Itoa(p) + " does not match the rule's priority pattern"
@@ -416,11 +417,12 @@ func (s routeStage) checkLoss(ctx context.Context, e *Envelope, winner *refdata.
 	if !e.Account.LossDetection {
 		return nil
 	}
-	sell, ok := s.ref.CardRateFor(s.sellCard(winner, e.Account), e.Msg.MCC, e.Msg.MNC, e.Msg.Destination)
+	sell, ok := s.ref.CardRateFor(s.sellCard(winner, e.Account, e.Msg.MsgType, e.Msg.AccountSender()), e.Msg.MCC, e.Msg.MNC, e.Msg.Destination)
 	if !ok {
 		return nil
 	}
-	buy, ok := s.ref.CardRateFor(s.buyCard(winner), e.Msg.MCC, e.Msg.MNC, e.Msg.Destination)
+	// The sender as sent: the winner's rewrite has been applied (applyRoute).
+	buy, ok := s.ref.CardRateFor(s.buyCard(winner, e.Msg.Sender), e.Msg.MCC, e.Msg.MNC, e.Msg.Destination)
 	if !ok {
 		return nil
 	}
@@ -583,20 +585,57 @@ var saidAt sync.Map // key -> unix seconds of the last line
 // A disabled or empty card is stepped past, as billing steps past it (QA
 // BILL-004) — reading it as "unpriced" hid a loss and sent LCR's traffic to
 // the wrong vendor. An entry built without a ladder keeps its one card.
-func (s routeStage) buyCard(r *refdata.Route) int64 {
+//
+// Before all of them (config/0194, Saleem 19 Nov 2026), the cards for the
+// short code sent to the vendor (sent: the sender after the entry's
+// rewrite): the plan vendor's card for it, then the vendor's own.
+func (s routeStage) buyCard(r *refdata.Route, sent string) int64 {
+	if c := s.ref.PricedCard(r.SenderBuyLadder(sent)...); c != 0 {
+		return c
+	}
 	if len(r.BuyCards) == 0 {
 		return r.BuyRateCardID
 	}
 	return s.ref.PricedCard(r.BuyCards...)
 }
 
-// sellCard is the card billing.Rater will charge the client by: the first
-// priced card of the entry's sell ladder (the vendor's own card for this
-// rule, then the rule's), else the account's default selling card (D-082.4).
-func (s routeStage) sellCard(r *refdata.Route, a *refdata.Account) int64 {
+// sentSender is the sender a vendor entry would send with: the client's,
+// rewritten by the entry's sender rule when it has one (as applyRoute
+// rewrites it for the winner).
+func sentSender(r *refdata.Route, sender string) string {
+	if re := r.SenderRegex; re != nil && re.Match != nil && re.Replace != nil {
+		return re.Match.ReplaceAllString(sender, *re.Replace)
+	}
+	return sender
+}
+
+// sellCard is the card billing.Rater will charge the client by: first the
+// short code's own cards (config/0194, Saleem 19 Nov 2026) — the rule's
+// card for sender (the message's AccountSender), then the account's MT card
+// for it — whatever the message's type; then the first priced card of the
+// entry's sell ladder (the vendor's own card for this rule, then the
+// rule's), else the account's default selling card (D-082.4). A
+// Promotional message (config/0186, customer scope PF-01) walks the
+// Promotional ladder instead, then the account's Promotional card; none =
+// 0, unpriced (Saleem 18 Nov 2026: "send, don't charge") — never the
+// Transactional card.
+func (s routeStage) sellCard(r *refdata.Route, a *refdata.Account, msgType, sender string) int64 {
+	var acctCard int64
+	if a != nil {
+		acctCard = a.MTSenderCard(sender)
+	}
+	if c := s.ref.PricedCard(r.SenderCard(sender), acctCard); c != 0 {
+		return c
+	}
 	ladder := r.SellCards
 	if len(ladder) == 0 {
 		ladder = []int64{r.SellRateCardID}
+	}
+	if msgType == model.MsgPromotional {
+		ladder = r.PromoSellCards
+		if len(ladder) == 0 && r.PromoSellRateCardID > 0 {
+			ladder = []int64{r.PromoSellRateCardID}
+		}
 	}
 	if c := s.ref.PricedCard(ladder...); c != 0 {
 		return c
@@ -604,7 +643,7 @@ func (s routeStage) sellCard(r *refdata.Route, a *refdata.Account) int64 {
 	if a == nil {
 		return 0
 	}
-	return a.DefaultMTSellCard
+	return a.MTSellCardFor(msgType)
 }
 
 // toCompanyCurrency converts amount, priced in cardCur, into companyCur by a
@@ -700,7 +739,7 @@ func (s routeStage) buyPrices(ctx context.Context, tier []*refdata.Route, e *Env
 	// different currencies.
 	inBase, allBase := make([]float64, len(tier)), true
 	for i, r := range tier {
-		rows[i], priced[i] = s.ref.CardRateFor(s.buyCard(r), e.Msg.MCC, e.Msg.MNC, e.Msg.Destination)
+		rows[i], priced[i] = s.ref.CardRateFor(s.buyCard(r, sentSender(r, e.Msg.Sender)), e.Msg.MCC, e.Msg.MNC, e.Msg.Destination)
 		if !priced[i] {
 			continue
 		}

@@ -30,6 +30,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/yakugate/yakugate/internal/brand"
 	"io"
 	"net"
 	"net/http"
@@ -238,6 +239,14 @@ func buildWebhookTest(ctx context.Context, target string, req webhookTestRequest
 		fields = map[string]string{"msgid": id, "reference": body.Reference, "status": body.Status, "stat": body.Stat,
 			"receipt": body.Receipt, "error_code": body.ErrorCode, "to": body.To, "from": body.From,
 			"submitted_at": body.SubmittedAt, "done_at": body.DoneAt}
+		// A sample of what a push may tell of the message (24 Nov 2026), so
+		// the tester shows every field a receipt's webhook can send.
+		for k, v := range map[string]string{"account_id": "1", "account_username": "sample-account",
+			"vendor": "sample-vendor", "vendor_name": "Sample vendor", "mcc": "410", "mnc": "01", "ported": "false",
+			"segments": "1", "encoding": "gsm7", "msg_type": "transactional", "priority": "5", "channel": "http"} {
+			fields[k] = pick(k, v)
+		}
+		fields["operator"] = pick("operator", fields["mcc"]+fields["mnc"])
 		hreq, err = dlrsvc.NewWebhookRequest(ctx, target, body, nil) // the tester shows the native shape; a push follows the account's dialect
 	case "mo":
 		out.Kind = "mo"
@@ -249,7 +258,7 @@ func buildWebhookTest(ctx context.Context, target string, req webhookTestRequest
 		msg := model.Message{ID: id,
 			Sender:      pick("from", firstNonBlank(req.From, "923001234567")),
 			Destination: pick("to", firstNonBlank(req.To, "YAKUTEST")),
-			Body:        pick("text", firstNonBlank(req.Text, "Test message from the Yakugate webhook tester")),
+			Body:        pick("text", firstNonBlank(req.Text, "Test message from the "+brand.Name()+" webhook tester")),
 		}
 		// A sample network and vendor (4 Nov 2026), so the tester shows the
 		// whole shape a push can have.
@@ -284,12 +293,15 @@ func buildWebhookTest(ctx context.Context, target string, req webhookTestRequest
 var webhookSourceKeys = map[string]string{
 	"message_id": "msgid", "hlr.mcc": "mcc", "hlr.mnc": "mnc", "hlr.operator": "operator",
 	"hlr.ported": "ported", "vendor.cid": "vendor", "vendor.name": "vendor_name",
+	"account.id": "account_id", "account.username": "account_username",
 }
 
 // webhookFields is every field a push of each kind can carry, by its own name.
 var webhookFields = map[string][]string{
-	"dlr": {"msgid", "reference", "status", "stat", "receipt", "error_code", "to", "from", "submitted_at", "done_at"},
-	"mo":  {"msgid", "from", "to", "text", "encoding", "accepted_at", "mcc", "mnc", "operator", "ported", "vendor", "vendor_name"},
+	"dlr": {"msgid", "reference", "status", "stat", "receipt", "error_code", "to", "from", "submitted_at", "done_at",
+		"account_id", "account_username", "vendor", "vendor_name", "mcc", "mnc", "operator", "ported",
+		"segments", "encoding", "msg_type", "priority", "channel"},
+	"mo": {"msgid", "from", "to", "text", "encoding", "accepted_at", "mcc", "mnc", "operator", "ported", "vendor", "vendor_name"},
 }
 
 // webhookValues reads the tester's values under the push's own names and

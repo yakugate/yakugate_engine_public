@@ -176,9 +176,23 @@ func errorRuleFor(reason string, c *Config) (ErrorRule, bool) {
 	if rule, ok := c.Response.Errors[reason]; ok {
 		return rule, true
 	}
+	// A refusal told as another is (reasonTold): that one's rule, when the
+	// dialect has none of its own.
+	if as, ok := reasonTold[reason]; ok {
+		if rule, ok := c.Response.Errors[as]; ok {
+			return rule, true
+		}
+	}
 	rule, ok := c.Response.Errors["*"]
 	return rule, ok
 }
+
+// reasonTold maps a refusal to the one a client is told it as when its
+// dialect names no rule for it: NO_BUNDLE_UNITS (a bundle_only account whose
+// bundles do not cover the message, 19 Nov 2026) and CREDIT_LIMIT (a postpaid
+// company at its credit limit in stop mode, 19 Nov 2026) as
+// INSUFFICIENT_BALANCE.
+var reasonTold = map[string]string{"NO_BUNDLE_UNITS": "INSUFFICIENT_BALANCE", "CREDIT_LIMIT": "INSUFFICIENT_BALANCE"}
 
 // statusFor resolves one recipient's HTTP status after any dialect override.
 func statusFor(r Result, c *Config) int {

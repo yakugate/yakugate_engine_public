@@ -135,6 +135,7 @@ func receiptRow(w dlr.ReceiptWrite, ref int) dal.ReceiptRow {
 		DoneAt: w.DoneAt, Deployment: w.Deployment, At: at,
 		Finalize: w.Finalize, FinalStatus: w.FinalStatus, RecordedOnly: w.RecordedOnly, Part: w.Part,
 		SellRateID: w.SellRate, BuyRateID: w.BuyRate, Ref: ref, Source: w.Source,
+		BundleID: w.BundleID, BundleUnits: w.BundleUnits, BundleLeft: w.BundleLeft,
 	}
 }
 

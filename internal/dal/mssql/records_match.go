@@ -393,6 +393,8 @@ var (
 	// transaction (MySQL's markPartOnce): the group key read without a lock,
 	// then every row of the group locked (UPDLOCK, in index order) so a
 	// second receipt of the same message waits here until this one commits.
+	// Delivered parts counted by part number (NEWC-F3, 23 Nov 2026), as
+	// MySQL's aggregateOf.
 	stRecPartMark = RecordStmts.Add("record.concat.mark", `SET NOCOUNT ON; SET XACT_ABORT ON;
 DECLARE @yk_m CHAR(26), @yk_total INT, @yk_bd INT, @yk_bb INT, @yk_ad INT, @yk_ab INT;
 SELECT @yk_m = msg_id, @yk_total = parts_total FROM concat_parts WHERE vendor_id = @p1 AND vendor_msg_id = @p2;
@@ -402,13 +404,13 @@ BEGIN
 	RETURN;
 END
 BEGIN TRAN;
-SELECT @yk_bd = COALESCE(SUM(CASE WHEN status = N'delivered' THEN 1 ELSE 0 END), 0),
+SELECT @yk_bd = COUNT(DISTINCT CASE WHEN status = N'delivered' THEN part_seq END),
 	@yk_bb = COALESCE(SUM(CASE WHEN status IN (N'failed', N'expired') THEN 1 ELSE 0 END), 0)
 	FROM concat_parts WITH (UPDLOCK, ROWLOCK) WHERE msg_id = @yk_m;
 UPDATE concat_parts SET status = @p3,
 	updated_at = CASE WHEN status IS NULL OR status <> @p3 THEN SYSUTCDATETIME() ELSE updated_at END
 	WHERE vendor_id = @p1 AND vendor_msg_id = @p2;
-SELECT @yk_ad = COALESCE(SUM(CASE WHEN status = N'delivered' THEN 1 ELSE 0 END), 0),
+SELECT @yk_ad = COUNT(DISTINCT CASE WHEN status = N'delivered' THEN part_seq END),
 	@yk_ab = COALESCE(SUM(CASE WHEN status IN (N'failed', N'expired') THEN 1 ELSE 0 END), 0)
 	FROM concat_parts WITH (UPDLOCK, ROWLOCK) WHERE msg_id = @yk_m;
 COMMIT;
@@ -684,7 +686,8 @@ func (s *RecordStore) SentAwaitingDLRPage(ctx context.Context, vendorID int64, a
 }
 
 // SweepOpenMessages lets go of messages whose vendor's wait for a receipt
-// has run out. Returns how many were let go.
+// has run out. Returns how many were let go. The "told once" claims a day
+// old of messages that no longer wait go too (sweepTold).
 func (s *RecordStore) SweepOpenMessages(ctx context.Context, limit int) (int64, error) {
 	if limit <= 0 {
 		limit = 5000
@@ -693,5 +696,13 @@ func (s *RecordStore) SweepOpenMessages(ctx context.Context, limit int) (int64, 
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return n, err
+	}
+	// The "told once" claims of messages that no longer wait (hot/0091).
+	if _, err := s.sweepTold(ctx, limit); err != nil {
+		return n, err
+	}
+	return n, nil
 }

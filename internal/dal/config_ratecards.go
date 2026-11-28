@@ -73,6 +73,10 @@ type RateCards interface {
 	RateCardPriceCount(ctx context.Context, id int64) (int, error)
 	// DeleteRateCardRow removes a card; n = rows removed.
 	DeleteRateCardRow(ctx context.Context, id int64) (n int64, err error)
+	// RateCardState is what a card a short code is given must be: its kind,
+	// type ("" = none), whether it is switched off, its company (0 = none)
+	// and name. ErrNoRows: no such card.
+	RateCardState(ctx context.Context, id int64) (RateCardStateRow, error)
 	// RateCardOwner is a card's company (0 = none) and name.
 	RateCardOwner(ctx context.Context, cardID int64) (company int64, name string, err error)
 	// SellCardAccountCompany is an account's company (0 = none).
@@ -83,6 +87,13 @@ type RateCards interface {
 	SetVendorRateCard(ctx context.Context, column string, cardID, vendorID int64) error
 }
 
+// RateCardStateRow is RateCards.RateCardState's answer.
+type RateCardStateRow struct {
+	Kind, Type, Name string
+	Disabled         bool
+	Company          int64
+}
+
 // RateCardInsert is a card the console makes.
 type RateCardInsert struct {
 	Name, Kind, Type, Currency string
@@ -91,7 +102,10 @@ type RateCardInsert struct {
 }
 
 // RateDestination is one destination's chain on a card; an empty field
-// (spaces trimmed) is matched as NULL.
+// (spaces trimmed) is matched as NULL. Only rows that name no short code
+// (match_sender, config/0186, retired 19 Nov 2026) are a destination's
+// chain: a row made for one short code is never versioned into an
+// any-sender price.
 type RateDestination struct {
 	CardID           int64
 	MCC, MNC, Prefix string
@@ -124,6 +138,9 @@ type RateInsert struct {
 	Price, Tax       string
 	ValidFrom        time.Time
 	Effective        NullTime
+	// CreatedBy is who made the row (config/0186). match_sender is not
+	// written (retired 19 Nov 2026).
+	CreatedBy string
 }
 
 // RateCloseRow is what closing a price looks at.

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"github.com/yakugate/yakugate/internal/brand"
 	"sort"
 	"strings"
 	"time"
@@ -276,7 +277,7 @@ func (p *Process) drawTop(st *topState) {
 	if p.mon.live() {
 		src = "" // the summary says how the ask went
 	}
-	title := fmt.Sprintf(" Yakugate monitor · %s · %s UTC · %s · %s", mode, o.Time.Format("15:04:05"), src, host)
+	title := fmt.Sprintf(" "+brand.Name()+" monitor · %s · %s UTC · %s · %s", mode, o.Time.Format("15:04:05"), src, host)
 	title = strings.Replace(title, " ·  · ", " · ", 1)
 	add(topInv + cell(title, w) + topReset)
 	if st.err != nil {

@@ -2,7 +2,9 @@
 // each SQL store database if missing, applies that store's migrations (tracked
 // in schema_migrations, version-prefixed per store), and seeds demo/fixtures.
 //
-// Four stores: config, queue (incl. hlr + api_tokens), hot, cold(filesystem).
+// Five stores: config, queue (incl. hlr + api_tokens), hot, cold(filesystem),
+// and campaign (bulk campaigns, 19 Nov 2026; only when YAKU_CAMPAIGN_DSN is
+// set).
 // MySQL and SQL Server (since step 4 of the DAL plan) are auto-provisioned,
 // each from its own folder (migrations/<store>/mysql, …/mssql); mongo and
 // redis are applied manually.
@@ -72,6 +74,15 @@ func EnsureTo(ctx context.Context, cfg config.Config, out io.Writer) error {
 			backend config.Backend
 			dsn     string
 		}{"hlr", hb, hd})
+	}
+	// The campaign store (bulk campaigns, 19 Nov 2026): its own database and
+	// migration set, built only when campaigns are on (YAKU_CAMPAIGN_DSN).
+	if cb, cd := cfg.CampaignStore(); builds(cb) {
+		stores = append(stores, struct {
+			name    string
+			backend config.Backend
+			dsn     string
+		}{"campaign", cb, cd})
 	}
 	for _, s := range stores {
 		if !builds(s.backend) || s.dsn == "" {
@@ -236,8 +247,58 @@ func applyMigrations(ctx context.Context, sch dal.Schema, store string, backend 
 	} else {
 		log.Printf("%s store: applied %d migration(s)", store, ran)
 	}
+	if err := markAdminCarried(ctx, sch, store, dir, names, applied, log); err != nil {
+		return err
+	}
 	// The tables cloned from a template are brought up to it.
 	return sch.SyncClones(ctx, log)
+}
+
+// markAdminCarried records in schema_migrations the Admin API migrations
+// this store's files carry (17 Nov 2026, the portal repo split off): on SQL
+// Server the engine builds the Admin API's tables, and the Admin API, which no
+// longer sits beside the engine's files, checks these rows before it starts
+// (p13-backend/src/db/migrate.js). A file's "-- admin-twin: X" line is the row
+// "admin/X", the row the Admin API writes itself on MySQL; the base's
+// "-- admin-head: X" line is "admin-head/X" (every Admin API file up to X).
+// Every file here has been applied by now, so all are marked, the ones applied
+// before this step existed included. MySQL files carry no such lines.
+func markAdminCarried(ctx context.Context, sch dal.Schema, store, dir string, names []string, applied map[string]bool, log *logging.Logger) error {
+	added := 0
+	for _, name := range names {
+		body, err := migrations.FS.ReadFile(dir + "/" + name)
+		if err != nil {
+			return fmt.Errorf("bootstrap: read %s/%s: %w", store, name, err)
+		}
+		for _, v := range adminCarried(string(body)) {
+			if applied[v] {
+				continue
+			}
+			if err := sch.Mark(ctx, v); err != nil {
+				return err
+			}
+			added++
+		}
+	}
+	if added > 0 {
+		log.Printf("%s store: recorded %d Admin API migration mark(s) for the Admin API's start check", store, added)
+	}
+	return nil
+}
+
+// adminCarried reads a migration file's "-- admin-head: X" and
+// "-- admin-twin: X" lines as the schema_migrations rows that stand for them.
+func adminCarried(body string) []string {
+	var out []string
+	for _, line := range strings.Split(body, "\n") {
+		t := strings.TrimSpace(line)
+		if f, ok := strings.CutPrefix(t, "-- admin-head:"); ok && strings.TrimSpace(f) != "" {
+			out = append(out, "admin-head/"+strings.TrimSpace(f))
+		} else if f, ok := strings.CutPrefix(t, "-- admin-twin:"); ok && strings.TrimSpace(f) != "" {
+			out = append(out, "admin/"+strings.TrimSpace(f))
+		}
+	}
+	return out
 }
 
 // seedInto applies an idempotent seed to one store's database once per

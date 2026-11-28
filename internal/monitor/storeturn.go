@@ -7,15 +7,27 @@ package monitor
 //
 // Now any role may read them: on every push a process takes or keeps its
 // deployment's turn, and only the holder adds `stores` to its snapshot. The
-// turn is a key in the main Redis (this version needs MySQL and Redis both:
-// Saleem, 2026-10-26, so there is no turn without Redis). It is held for
-// storeTurnHolds push intervals and renewed at every push, so when the holder
-// stops another role takes it a few intervals later.
+// turn is a key in the main Redis. It is held for storeTurnHolds push
+// intervals and renewed at every push, so when the holder stops another role
+// takes it a few intervals later.
+//
+// WITHOUT Redis (a database-only install; Saleem, 11 Nov 2026: "can this be
+// done in memory, at least something is better than nothing, when db only no
+// redis") there is no key to take, and nobody read the stores: Monitoring →
+// Stores stayed empty and no store event was ever raised. Now the reader is
+// worked out in memory: every process of a gateway reads the same settings,
+// so each one knows the gateway's roles (YAKU_ROLES, empty = all), and the
+// first of storeReaderOrder among them reads (memoryReader). No process asks
+// another. What this cannot do that the Redis turn does: move when the reader
+// stops (the panel is empty until it runs again), or tell apart two copies of
+// one role run as separate units (both read: a store read twice a push).
 // The first reading after a move has no rates (they are worked out between
 // two reads), as after a restart.
 
 import (
 	"context"
+	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -60,13 +72,53 @@ type storeTurn struct {
 	hold  time.Duration
 	rdb   dal.LiveStatus
 	build func() StoreReader
+	// alone: no Redis; this process is its gateway's reader by memoryReader.
+	alone bool
 
 	reader StoreReader
 }
 
+// storeReaderOrder is who reads the stores when there is no Redis to take
+// turns in: the first of these the gateway runs. Any role can read.
+var storeReaderOrder = []string{"http-server", "smpp-server", "dlr", "mo", "db-worker", "http-vendor",
+	"smpp-vendor", "pull-vendor", "blackhole", "retention", "backup", "abuse-monitor", "bulk-run", "bulk-prep"}
+
+// memoryReader is the role that reads the stores without Redis, from the
+// gateway's roles setting (YAKU_ROLES: a comma list; empty = every role).
+func memoryReader(rolesSetting string) string {
+	run := map[string]bool{}
+	var first string
+	for _, r := range strings.Split(rolesSetting, ",") {
+		r = strings.ToLower(strings.TrimSpace(r))
+		if r == "" {
+			continue
+		}
+		if first == "" {
+			first = r
+		}
+		run[r] = true
+	}
+	if len(run) == 0 {
+		return storeReaderOrder[0]
+	}
+	for _, r := range storeReaderOrder {
+		if run[r] {
+			return r
+		}
+	}
+	return first
+}
+
 func newStoreTurn(role, instance string, every time.Duration, rdb dal.LiveStatus, build func() StoreReader) *storeTurn {
-	if build == nil || rdb == nil {
+	if build == nil {
 		return nil
+	}
+	if rdb == nil {
+		// No Redis: worked out in memory, the same in every process.
+		if role != memoryReader(os.Getenv("YAKU_ROLES")) {
+			return nil
+		}
+		return &storeTurn{me: role + "/" + instance, build: build, alone: true}
 	}
 	d := DeploymentInfo()
 	scope := d.ID
@@ -95,6 +147,9 @@ func (t *storeTurn) section(ctx context.Context) *storewatch.Section {
 // live view's TakeStoreTurn: one script, storewatch:turn@<scope>). An error
 // is "not mine": a Redis that cannot be asked must not make two readers.
 func (t *storeTurn) take(ctx context.Context) bool {
+	if t.alone {
+		return true
+	}
 	c, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	ok, err := t.rdb.TakeStoreTurn(c, t.scope, t.me, t.hold)

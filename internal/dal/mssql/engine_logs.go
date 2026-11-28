@@ -17,10 +17,13 @@ var (
 	stLogAccounts = addEngine("log_settings.accounts", `SELECT `+wholeTable+` username, log_config FROM sms_service_config`)
 	stLogVendors  = addEngine("log_settings.vendors", `SELECT `+wholeTable+` cid, log_config FROM vendors`)
 	stLogMasters  = addEngine("log_settings.masters", `
-		SELECT a.username, c.master_number
-		  FROM sms_service_config a JOIN companies c ON c.id = a.company_id
-		 WHERE c.master_number IS NOT NULL AND c.master_number <> ''`)
+		SELECT a.username, m.sender, m.master_number
+		  FROM sender_master_numbers m JOIN sms_service_config a ON a.id = m.account_id
+		 WHERE m.master_number <> ''`)
 	stLogSystem = addEngine("log_settings.system", `SELECT log_config FROM system_log_config WHERE id = 1`)
+	// The wire log's switches (config/0176-0177).
+	stWireAccounts = addEngine("log_settings.wire_accounts", `SELECT id FROM sms_service_config WHERE wire_log = 1`)
+	stWireVendors  = addEngine("log_settings.wire_vendors", `SELECT id FROM vendors WHERE wire_log = 1`)
 
 	stCapturesHere = addEngine("captures.running_here", captureSelect(runningHere))
 	stCapturesAny  = addEngine("captures.running_any", captureSelect(runningAny))
@@ -77,22 +80,26 @@ func (s *LogSettings) named(ctx context.Context, q string) ([]dal.NamedLogConfig
 	return out, rows.Err()
 }
 
-// AccountMasters is username -> the master number of the account's company.
-func (s *LogSettings) AccountMasters(ctx context.Context) (map[string]string, error) {
+// SenderMasters is username -> sender -> master number (config/0181).
+func (s *LogSettings) SenderMasters(ctx context.Context) (map[string]map[string]string, error) {
 	rows, err := s.db.QueryContext(ctx, stLogMasters.SQL)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := map[string]string{}
+	out := map[string]map[string]string{}
 	for rows.Next() {
-		var name, master string
-		if err := rows.Scan(&name, &master); err != nil {
+		var name, sender, master string
+		if err := rows.Scan(&name, &sender, &master); err != nil {
 			return nil, err
 		}
-		if name != "" {
-			out[name] = master
+		if name == "" || sender == "" {
+			continue
 		}
+		if out[name] == nil {
+			out[name] = map[string]string{}
+		}
+		out[name][sender] = master
 	}
 	return out, rows.Err()
 }
@@ -221,3 +228,31 @@ func (s *LogSettings) TrimCaptureRecords(ctx context.Context, ids []int64, maxRe
 }
 
 var _ dal.LogSettings = (*LogSettings)(nil)
+
+// WireSwitches reads the accounts and vendors whose wire log is on.
+func (l *LogSettings) WireSwitches(ctx context.Context) (accounts, vendors []int64, err error) {
+	if accounts, err = readIDs(ctx, l.db, stWireAccounts.SQL); err != nil {
+		return nil, nil, err
+	}
+	if vendors, err = readIDs(ctx, l.db, stWireVendors.SQL); err != nil {
+		return nil, nil, err
+	}
+	return accounts, vendors, nil
+}
+
+func readIDs(ctx context.Context, db *sql.DB, q string) ([]int64, error) {
+	rows, err := db.QueryContext(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}

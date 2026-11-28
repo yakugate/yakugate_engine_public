@@ -249,7 +249,7 @@ func RunLogSettings(t *testing.T, l dal.LogSettings, o LogSettingsOpts) {
 	if _, err := l.VendorLogConfigs(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.AccountMasters(ctx); err != nil {
+	if _, err := l.SenderMasters(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := l.SystemLogConfig(ctx); err != nil && !errors.Is(err, dal.ErrNoRows) {
@@ -329,7 +329,7 @@ func RunChangeMarks(t *testing.T, m dal.ChangeMarks, table string, touch func())
 // read, on a store migrated by the gateway: each answers without an error.
 func RunEngineReads(t *testing.T, e *dal.EngineConfig) {
 	ctx := context.Background()
-	if _, err := e.VendorSends.MaxAttempts(ctx); err != nil {
+	if _, err := e.VendorSends.RouteRetries(ctx); err != nil {
 		t.Fatal(err)
 	}
 	_ = e.VendorSends.SplitModes(ctx)
@@ -379,6 +379,36 @@ func RunHLRCopies(t *testing.T, c dal.HLRCopies, cleanup func(msisdn string)) {
 
 // RunHLRShardWriter is the shard writer's contract: a number is written into
 // its shard and written again (the upsert), and read reads it back.
+// RunHLRLookupMany is a batch read's contract (20 Nov 2026): the numbers of
+// put found as one lookup finds them, one not there and one of a shard with
+// no table left out. put writes a number into its shard.
+func RunHLRLookupMany(t *testing.T, many func(ctx context.Context, msisdns []string) (map[string]dal.HLRRow, error),
+	one func(msisdn string) (dal.HLRRow, bool), put func(dal.HLRRow), shard string) {
+	ctx := context.Background()
+	base := time.Now().UnixNano() % 1e7
+	var nums []string
+	for i := int64(0); i < 3; i++ {
+		n := fmt.Sprintf("%s%08d", shard, base+i)
+		nums = append(nums, n)
+		put(dal.HLRRow{MSISDN: n, MCC: "410", MNC: fmt.Sprintf("0%d", i+1), Ported: i == 1, OperatorName: "Op"})
+	}
+	missing := fmt.Sprintf("%s%08d", shard, base+5)
+	noTable := "0000000000001"
+	got, err := many(ctx, append(append([]string{}, nums...), missing, noTable))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("found %d, want 3: %v", len(got), got)
+	}
+	for _, n := range nums {
+		want, ok := one(n)
+		if !ok || got[n] != want {
+			t.Fatalf("%s: many %+v, one %+v (%v)", n, got[n], want, ok)
+		}
+	}
+}
+
 func RunHLRShardWriter(t *testing.T, w dal.HLRShardWriter, shard string, read func(msisdn string) (mcc, mnc string, ported bool)) {
 	ctx := context.Background()
 	num := fmt.Sprintf("%s%08d", shard, time.Now().UnixNano()%1e8)

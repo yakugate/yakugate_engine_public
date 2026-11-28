@@ -59,6 +59,10 @@ type SubmitAnswer struct {
 	// "check if we save vendor responses and requests in raw for mt, if not
 	// then save them too"); nil for SMPP and for a write with no call.
 	Call *VendorCall `json:"vc,omitempty"`
+	// Bundle is what SMS bundles paid for the message when its account is
+	// charged on submit (hot/0087): on the accepted answer of its vendor,
+	// set by the record writer from the message (Message.BundleOn).
+	Bundle *BundleMark `json:"bd,omitempty"`
 }
 
 // VendorCall is one call to an HTTP vendor as it went: the request (method,
@@ -100,3 +104,12 @@ func TryOf(m Message) int { return m.Attempts + 1 }
 
 // Ref is the record of the message the answer is about.
 func (a SubmitAnswer) Ref() RecordRef { return RecordRef{MsgID: a.MsgID, CompanyID: a.CompanyID} }
+
+// BundleArgs are a record's bundle columns (hot/0087): bundle_id,
+// bundle_units, bundle_left; NULLs for no bundle.
+func BundleArgs(b *BundleMark) (id, units, left any) {
+	if b == nil || b.ID == 0 || b.Units <= 0 {
+		return nil, nil, nil
+	}
+	return b.ID, b.Units, b.Left
+}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"strings"
 
+	"github.com/oklog/ulid/v2"
 	"github.com/yakugate/yakugate/internal/model"
 	"github.com/yakugate/yakugate/internal/pipeline"
 	"github.com/yakugate/yakugate/internal/platform/logging"
@@ -17,11 +18,16 @@ import (
 // recordReject persists one refused SMPP submit — parity with P1-REJECTLOG
 // (2026-07-26). Fire-and-forget on its own context, same as the HTTP edge: a
 // slow hot store must never delay the submit_sm_resp.
-func (p *Process) recordReject(src *model.Message, acct *refdata.Account, rej *pipeline.Reject, ip string) {
+func (p *Process) recordReject(src *model.Message, acct *refdata.Account, rej *pipeline.Reject, ip string) (id string) {
 	if p.rejects == nil || src == nil {
-		return
+		return ""
 	}
 	m := *src
+	// Its id now, not when it is written: the wire log files the refused
+	// submit_sm under it (wireRefused).
+	if m.ID == "" {
+		m.ID = ulid.Make().String()
+	}
 	m.Status = model.StatusRejected
 	// Same shape as the HTTP edge: the operator-only detail rides its own
 	// column, never onto the wire. An ESME only sees the command_status.
@@ -30,6 +36,11 @@ func (p *Process) recordReject(src *model.Message, acct *refdata.Account, rej *p
 	m.StatusCode = rej.Code
 	m.IPAddress = ip
 	m.Ingress = model.TransportSMPP
+	// A refusal before the pipeline stamped it (validate is its first stage)
+	// still carries its sender's transaction type (hot/0086).
+	if m.MsgType == "" && acct != nil {
+		m.MsgType = acct.MsgTypeOf(m.Sender)
+	}
 	// The refused text, as the company's privacy keeps it (hot/0057).
 	pipeline.KeepRejectText(&m, acct)
 	if info, err := json.Marshal(map[string]string{
@@ -38,6 +49,7 @@ func (p *Process) recordReject(src *model.Message, acct *refdata.Account, rej *p
 		m.RequestInfo = string(info)
 	}
 	p.putReject(m)
+	return m.ID
 }
 
 // putReject hands one refusal record to the bounded queue (rejectlog), never
@@ -68,11 +80,12 @@ func (p *Process) putReject(m model.Message) {
 // table and summary as every refusal: the account's company when the bind
 // has one, else company 0. body is the decoded submit when it could be read
 // (nil otherwise), for the sender and the number.
-func (p *Process) recordSubmitRefusal(s *session, body *pdu.SubmitSMBody, code, detail string) {
+func (p *Process) recordSubmitRefusal(s *session, seq uint32, body *pdu.SubmitSMBody, code, detail string) {
 	if p.rejects == nil {
 		return
 	}
 	m := model.Message{
+		ID:           ulid.Make().String(),
 		Status:       model.StatusRejected,
 		RejectReason: code + ": " + detail,
 		Ingress:      model.TransportSMPP,
@@ -84,12 +97,14 @@ func (p *Process) recordSubmitRefusal(s *session, body *pdu.SubmitSMBody, code, 
 	}
 	if acct := p.liveAccount(s); acct != nil {
 		m.AccountID, m.CompanyID, m.Username = acct.ID, acct.CompanyID, acct.Username
+		m.MsgType = acct.MsgTypeOf(m.Sender) // its sender's transaction type (hot/0086)
 		if p.stats != nil {
 			p.stats.Message(acct.Username, 1, false)
 			p.stats.RejectReason(code)
 		}
 	}
 	p.putReject(m)
+	p.wireRefused(s, seq, m.ID) // the wire log (12 Nov 2026)
 }
 
 // reasonCode extracts the reason CODE from a "CODE: detail" reject string —
@@ -127,6 +142,14 @@ func statusFor(reason string) uint32 {
 	case strings.HasPrefix(reason, "RATE_LIMIT_EXCEEDED"):
 		return pdu.ESME_RTHROTTLED
 	case strings.HasPrefix(reason, "INSUFFICIENT_BALANCE"):
+		return pdu.VInsufficientBal
+	// A bundle_only account whose bundles do not cover the message (19 Nov
+	// 2026): the client is told as for an insufficient balance.
+	case strings.HasPrefix(reason, "NO_BUNDLE_UNITS"):
+		return pdu.VInsufficientBal
+	// A postpaid company at its credit limit in stop mode (config/0196, 19
+	// Nov 2026): told as for an insufficient balance.
+	case strings.HasPrefix(reason, "CREDIT_LIMIT"):
 		return pdu.VInsufficientBal
 	case strings.HasPrefix(reason, "QUOTA_EXHAUSTED"):
 		return pdu.VQuotaExhausted

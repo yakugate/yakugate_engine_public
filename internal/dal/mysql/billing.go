@@ -105,6 +105,18 @@ var (
 		        COALESCE(dlr_buying_rate_card_id,0), COALESCE(dlr_selling_rate_card_id,0),
 		        COALESCE(vendor_id,0), COALESCE(direction,'MT'), send_plan
 		 FROM routes`, false)
+	// How each account pays (config/0192): the accounts that do not pay
+	// bundle first.
+	stBundleUses = BillingStmts.Add("billing.bundle_uses",
+		`SELECT id, bundle_use FROM sms_service_config WHERE bundle_use <> 'bundle_first'`, false)
+	stPromoSellCards = BillingStmts.Add("billing.promo_sell_cards",
+		`SELECT id, COALESCE(default_mt_promo_rate_card_id,0), COALESCE(default_mo_promo_rate_card_id,0)
+		 FROM sms_service_config
+		 WHERE default_mt_promo_rate_card_id IS NOT NULL OR default_mo_promo_rate_card_id IS NOT NULL`, false)
+	stRateSenders = BillingStmts.Add("billing.rate_senders",
+		`SELECT id, match_sender FROM rate_card_rates WHERE match_sender IS NOT NULL AND match_sender <> ''`, false)
+	stRulePromo = BillingStmts.Add("billing.rule_promo",
+		`SELECT id, promo_selling_rate_card_id FROM routes WHERE promo_selling_rate_card_id IS NOT NULL`, false)
 	stRateVendors = BillingStmts.Add("billing.rate_vendors",
 		`SELECT id, COALESCE(default_mt_buying_rate_card_id,0),
 		        COALESCE(default_mo_buying_rate_card_id,0),
@@ -141,13 +153,14 @@ var (
 
 const (
 	usageRowsHead = `INSERT INTO usage_buckets
-			(bucket_start, side, company_id, account_id, vendor_id, kind, model, currency,
-			 card_currency, company_currency, fx_rate, items, parts, amount,
+			(bucket_start, side, company_id, account_id, vendor_id, sender, msg_type, bundle_id, kind, model, currency,
+			 card_currency, company_currency, fx_rate, items, parts, bundle_units, amount,
 			 card_amount, company_amount, base_amount, conv_missing, base_missing)
 			VALUES `
-	usageRow      = "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+	usageRow      = "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
 	usageRowsTail = `
 			ON DUPLICATE KEY UPDATE items = items + VALUES(items), parts = parts + VALUES(parts),
+			bundle_units = bundle_units + VALUES(bundle_units),
 			amount = amount + VALUES(amount),
 			card_amount = IF(VALUES(card_amount) IS NULL, card_amount, COALESCE(card_amount, 0) + VALUES(card_amount)),
 			company_amount = IF(VALUES(company_amount) IS NULL, company_amount, COALESCE(company_amount, 0) + VALUES(company_amount)),
@@ -350,6 +363,12 @@ func (s *BillingStore) HoldRows(ctx context.Context, reference string) (int, err
 // Book writes a batch in one transaction: the guard row, then one
 // multi-row upsert into usage_buckets (rows in the order given).
 func (s *BillingStore) Book(ctx context.Context, guard string, rs []dal.UsageRow) (bool, error) {
+	return s.BookUsed(ctx, guard, rs, nil)
+}
+
+// BookUsed is Book that also moves bundles.units_used by used, in the same
+// transaction (dal.BundleUsageBooks).
+func (s *BillingStore) BookUsed(ctx context.Context, guard string, rs []dal.UsageRow, used map[int64]int64) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -362,9 +381,105 @@ func (s *BillingStore) Book(ctx context.Context, guard string, rs []dal.UsageRow
 		}
 		return false, err
 	}
+	if err := writeUsageTx(ctx, tx, rs, used); err != nil {
+		return false, err
+	}
+	return false, tx.Commit()
+}
+
+// BookOnce is BookUsed for a batch with events marked once
+// (dal.UsageOnceBooks, usage_once, config/0204; RETEST-F1).
+func (s *BillingStore) BookOnce(ctx context.Context, guard string, keys []dal.OnceKey,
+	build func(seen map[dal.OnceKey]bool) ([]dal.UsageRow, map[int64]int64)) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op after Commit
+	if _, err := tx.ExecContext(ctx, stUsageGuard.SQL, guard); err != nil {
+		var me *mysqldrv.MySQLError
+		if errors.As(err, &me) && me.Number == 1062 {
+			return true, nil
+		}
+		return false, err
+	}
+	seen, err := claimOnceTx(ctx, tx, keys)
+	if err != nil {
+		return false, err
+	}
+	rs, used := build(seen)
+	if err := writeUsageTx(ctx, tx, rs, used); err != nil {
+		return false, err
+	}
+	return false, tx.Commit()
+}
+
+var (
+	stUsageOnceSeen = BillingStmts.Add("billing.usage_once_seen",
+		"SELECT msg_id, side, kind FROM usage_once WHERE (msg_id, side, kind) IN (<keys>) FOR UPDATE", false)
+	stUsageOnceAdd = BillingStmts.Add("billing.usage_once_add",
+		"INSERT INTO usage_once (msg_id, side, kind) VALUES <keys>", false)
+)
+
+// claimOnceTx reads which keys an earlier booking holds (locking them) and
+// writes the others, in tx. A store without usage_once (before config/0204)
+// claims nothing and answers none seen.
+func claimOnceTx(ctx context.Context, tx *sql.Tx, keys []dal.OnceKey) (map[dal.OnceKey]bool, error) {
+	seen := map[dal.OnceKey]bool{}
+	var fresh []dal.OnceKey
+	for from := 0; from < len(keys); from += 500 {
+		part := keys[from:min(from+500, len(keys))]
+		args := make([]any, 0, len(part)*3)
+		for _, k := range part {
+			args = append(args, k.Msg, k.Side, k.Kind)
+		}
+		q := strings.Replace(stUsageOnceSeen.SQL, "<keys>", strings.TrimSuffix(strings.Repeat("(?,?,?),", len(part)), ","), 1)
+		rows, err := tx.QueryContext(ctx, q, args...)
+		if err != nil {
+			if isNoSuchTable(err) {
+				return map[dal.OnceKey]bool{}, nil
+			}
+			return nil, err
+		}
+		for rows.Next() {
+			var k dal.OnceKey
+			if err := rows.Scan(&k.Msg, &k.Side, &k.Kind); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			seen[k] = true
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	for _, k := range keys {
+		if !seen[k] {
+			fresh = append(fresh, k)
+		}
+	}
+	for from := 0; from < len(fresh); from += 500 {
+		part := fresh[from:min(from+500, len(fresh))]
+		args := make([]any, 0, len(part)*3)
+		for _, k := range part {
+			args = append(args, k.Msg, k.Side, k.Kind)
+		}
+		q := strings.Replace(stUsageOnceAdd.SQL, "<keys>", strings.TrimSuffix(strings.Repeat("(?,?,?),", len(part)), ","), 1)
+		if _, err := tx.ExecContext(ctx, q, args...); err != nil {
+			return nil, err
+		}
+	}
+	return seen, nil
+}
+
+// writeUsageTx upserts a batch's usage rows and moves units_used by used,
+// in tx (BookUsed's and BookOnce's writes).
+func writeUsageTx(ctx context.Context, tx *sql.Tx, rs []dal.UsageRow, used map[int64]int64) error {
 	if len(rs) > 0 {
 		var sb strings.Builder
-		args := make([]any, 0, len(rs)*19)
+		args := make([]any, 0, len(rs)*23)
 		for i, r := range rs {
 			if i > 0 {
 				sb.WriteByte(',')
@@ -374,14 +489,19 @@ func (s *BillingStore) Book(ctx context.Context, guard string, rs []dal.UsageRow
 			if r.Conv {
 				card, own, base = unitsStr(r.CardUnits), unitsStr(r.CompanyUnits), unitsStr(r.BaseUnits)
 			}
-			args = append(args, r.Bucket, r.Side, r.Company, r.Account, r.Vendor, r.Kind, r.Model, r.Currency,
-				r.CardCurrency, r.CompanyCurrency, r.FX, r.Items, r.Parts, unitsStr(r.Units), card, own, base, r.ConvMissing, r.BaseMissing)
+			args = append(args, r.Bucket, r.Side, r.Company, r.Account, r.Vendor, r.Sender, r.MsgType, r.BundleID, r.Kind, r.Model, r.Currency,
+				r.CardCurrency, r.CompanyCurrency, r.FX, r.Items, r.Parts, r.BundleUnits, unitsStr(r.Units), card, own, base, r.ConvMissing, r.BaseMissing)
 		}
 		if _, err := tx.ExecContext(ctx, usageRowsHead+sb.String()+usageRowsTail, args...); err != nil {
-			return false, err
+			return err
 		}
 	}
-	return false, tx.Commit()
+	if len(used) > 0 {
+		if err := addUsedTx(ctx, tx, used); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Away says a booking failed for a reason that is not the events' own:
@@ -464,12 +584,16 @@ func (s *BillingStore) VendorPoints(ctx context.Context) (map[int64]string, erro
 // database clock. One round trip.
 func (s *BillingStore) RateMark(ctx context.Context) (dal.RateMark, error) {
 	var now sql.NullString
-	var n [5]int64
-	var last [5]sql.NullString
+	var n [7]int64
+	var last [7]sql.NullString
 	if err := s.db.QueryRowContext(ctx, stRateMark.SQL).Scan(&now,
 		&n[0], &last[0], &n[1], &last[1], &n[2], &last[2], &n[3], &last[3], &n[4], &last[4]); err != nil {
 		return dal.RateMark{}, err
 	}
+	// The rules' and the vendors' cards per short code (config/0194),
+	// read apart.
+	n[5], last[5] = s.senderMark(ctx, stBillRouteSenderMark.SQL)
+	n[6], last[6] = s.senderMark(ctx, stBillVendorSenderMark.SQL)
 	m := dal.RateMark{Now: now.String, NowOK: now.Valid, Count: n}
 	for i := range last {
 		m.Last[i], m.LastOK[i] = last[i].String, last[i].Valid
@@ -560,6 +684,30 @@ func (s *BillingStore) ReadRates(ctx context.Context, closedSince time.Time) (da
 		}
 	}
 	vr.Close()
+	// The rates per short code and the rules' Promotional cards (config/0186),
+	// read apart: a store without the columns prices as before.
+	out.RateSenders, out.RulePromo = map[int64]string{}, map[int64]int64{}
+	if rs, err := s.db.QueryContext(ctx, stRateSenders.SQL); err == nil {
+		for rs.Next() {
+			var id int64
+			var v string
+			if rs.Scan(&id, &v) == nil {
+				out.RateSenders[id] = v
+			}
+		}
+		rs.Close()
+	}
+	if rp, err := s.db.QueryContext(ctx, stRulePromo.SQL); err == nil {
+		for rp.Next() {
+			var id, c int64
+			if rp.Scan(&id, &c) == nil {
+				out.RulePromo[id] = c
+			}
+		}
+		rp.Close()
+	}
+	out.RouteSenderCards = s.routeSenderCards(ctx)
+	out.VendorSenderCards = s.vendorSenderCards(ctx)
 	return out, nil
 }
 
@@ -657,4 +805,42 @@ func (s *BillingStore) RecentRates(ctx context.Context, keepSec int64) ([]dal.FX
 		}
 	}
 	return out, nil
+}
+
+// PromoSellCards is each account's Promotional selling cards (config/0186).
+func (s *BillingStore) PromoSellCards(ctx context.Context) (map[int64][2]int64, error) {
+	rows, err := s.db.QueryContext(ctx, stPromoSellCards.SQL)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64][2]int64{}
+	for rows.Next() {
+		var id, mt, mo int64
+		if err := rows.Scan(&id, &mt, &mo); err != nil {
+			return nil, err
+		}
+		out[id] = [2]int64{mt, mo}
+	}
+	return out, rows.Err()
+}
+
+// BundleUses is how each account pays (config/0192), the accounts that do
+// not pay bundle first.
+func (s *BillingStore) BundleUses(ctx context.Context) (map[int64]string, error) {
+	rows, err := s.db.QueryContext(ctx, stBundleUses.SQL)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]string{}
+	for rows.Next() {
+		var id int64
+		var use string
+		if err := rows.Scan(&id, &use); err != nil {
+			return nil, err
+		}
+		out[id] = use
+	}
+	return out, rows.Err()
 }

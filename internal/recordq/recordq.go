@@ -84,6 +84,12 @@ const (
 	// client an MO or a receipt, written many at a time, never changed.
 	KindMO  = "i" // Store.WriteMOs: an incoming message's mo_ row
 	KindTry = "y" // Store.WriteClientTries: a try to give a client an MO or a receipt (mo_sub_, dlr_sub_)
+	// The wire log (Saleem, 12 Nov 2026): every PDU and HTTP exchange of a
+	// message whose account or vendor keeps one, many at a time (wire_).
+	KindWire = "x" // Store.WriteWire
+	// The doors' refused calls (24 Nov 2026), many at a time
+	// (door_rejects_0_<day>); a task's lane is its row's id.
+	KindDoorReject = "q" // Store.WriteDoorRejects
 )
 
 // Task is one record write, as it waits in Redis.
@@ -774,6 +780,50 @@ func (c *Client) WriteClientTries(ctx context.Context, tries []dal.ClientTry, _ 
 	return c.putOrKeep(ctx, ts...)
 }
 
+// WriteWire queues wire rows (dal.WireRows), a KindWire task each, on their
+// message's lane.
+func (c *Client) WriteWire(ctx context.Context, rows []dal.WireRow, _ bool) error {
+	ts := make([]Task, 0, len(rows))
+	for _, r := range rows {
+		if r.MsgID == "" {
+			continue
+		}
+		if r.WireID == "" {
+			r.WireID = dal.NewTryID()
+		}
+		t, err := task(KindWire, r.MsgID, r)
+		if err != nil {
+			return err
+		}
+		t.Co = r.CompanyID
+		ts = append(ts, t)
+	}
+	if len(ts) == 0 {
+		return nil
+	}
+	return c.putOrKeep(ctx, ts...)
+}
+
+// WriteDoorRejects queues the doors' refused calls (dal.DoorRejectRows), a
+// KindDoorReject task each, on the lane of the row's own id.
+func (c *Client) WriteDoorRejects(ctx context.Context, rows []dal.DoorReject, _ bool) error {
+	ts := make([]Task, 0, len(rows))
+	for _, r := range rows {
+		if r.RejectID == "" {
+			r.RejectID = dal.NewTryID()
+		}
+		t, err := task(KindDoorReject, r.RejectID, r)
+		if err != nil {
+			return err
+		}
+		ts = append(ts, t)
+	}
+	if len(ts) == 0 {
+		return nil
+	}
+	return c.putOrKeep(ctx, ts...)
+}
+
 // Stats is a role's side of the queue for its status page: tasks it queued
 // since it started, tasks waiting in all (every role's), tasks it holds in
 // memory to be put again (kept.go), whether it is being told the queue is
@@ -892,3 +942,26 @@ func (q *Queue) Store() dal.RecordLanes { return q.l }
 
 // Lanes is how many lists this queue spreads its tasks over.
 func (q *Queue) Lanes() int { return q.lanes }
+
+// Pending says a message's record is still in the queue (not yet written by
+// a DB worker). A nil client has no queue: false.
+func (c *Client) Pending(ctx context.Context, msgID string) (bool, error) {
+	if c == nil || c.q == nil {
+		return false, nil
+	}
+	_, found, err := c.q.Pending(ctx, msgID)
+	return found, err
+}
+
+// WaitingBefore says a task queued before t still waits in the queue (the
+// DB worker has not reached what was queued then). A nil client: false.
+func (c *Client) WaitingBefore(ctx context.Context, t time.Time) (bool, error) {
+	if c == nil || c.q == nil {
+		return false, nil
+	}
+	at, ok := c.q.oldestHead(ctx)
+	if !ok {
+		return false, errors.New("the record queue cannot be read")
+	}
+	return at > 0 && at < t.UnixMilli(), nil
+}

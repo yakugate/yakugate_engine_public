@@ -42,6 +42,9 @@ func (p *Process) Run(ctx context.Context) error {
 	} else {
 		close(billDone)
 	}
+	if p.bundles != nil {
+		go p.sweepBundles(ctx)
+	}
 	if p.writer == nil {
 		if p.inert != "" && p.viaWorker {
 			p.log.Printf("NOT WRITING RECORDS: %s", p.inert)
@@ -117,6 +120,38 @@ func (p *Process) checkBillDurable(ctx context.Context) {
 		p.billDurable.Store(why)
 		if why != "" {
 			p.log.Printf("WARNING: %s", why)
+		}
+	}
+}
+
+// bundleSweepEvery is how often the SMS bundles are swept.
+const bundleSweepEvery = time.Minute
+
+// sweepBundles is the bundle sweep, each minute (billing.Bundles.Sweep):
+// every deployment's DB worker runs it, each step guarded by its row's
+// state, so two at once end, roll, mark and renew each bundle once (19 Nov
+// 2026: renewals; a use-up or an expiry a message meets is renewed at once
+// by the process that met it, the sweep is the safety net).
+func (p *Process) sweepBundles(ctx context.Context) {
+	t := time.NewTicker(bundleSweepEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		c, cancel := context.WithTimeout(ctx, 50*time.Second)
+		res, err := p.bundles.Sweep(c)
+		cancel()
+		if err != nil && ctx.Err() == nil {
+			p.log.Printf("bundle sweep: %v (tried again in a minute)", err)
+			continue
+		}
+		if res.Expired+res.Rolled+res.Flipped+res.Dropped+res.Renewed+res.Started+res.RenewFailed > 0 {
+			p.log.Printf("bundle sweep: %d expired, %d rolled (%d units), %d marked used up or active again, %d counters removed, "+
+				"%d renewed, %d queued renewals started, %d renewals not made",
+				res.Expired, res.Rolled, res.RolledUnits, res.Flipped, res.Dropped, res.Renewed, res.Started, res.RenewFailed)
 		}
 	}
 }

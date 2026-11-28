@@ -55,6 +55,20 @@ func MTReady(scope, vendor, sub string) string { return MTBase(scope, vendor) + 
 // MTDelayed is the delayed part of MTReady's queue.
 func MTDelayed(scope, vendor, sub string) string { return MTBase(scope, vendor) + ":" + sub + ":delayed" }
 
+// MTRetrying counts the items of MTReady's queue (ready and delayed) that are
+// retries (Retrying): a STRING, kept as items come and go (Saleem, 17 Nov
+// 2026: "on monitoring show retrying packets along with MT queue depth").
+// Removed when the queue is empty; read clamped to the queue's size.
+func MTRetrying(scope, vendor, sub string) string {
+	return MTBase(scope, vendor) + ":" + sub + ":retrying"
+}
+
+// Retrying says a queued message is a retry: tried before (attempts) or in a
+// later round of its rule (sendRound: a round moved to the next vendor starts
+// at attempt 0 there). The Monitoring screen's "Retrying" on every store
+// (store.VendorQueueStat.Tried).
+func Retrying(attempts, sendRound int) bool { return attempts > 0 || sendRound > 0 }
+
 // MTList is the set of a vendor's sub-queues that hold something.
 func MTList(scope, vendor string) string { return MTBase(scope, vendor) + ":list" }
 

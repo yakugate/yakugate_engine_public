@@ -30,6 +30,38 @@ func RunTrafficConfig(t *testing.T, tc *dal.TrafficConfig) {
 	if _, err := tc.MORules().MORoutes(ctx); err != nil {
 		t.Fatal(err)
 	}
+	// An account's company and default sell card read the account table
+	// (MIG-F7, 23 Nov 2026: the company was read from "accounts", dropped by
+	// config/0042, and the no_receipt sweep failed every minute). An account
+	// that is not there is ErrNoRows, never an error of the statement.
+	for name, read := range map[string]func(context.Context, int64) (int64, error){
+		"company": tc.AccountLookups().AccountCompany, "default sell card": tc.AccountLookups().DefaultSellCard,
+	} {
+		if _, err := read(ctx, -1); err != nil && err != dal.ErrNoRows {
+			t.Fatalf("an account's %s: %v", name, err)
+		}
+	}
+	// The pull vendors' reads (23 Nov 2026): served, and they read.
+	if p := tc.PullVendorRows(); p == nil {
+		t.Fatal("the vendor rows do not serve the pull vendors (dal.PullVendorRows)")
+	} else {
+		if err := p.PullVendors(ctx, "dalt-dep", func(r dal.PullVendorRow, err error) {
+			if err != nil {
+				t.Errorf("pull vendor row: %v", err)
+			}
+		}); err != nil {
+			t.Fatalf("pull vendors: %v", err)
+		}
+		stores, err := p.PullStores(ctx)
+		if err != nil {
+			t.Fatalf("pull stores: %v", err)
+		}
+		for cid, s := range stores {
+			if s != "" && s != dal.PullStoreDatabase && s != dal.PullStoreRedis {
+				t.Errorf("pull vendor %s: pull_store %q is not one of the words", cid, s)
+			}
+		}
+	}
 
 	t.Run("a health report is read back and forgotten", func(t *testing.T) {
 		h := tc.VendorHealth()

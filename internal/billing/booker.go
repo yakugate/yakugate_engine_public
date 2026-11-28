@@ -61,6 +61,30 @@ type Booker struct {
 	// balanceOf reads a company's balance as MySQL holds it (nil = db's
 	// balance of record); a test seam.
 	balanceOf func(ctx context.Context, company int64) (float64, error)
+
+	// credit counts a postpaid company's charges against its credit limit
+	// (credit.go, config/0196) at the moment its balance would move; nil =
+	// no credit limits.
+	credit *Credit
+}
+
+// SetCredit gives the booker the process's credit counts.
+func (b *Booker) SetCredit(c *Credit) {
+	if b != nil {
+		b.credit = c
+	}
+}
+
+// postpaid is what the events count on the company's credit limit (ledger
+// units).
+func postpaid(company int64, evs []Event) int64 {
+	var n int64
+	for _, e := range evs {
+		if !e.Empty() && e.Company == company {
+			n += e.Postpaid()
+		}
+	}
+	return n
 }
 
 // NewBooker books balances on live (the MAIN Redis) and events on q (this
@@ -139,7 +163,9 @@ func (b *Booker) Take(ctx context.Context, company int64, evs []Event) (Outcome,
 			return Booked, -1, onStore(StoreSQL, "balance and billing events", err)
 		case !ok:
 			return Short, -1, nil
-		case delta == 0:
+		}
+		b.credit.Count(ctx, company, postpaid(company, evs))
+		if delta == 0 {
 			return Booked, -1, nil
 		}
 		return Booked, left, nil
@@ -166,6 +192,7 @@ func (b *Booker) Take(ctx context.Context, company int64, evs []Event) (Outcome,
 		}
 		return Booked, -1, err
 	}
+	b.credit.Count(ctx, company, postpaid(company, evs))
 	return Booked, left, nil
 }
 
@@ -180,6 +207,10 @@ func (b *Booker) Book(ctx context.Context, company int64, evs []Event) error {
 		return err
 	}
 	if b.book != nil {
+		// The credit count first (one UPDATE): a booking that moves no
+		// balance is put again by its events alone (Queue), which count
+		// nothing again.
+		b.credit.Count(ctx, company, postpaid(company, evs))
 		// One transaction: both or neither. A booking that moves no balance
 		// is its events alone, which may always be put again.
 		if _, _, err := b.book.Move(ctx, company, delta, false, b.add(company, evs)); err != nil {
@@ -192,6 +223,9 @@ func (b *Booker) Book(ctx context.Context, company int64, evs []Event) error {
 			return &stepError{err: err}
 		}
 	}
+	// The balance step is done: a postpaid company's credit counts now (an
+	// events-only retry through Queue counts nothing again).
+	b.credit.Count(ctx, company, postpaid(company, evs))
 	if err := b.queue(ctx, company, evs); err != nil {
 		return &stepError{err: err, moved: true}
 	}
@@ -399,9 +433,9 @@ func (b *Booker) add(company int64, evs []Event) []dal.LaneAdd {
 // false when e has no such side.
 func half(e Event, sell bool) (Event, bool) {
 	if sell {
-		e.Buy = nil
+		e.Buy = nil // the bundle units are the sell side's
 	} else {
-		e.Sell = nil
+		e.Sell, e.Bundles = nil, nil
 	}
 	return e, !e.Empty()
 }
@@ -443,6 +477,9 @@ func (b *Booker) BookMany(ctx context.Context, items []Item) []error {
 		}
 	}
 	if b.book != nil {
+		// The credit counts first (an item Moved was counted at its first
+		// try; a retry of the rest goes through Queue, counting nothing).
+		b.credit.countMany(ctx, creditOf(items, errs))
 		// ONE transaction for every balance and every event of the batch.
 		var adds []dal.LaneAdd
 		for i, it := range items {
@@ -484,6 +521,10 @@ func (b *Booker) BookMany(ctx context.Context, items []Item) []error {
 			}
 		}
 	}
+	// The credit counts of the bookings whose balance step is done now, in
+	// one round trip: one whose balance step failed is booked again and
+	// counted then; one Moved was counted at its first try.
+	b.credit.countMany(ctx, creditOf(items, errs))
 	var adds []dal.LaneAdd
 	var queued []int
 	for i, it := range items {
@@ -504,6 +545,20 @@ func (b *Booker) BookMany(ctx context.Context, items []Item) []error {
 		}
 	}
 	return errs
+}
+
+// creditOf is what the items without an error, and not moved before, count
+// on their companies' credit limits (ledger units).
+func creditOf(items []Item, errs []error) map[int64]int64 {
+	out := map[int64]int64{}
+	for i, it := range items {
+		if errs[i] == nil && !it.Moved {
+			if n := postpaid(it.Company, it.Booking.Events); n != 0 {
+				out[it.Company] += n
+			}
+		}
+	}
+	return out
 }
 
 // BookAll books each booking of one company, one at a time.

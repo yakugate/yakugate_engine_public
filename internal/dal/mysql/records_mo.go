@@ -119,7 +119,7 @@ func (s *Store) insertMOs(ctx context.Context, tx *sql.Tx, table string, ms []mo
 		return nil, err
 	}
 	out := map[string]moRow{}
-	const cols = 23
+	const cols = 24
 	var args []any
 	n := 0
 	for _, m := range ms {
@@ -135,7 +135,7 @@ func (s *Store) insertMOs(ctx context.Context, tx *sql.Tx, table string, ms []mo
 		// an MT's accepted_at is (28 Oct 2026).
 		now := billingstore.IDTime(m.ID, time.Now())
 		rates := billing.RatesOf(m)
-		args = append(args, m.ID, m.AccountID, m.Sender, m.Destination, nsStr(m.Body), orStr(m.Encoding, "gsm7"), m.Segments,
+		args = append(args, m.ID, m.AccountID, m.Sender, m.Destination, recMsgType(m), nsStr(m.Body), orStr(m.Encoding, "gsm7"), m.Segments,
 			nz(m.RouteID), nz(m.VendorID), vendorProtocol(m.Transport), nsStr(m.MCC), nsStr(m.MNC), nsStr(m.ErrorCode),
 			int(privacyOf(m)), nsStr(m.QueueOwner), nsStr(deployment.ID()),
 			nz(rates.Sell), nz(rates.Buy), nsFx(rates.FX), nsFx(rates.BaseRate), nsFx(rates.BuyFX), nsFx(rates.BuyBase), ackAtArg(now))
@@ -149,7 +149,7 @@ func (s *Store) insertMOs(ctx context.Context, tx *sql.Tx, table string, ms []mo
 	}
 	row := "(" + placeholders(cols-1) + ",FROM_UNIXTIME(CAST(? AS DECIMAL(17,3))))"
 	_, err = tx.ExecContext(ctx, "INSERT INTO "+table+
-		` (msg_id,account_id,sender,destination,body,encoding,segments,route_id,vendor_id,vendor_protocol,mcc,mnc,error_code,
+		` (msg_id,account_id,sender,destination,msg_type,body,encoding,segments,route_id,vendor_id,vendor_protocol,mcc,mnc,error_code,
 		   mask_body,queue_owner,deployment_id,sell_rate_id,buy_rate_id,fx_rate,base_rate,buy_fx_rate,buy_base_rate,received_at)
 		 VALUES `+strings.TrimSuffix(strings.Repeat(row+",", n), ","), args...)
 	if err != nil {

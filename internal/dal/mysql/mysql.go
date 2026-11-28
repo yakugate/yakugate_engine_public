@@ -42,26 +42,10 @@ type Store struct {
 	depthMu   sync.Mutex
 	depthLast map[string]store.VendorQueueStat
 
-	// The most times a message may be claimed (attemptcap): Claim passes over
-	// one that has had its tries and leaves it due for the retry role.
-	capMu     sync.RWMutex
-	capGlobal int            // 0 = no cap, as before
-	capVendor map[string]int // by vendor cid; wins over capGlobal
-
 	// The database this store is on, for the names of its leases (TryLease).
 	leaseMu      sync.Mutex
 	leaseDB      string
 	leaseDBKnown bool
-}
-
-// SetAttemptCap sets the most times Claim hands a message out: global for
-// every queue, perVendor (by vendor cid) where a vendor has its own. A
-// message at its cap stays due and unclaimed — the retry role writes it off.
-// 0 = no cap. [attemptcap.Setter]
-func (s *Store) SetAttemptCap(global int, perVendor map[string]int) {
-	s.capMu.Lock()
-	s.capGlobal, s.capVendor = global, perVendor
-	s.capMu.Unlock()
 }
 
 // SetQueueOwner points the store at another deployment's queues — tests only;
@@ -158,9 +142,8 @@ func (s *Store) DB() *sql.DB {
 
 var identRe = regexp.MustCompile(`[^a-zA-Z0-9_]`)
 
-func queueTable(vendor string) string {
-	return "queue_" + strings.ToLower(identRe.ReplaceAllString(vendor, "_"))
-}
+// queueTable is a vendor's queue table (dal.QueueTableName, the one mapping).
+func queueTable(vendor string) string { return dal.QueueTableName(vendor) }
 
 func placeholders(n int) string { return strings.TrimRight(strings.Repeat("?,", n), ",") }
 
@@ -208,9 +191,23 @@ type rawDLREntry struct {
 	SellRateID int64   `json:"sell_rate,omitempty"`
 	BuyRateID  int64   `json:"buy_rate,omitempty"`
 	FX         float64 `json:"fx,omitempty"`
+	// What SMS bundles paid for the message this receipt delivered (an
+	// account charged on delivery; hot/0087): on the closing row only.
+	BundleID    int64 `json:"bundle_id,omitempty"`
+	BundleUnits int64 `json:"bundle_units,omitempty"`
+	BundleLeft  int64 `json:"bundle_left,omitempty"`
 	// Charge is what an older build put here (billing.ChargeMark JSON). Read
 	// by nothing now.
 	Charge string `json:"charge,omitempty"`
+}
+
+// bundleArgs are a receipt row's bundle columns (hot/0087): only on the row
+// that closed (and booked) its message.
+func bundleArgs(closing bool, id, units, left int64) (any, any, any) {
+	if !closing || id == 0 || units <= 0 {
+		return nil, nil, nil
+	}
+	return id, units, left
 }
 
 // statForStatus is the SMPP `stat:` word for one of the gateway's five

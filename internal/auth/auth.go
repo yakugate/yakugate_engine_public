@@ -19,6 +19,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yakugate/yakugate/internal/blockhist"
+	"github.com/yakugate/yakugate/internal/lockout"
 	"github.com/yakugate/yakugate/internal/pipeline"
 	"github.com/yakugate/yakugate/internal/refdata"
 	"github.com/yakugate/yakugate/internal/secrets"
@@ -337,8 +339,14 @@ func (a *Authenticator) fail(id, ip string, acct *refdata.Account, reason string
 	if acct != nil {
 		acctName = acct.Username
 	}
+	// The login block history (12 Nov 2026): what was tried from here, and
+	// each block this failure starts, with what is known of it.
+	blockhist.Failed(ip, id)
+	at := blockhist.Context{Address: ip, Account: acctName, Door: "http"}
 	if a.ipLock != nil && ip != "" {
-		if _, retry, level := a.ipLock.Fail("ip:" + ip); level >= 3 {
+		locked, retry, level := a.ipLock.Fail("ip:" + ip)
+		blockhist.Trip("ip:"+ip, locked, retry, level, lockout.Shares(a.ipLock), at)
+		if level >= 3 {
 			a.report(SecurityEvent{Type: EventLadderRung, Account: acctName, Identity: id, IP: ip,
 				Reason: "per-IP throttle ladder reached rung " + strconv.Itoa(level), Rung: level, RetryAfter: retry})
 		}
@@ -351,7 +359,9 @@ func (a *Authenticator) fail(id, ip string, acct *refdata.Account, reason string
 	// trips immediately once enough DISTINCT identities have failed from this
 	// address, same "answers the NEXT request" shape as the IP throttle above.
 	if a.spray != nil && ip != "" && id != "" {
-		if _, retry, level := a.spray.Observe(ip, id); level >= 3 {
+		tripped, retry, level := a.spray.Observe(ip, id)
+		blockhist.Trip(ip, tripped, retry, level, lockout.Shares(a.spray), at)
+		if level >= 3 {
 			a.report(SecurityEvent{Type: EventSprayBlocked, Account: acctName, Identity: id, IP: ip,
 				Reason: "credential-spray guard reached rung " + strconv.Itoa(level), Rung: level, RetryAfter: retry})
 		}
@@ -362,6 +372,7 @@ func (a *Authenticator) fail(id, ip string, acct *refdata.Account, reason string
 		return pipeline.NewReject(401, "AUTH_FAILED: "+reason)
 	}
 	locked, retry, level := a.lock.Fail(id)
+	blockhist.Trip(id, locked, retry, level, lockout.Shares(a.lock), at)
 	if level >= 3 {
 		a.report(SecurityEvent{Type: EventLadderRung, Account: acctName, Identity: id, IP: ip,
 			Reason: "identity lockout ladder reached rung " + strconv.Itoa(level), Rung: level, RetryAfter: retry})

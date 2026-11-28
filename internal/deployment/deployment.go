@@ -43,7 +43,16 @@ type Assignment struct {
 	MTThroughput  int    `json:"mt_throughput,omitempty"`
 	MOThroughput  int    `json:"mo_throughput,omitempty"`
 	DLRThroughput int    `json:"dlr_throughput,omitempty"`
+	// Sessions is how many binds an SMPP vendor opens on this deployment
+	// (Saleem, 12 Nov 2026: "we also need to set number of session per
+	// deployment", "defaults to 1", at least 1). 0 = not given = 1. A
+	// vendor's entry only; an account's has none.
+	Sessions int `json:"sessions,omitempty"`
 }
+
+// MaxSessions is the most binds a vendor may open on one deployment (the
+// Admin API's rule, services/deployments.js; change together).
+const MaxSessions = 64
 
 // legacyAll was a wildcard entry meaning "every gateway", briefly offered on
 // 2026-09-24 and withdrawn the same day: it could carry no throughput (there
@@ -143,6 +152,17 @@ func (l List) Rate(id string, k Kind) int {
 			continue
 		}
 		return a.rate(k)
+	}
+	return 0
+}
+
+// Sessions is how many binds an SMPP vendor opens on deployment id: that
+// entry's own number, 0 when it gives none (the caller opens 1).
+func (l List) Sessions(id string) int {
+	for _, a := range l {
+		if a.ID == id {
+			return a.Sessions
+		}
 	}
 	return 0
 }

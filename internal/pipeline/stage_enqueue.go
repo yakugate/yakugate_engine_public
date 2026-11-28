@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/yakugate/yakugate/internal/abuse"
@@ -48,6 +49,10 @@ type enqueueStage struct {
 	campaigns    CampaignNoter
 	abuse        AbuseNoter
 	accepted     AcceptRecorder // nil = no record at acceptance
+	// bulk is set for a bulk campaign's message (NewEnqueueOnly): its
+	// campaign, and whether its price was held when the campaign was
+	// approved. nil = live traffic.
+	bulk *BulkSend
 }
 
 // enqueueAccepted puts the message on its vendor queue and writes its record
@@ -68,6 +73,9 @@ func (s enqueueStage) enqueueAccepted(ctx context.Context, m model.Message) erro
 	if s.accepted != nil {
 		if err := s.accepted.WriteAccepted(ctx, []model.Message{m}); err != nil {
 			acceptRecordFailed.say(m.Vendor, err)
+			if s.bulk != nil && s.bulk.NoRecord != nil {
+				*s.bulk.NoRecord = true // a campaign's batch stops here (bulkrun.sendRows)
+			}
 		}
 	}
 	return nil
@@ -162,7 +170,7 @@ func (s enqueueStage) Run(ctx context.Context, e *Envelope) *Reject {
 	// rate cards, so it cannot reserve, cannot stop a loss, and would hand
 	// out messages nobody is charged for. A temporary refusal — the client
 	// sends again — on both doors.
-	if pr, ok := s.pricer.(interface{ Ready() bool }); ok && !pr.Ready() {
+	if pr, ok := s.pricer.(interface{ Ready() bool }); ok && !pr.Ready() && !s.bulk.held() {
 		return reject(503, "SERVICE_UNAVAILABLE")
 	}
 
@@ -178,14 +186,41 @@ func (s enqueueStage) Run(ctx context.Context, e *Envelope) *Reject {
 	// so a card set or changed after this moment never prices this message.
 	var quote billing.Quote
 	quoted := false
-	if qp, ok := s.pricer.(Quoter); ok && e.Account != nil {
+	if s.bulk.held() {
+		// A campaign's row: the price its prepare staged, as approved
+		// (Saleem, 19 Nov 2026: "the message is sent as approved").
+		quote, quoted = billing.ParseQuote(s.bulk.Quote)
+	} else if qp, ok := s.pricer.(Quoter); ok && e.Account != nil {
 		quote, quoted = qp.Quote(ctx, e)
 	}
 	// The terms the message is charged by, fixed with its price: the
 	// company's currency and the account's charge point. Every later moment
 	// that books its money reads them here (billing.Quote).
-	if quoted {
+	if quoted && !s.bulk.held() {
 		quote.Cur, quote.Point = e.Account.CompanyCurrency, billing.NormalPoint(e.Account.ChargePoint)
+	}
+	// How the account pays (bundle_use, config/0192), fixed with the price:
+	// every later moment reads it off the quote.
+	use := billing.BundleFirst
+	if e.Account != nil {
+		use = billing.NormalBundleUse(e.Account.BundleUse)
+	}
+	if quoted && use != billing.BundleFirst {
+		quote.Use = use
+	}
+	// The credit stage let a prepaid company with nothing on its balance
+	// through because bundles cover part of the message (CreditShort): now
+	// the price is known. Parts no card prices are free, so an unpriced
+	// message goes on (19 Nov 2026: it was refused 402 although nothing would
+	// be taken). A priced one charged at acceptance is decided by the hold
+	// below (the bundles first, then the balance for the rest); one charged
+	// later is refused as the gate refused it before.
+	if e.CreditShort && use == billing.BundleFirst && (!quoted || quote.MT != nil) && !s.bulk.held() {
+		_, events := s.reserve.(EventBooker)
+		if !(events && quoted && e.Account.CompanyID != 0 && quote.Point == billing.PointAcceptance) {
+			s.releaseDedup(ctx, e)
+			return reject(402, "INSUFFICIENT_BALANCE")
+		}
 	}
 	// The billing queue (issues 3 and 18; Saleem, 26 Oct 2026): what is
 	// decided now — the message's price when the account is charged at
@@ -193,24 +228,90 @@ func (s enqueueStage) Run(ctx context.Context, e *Envelope) *Reject {
 	// as events, moved (prepaid) and queued in ONE step. Refused whole when
 	// a prepaid balance does not cover it.
 	var booked []billing.Event
+	// SMS bundles (18 Nov 2026): an account charged at acceptance has the
+	// parts the bundles that cover the message can pay for taken now; only
+	// the rest is held from the balance (pay as you go). They ride the
+	// quote, so a difference in parts gives units back to the same bundles.
+	// A message no card prices is covered too (Saleem, 19 Nov 2026: "if
+	// bundle is there and active use bundle limits first then consume
+	// balance"): its units are booked with no money.
+	var bundleUses []billing.BundleUse
+	bc, _ := s.reserve.(BundleCoverer)
+	giveUnits := func() {
+		if bc != nil && len(bundleUses) > 0 {
+			bc.GiveBundles(ctx, bundleUses)
+		}
+	}
 	eb, events := s.reserve.(EventBooker)
-	if events && quoted && e.Account.CompanyID != 0 {
+	var heldEvs []billing.Event
+	if s.bulk.held() {
+		// A campaign's row: its money (or bundle units, or credit) was
+		// held when the campaign was approved. Its events are made now and
+		// queued for the usage books once the message is on its queue
+		// (queueHeld); nothing moves.
+		evs, r := s.heldEvents(e, &quote, quoted)
+		if r != nil {
+			return r
+		}
+		heldEvs = evs
+	} else if use == billing.BundleOnly {
+		// Bundle units only (Saleem, 19 Nov 2026): taken now whatever the
+		// charge point, every part or the message is refused; no money for
+		// the message, its receipt or its lookup.
+		if !events || !quoted || e.Account.CompanyID == 0 || bc == nil {
+			s.releaseDedup(ctx, e)
+			return noBundleUnits()
+		}
+		uses, payg := bc.CoverBundles(ctx, billing.CoverOf(e.Msg, e.Account.CompanyID, maxInt(e.Msg.Segments, 1)))
+		if payg > 0 {
+			bc.GiveBundles(ctx, uses)
+			s.releaseDedup(ctx, e)
+			return noBundleUnits()
+		}
+		bundleUses = uses
+		quote.OnlyBundles(uses)
+		e.Msg.Bundle = billing.MarkOf(uses, model.BundleAtAcceptance)
 		evs := billing.AcceptEvents(billing.Accepted{MsgID: e.Msg.ID, Company: e.Account.CompanyID, Account: e.Account.ID,
-			Vendor: e.Msg.VendorID, Model: billingModelOf(e), Parts: e.Msg.Segments, Quote: quote})
+			Vendor: e.Msg.VendorID, Sender: e.Msg.Sender, MsgType: model.MsgTypeOf(e.Msg.MsgType), Model: billingModelOf(e), Parts: e.Msg.Segments, Quote: quote,
+			Bundles: uses})
+		if len(evs) > 0 {
+			// No money moves: booked, never held (a balance below zero must
+			// not refuse a message the bundles pay for).
+			if err := eb.BookEvents(ctx, e.Account.CompanyID, evs); err != nil {
+				giveUnits()
+				usageRefused.say(e.Account.ID, err)
+				s.releaseDedup(ctx, e)
+				return reject(503, "INTERNAL_ERROR: usage could not be booked")
+			}
+			booked = evs
+		}
+		quote.Booked = true
+	} else if events && quoted && e.Account.CompanyID != 0 {
+		if bc != nil && quote.Point == billing.PointAcceptance && use == billing.BundleFirst {
+			bundleUses, _ = bc.CoverBundles(ctx, billing.CoverOf(e.Msg, e.Account.CompanyID, maxInt(e.Msg.Segments, 1)))
+			quote.Bundles = bundleUses
+			e.Msg.Bundle = billing.MarkOf(bundleUses, model.BundleAtAcceptance)
+		}
+		evs := billing.AcceptEvents(billing.Accepted{MsgID: e.Msg.ID, Company: e.Account.CompanyID, Account: e.Account.ID,
+			Vendor: e.Msg.VendorID, Sender: e.Msg.Sender, MsgType: model.MsgTypeOf(e.Msg.MsgType), Model: billingModelOf(e), Parts: e.Msg.Segments, Quote: quote,
+			Bundles: bundleUses})
 		if len(evs) > 0 {
 			if e.Account.Prepaid() {
 				ok, after, err := eb.TakeEvents(ctx, e.Account.CompanyID, evs)
 				if err != nil {
+					giveUnits()
 					balanceRefused.say(e.Account.ID, err) // which store, and its error (30 Oct 2026)
 					s.releaseDedup(ctx, e)
 					return reject(503, "INTERNAL_ERROR: balance reservation failed")
 				}
 				if !ok {
+					giveUnits()
 					s.releaseDedup(ctx, e)
 					return reject(402, "INSUFFICIENT_BALANCE")
 				}
 				e.BalanceAfter = after
 			} else if err := eb.BookEvents(ctx, e.Account.CompanyID, evs); err != nil {
+				giveUnits()
 				usageRefused.say(e.Account.ID, err)
 				s.releaseDedup(ctx, e)
 				return reject(503, "INTERNAL_ERROR: usage could not be booked")
@@ -250,11 +351,16 @@ func (s enqueueStage) Run(ctx context.Context, e *Envelope) *Reject {
 	// giveBack undoes what was taken or booked here, for a message that
 	// never reached the queue.
 	giveBack := func() {
+		// (A held campaign row booked nothing yet: its events are queued
+		// after the queue write.)
 		if len(booked) > 0 {
 			if err := eb.GiveBackEvents(context.WithoutCancel(ctx), e.Account.CompanyID, booked); err != nil {
 				log.Printf("[pipeline] give-back FAILED acct=%d msg=%s: %v — needs manual reconciliation", e.Account.ID, e.Msg.ID, err)
 			}
 		}
+		// The bundle units go back to their counters; the given-back events
+		// above take them off units_used.
+		giveUnits()
 		if reserved {
 			refund(ctx, s.reserve, e.Account.ID, e.Account.CompanyID, reservedAmount, e.Msg.ID)
 		}
@@ -284,6 +390,17 @@ func (s enqueueStage) Run(ctx context.Context, e *Envelope) *Reject {
 	// gateway sends it. "" (no YAKU_DEPLOYMENT_ID) = the shared queue, as
 	// before.
 	e.Msg.QueueOwner = deployment.Owner()
+	// A bulk campaign's message carries its campaign (19 Nov 2026): the
+	// queue row, the record and every summary row are filed under it.
+	if s.bulk != nil && !s.bulk.Test {
+		e.Msg.BulkID = s.bulk.BulkID
+	}
+	if s.bulk != nil && s.bulk.Test && e.Msg.CampaignID == "" {
+		e.Msg.CampaignID = TestCampaignID(s.bulk.BulkID) // linked for display, live for abuse
+	}
+	// Its receipts go to the client only when the account's Campaigns tab
+	// says so (campaign_receipts.go).
+	campaignReceipts(e)
 	// Campaign (P10 register, ruled 2026-09-09): the client's campaignId is
 	// kept, bounded to its column, and the text's signature is taken HERE —
 	// after auto-replace, so it is the text that goes out, and before the
@@ -296,7 +413,7 @@ func (s enqueueStage) Run(ctx context.Context, e *Envelope) *Reject {
 	// (accounts.default_ttl_sec, TC-P7-09); else the process-wide default so the
 	// expiry sweep (P7) can always bound the message's lifetime.
 	if e.Msg.ValidUntil.IsZero() {
-		ttl := defaultTTL
+		ttl := defaultTTL()
 		if e.Account.DefaultTTLSec > 0 {
 			ttl = time.Duration(e.Account.DefaultTTLSec) * time.Second
 		}
@@ -368,6 +485,18 @@ func (s enqueueStage) Run(ctx context.Context, e *Envelope) *Reject {
 		// for by hand.
 		return rejectAfter(503, "QUEUE_UNAVAILABLE: could not durably queue, retry later", queueUnavailableRetryAfterSec)
 	}
+	// A campaign's message counts against no quota, no live campaign
+	// window, no abuse counter and no destination cap (19 Nov 2026: the
+	// abuse monitor skips campaigns).
+	if s.bulk != nil {
+		s.queueHeld(context.WithoutCancel(ctx), e, heldEvs)
+		// A test send is counted by the abuse monitor like live traffic
+		// (19 Nov 2026, review); a campaign row is not.
+		if s.bulk.Test && s.abuse != nil {
+			s.abuse.Note(abuseEvent(e, quote, quoted))
+		}
+		return nil
+	}
 	// Quota usage counts ONLY here, after the durable write succeeded (chunk-6
 	// ruling 6.1): rejects never burned quota above, and the ReplayID early
 	// return keeps idempotent duplicates from double-counting.
@@ -427,18 +556,32 @@ func maxInt(a, b int) int {
 
 // defaultPriority applies when neither the client nor a matched template set
 // one (the retired `type` ladder's old "Default" rung). [SCOPE P1-TEMPLATE-PRIORITY]
-const defaultPriority = 9
+//
+// 5 since 19 Nov 2026 (bulk campaigns, Saleem: "live traffic goes first: its
+// priority is raised"): it was 9, the last place. A campaign's messages are
+// queued at BulkPriority (9), so live traffic a client sent with no priority
+// is taken before them. A priority the client (or a template) set is kept.
+const defaultPriority = 5
+
+// DefaultPriority is defaultPriority for the other roles: what a message
+// with no priority of its own is queued at (the price check answers with it).
+const DefaultPriority = defaultPriority
+
+// BulkPriority is the priority a bulk campaign's messages are queued at: the
+// last place, behind live traffic (bulk campaigns, 19 Nov 2026).
+const BulkPriority = 9
 
 // defaultTTL bounds an accepted message's lifetime when the client didn't set a
 // validity period (YAKU_DEFAULT_TTL_SEC, default 48h). [SCOPE P7 / D-026]
-var defaultTTL = func() time.Duration {
+// Read on first use, after yakugate.config is loaded (see maxSegments).
+var defaultTTL = sync.OnceValue(func() time.Duration {
 	if v := os.Getenv("YAKU_DEFAULT_TTL_SEC"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			return time.Duration(n) * time.Second
 		}
 	}
 	return 48 * time.Hour
-}()
+})
 
 // trunc190 bounds a value to the queue/record column width. A flag that is too
 // long is worth keeping in truncated form — losing it entirely would make the

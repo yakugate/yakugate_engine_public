@@ -23,6 +23,7 @@ import (
 	"github.com/yakugate/yakugate/internal/dal/runtimequeue"
 	"github.com/yakugate/yakugate/internal/deployment"
 	dlrsvc "github.com/yakugate/yakugate/internal/dlr"
+	"github.com/yakugate/yakugate/internal/doorlog"
 	"github.com/yakugate/yakugate/internal/handoff"
 	"github.com/yakugate/yakugate/internal/inboundauth"
 	"github.com/yakugate/yakugate/internal/lockout"
@@ -40,8 +41,10 @@ import (
 	"github.com/yakugate/yakugate/internal/recordq"
 	"github.com/yakugate/yakugate/internal/seclog"
 	"github.com/yakugate/yakugate/internal/vendorgroup"
+	"github.com/yakugate/yakugate/internal/vendors/httpadapter"
 	"github.com/yakugate/yakugate/internal/vendorstatus"
 	"github.com/yakugate/yakugate/internal/webhookalert"
+	"github.com/yakugate/yakugate/internal/wire"
 )
 
 // dlrQueue is the client_dlr backing this poster reads (stale claim) and acks —
@@ -84,6 +87,9 @@ type Process struct {
 	addr     string
 	hot      dal.RecordStore
 	queue    dlrQueue
+	// vendors is every vendor's cid and name, for a receipt's webhook
+	// (vendor.cid, vendor.name); nil = not known.
+	vendors *dal.VendorNameCache
 	// eng is the config store's parts the shared engine packages read
 	// (attempt caps, split modes, receipt policies, doors, change marks).
 	eng *dal.EngineConfig
@@ -216,7 +222,7 @@ func New(cfg config.Config) worker.Worker {
 		}
 		// The receipts' write-behind needs the Redis queue itself: the client's
 		// receipt and its record work go in one Redis transaction.
-		qredis, _ = q.(*redisstore.Store)
+		qredis, _ = dal.InstallQueues(q).(*redisstore.Store)
 	} else {
 		p.log.Printf("client receipt queue unavailable on %s: %v", on, err)
 	}
@@ -324,6 +330,8 @@ func New(cfg config.Config) worker.Worker {
 		// A receipt applied later (from the orphans) has no status words of
 		// its own: it is read with its vendor's.
 		p.svc.SetStatusMaps(p.statusMapOf)
+		// The status field's regex patterns too (17 Nov 2026).
+		p.svc.SetStatusFor(p.statusMapFor)
 	}
 	// The config store's parts the shared engine packages read
 	// (dal.EngineConfig, on the same pool as traffic; empty when it cannot
@@ -332,6 +340,11 @@ func New(cfg config.Config) worker.Worker {
 	if t, err := dal.OpenTrafficConfig(cfg); err == nil {
 		p.traffic = t
 		p.webhooks = pushcall.NewCache(config.Secrets)
+		// A receipt's webhook may name the vendor that took its message
+		// (24 Nov 2026), as the MO webhook does.
+		if n, ok := t.Vendors.(dal.VendorNamer); ok {
+			p.vendors = &dal.VendorNameCache{Read: n.VendorNames}
+		}
 	}
 	// What a receipt decides is booked when the client is given it (issues 3
 	// and 18; Saleem, 26 Oct 2026): the receipt fee, a delivery charge point,
@@ -379,6 +392,7 @@ func New(cfg config.Config) worker.Worker {
 			p.log.Printf("crypto init: %v — receipt text of encrypted messages will be removed, not kept", err)
 		} else if c != nil {
 			p.svc.SetSealer(c)
+			wire.UseSealer(c)
 		}
 	}
 	// Every try to give a customer a receipt (dlr_sub_, D-140). A
@@ -389,6 +403,10 @@ func New(cfg config.Config) worker.Worker {
 	} else if p.hot != nil {
 		tries = p.hot
 	}
+	wire.Use(tries, p.log.Printf) // the wire log (12 Nov 2026), on the same writer
+	// The door's refused calls (24 Nov 2026), on the same writer, the
+	// request masked as a vendor call's is.
+	doorlog.Use(tries, doorlog.Masking{Headers: httpadapter.MaskHeadersWith, Query: httpadapter.MaskQueryWith, Body: httpadapter.MaskBodyWith}, p.log.Printf)
 	p.callMode = pushcall.CallLogMode()
 	p.tries = pushcall.NewTryLog(tries, nil, p.log.Printf)
 	return p
@@ -403,6 +421,15 @@ func (p *Process) Name() string { return "dlr" }
 func (p *Process) statusMapOf(vendorID int64) map[string]string {
 	if d, ok := p.doors.ForVendor(vendorID, inboundauth.KindDLR); ok && d.Request != nil {
 		return d.Request.StatusMap
+	}
+	return nil
+}
+
+// statusMapFor is statusMapOf for one raw word, through the status field's
+// regex patterns as well (callbackmap.Request.StatusMapFor, 17 Nov 2026).
+func (p *Process) statusMapFor(vendorID int64, raw string) map[string]string {
+	if d, ok := p.doors.ForVendor(vendorID, inboundauth.KindDLR); ok && d.Request != nil {
+		return d.Request.StatusMapFor(raw)
 	}
 	return nil
 }

@@ -23,7 +23,35 @@ type Inbound struct {
 
 type inboundVendor struct {
 	counts map[string]int64
-	last   time.Time
+	// refusedBy is the refused callbacks by reason code (24 Nov 2026: the
+	// doors' refusals by why), counted in "refused" too.
+	refusedBy map[string]int64
+	last      time.Time
+	// Callbacks a second over the last minute, every outcome (Saleem
+	// 2026-11-08: DLR and MO a second per vendor, for vendors that post them
+	// over HTTP; the counts above are since the role started).
+	n   [60]int64
+	sec [60]int64
+}
+
+func (v *inboundVendor) tick(now time.Time) {
+	s := now.Unix()
+	i := s % 60
+	if v.sec[i] != s {
+		v.n[i], v.sec[i] = 0, s
+	}
+	v.n[i]++
+}
+
+func (v *inboundVendor) perSec(now time.Time) float64 {
+	s := now.Unix()
+	var sum int64
+	for i := 0; i < 60; i++ {
+		if s-v.sec[i] < 60 {
+			sum += v.n[i]
+		}
+	}
+	return float64(sum) / 60
 }
 
 // Note records one callback from vendor with the given outcome.
@@ -40,6 +68,23 @@ func (in *Inbound) Note(vendor, outcome string) {
 	}
 	v.counts[outcome]++
 	v.last = time.Now()
+	v.tick(v.last)
+}
+
+// Refused records one refused callback from vendor, and why (a door_rejects
+// reason code): counted as the outcome "refused" and under its reason.
+func (in *Inbound) Refused(vendor, code string) {
+	in.Note(vendor, "refused")
+	if code == "" {
+		return
+	}
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	v := in.byVendor[vendor]
+	if v.refusedBy == nil {
+		v.refusedBy = map[string]int64{}
+	}
+	v.refusedBy[code]++
 }
 
 // Section lists each vendor's outcome counts, a total, and when it last
@@ -62,13 +107,22 @@ func (in *Inbound) Section() []map[string]any {
 			counts[k] = c
 			total += c
 		}
-		out = append(out, map[string]any{
+		row := map[string]any{
 			"vendor":   n,
 			"total":    total,
 			"outcomes": counts,
 			"last_at":  v.last.UTC().Format(time.RFC3339),
 			"state":    string(State(v.last, now)),
-		})
+			"tps_60s":  float64(int64(v.perSec(now)*100+0.5)) / 100,
+		}
+		if len(v.refusedBy) > 0 {
+			by := make(map[string]int64, len(v.refusedBy))
+			for k, c := range v.refusedBy {
+				by[k] = c
+			}
+			row["refused_by"] = by
+		}
+		out = append(out, row)
 	}
 	return out
 }

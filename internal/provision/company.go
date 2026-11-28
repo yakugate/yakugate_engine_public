@@ -36,8 +36,10 @@ import (
 // Company is what the console asks for.
 type Company struct {
 	Name string
-	// MasterNumber is companies.master_number (config/0141): the operator's
-	// own number for this customer. Optional; "" = none. See CleanMasterNumber.
+	// MasterNumber is companies.master_number (config/0141), read for show
+	// only: since config/0181 (17 Nov 2026) a master number is kept per
+	// sender of an account (sendermaster.go), and a company's is neither
+	// asked nor written — a new company is refused one (ErrCompanyMaster).
 	MasterNumber string
 	Currency     string
 	// BaseRate is companies.base_conversion_rate: how much of the system base
@@ -75,19 +77,20 @@ func BillingWord(prepaid bool) string {
 	return BillingPostpaid
 }
 
-// MasterNumberMax is the longest master number a company may carry.
+// MasterNumberMax is the longest master number a sender may carry.
 const MasterNumberMax = 64
 
 var masterNumberRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 ._/+#-]*$`)
 
-// CleanMasterNumber is a company's master number in its stored form: trimmed,
-// runs of spaces made one, "" for none.
+// CleanMasterNumber is a master number in its stored form: trimmed, runs of
+// spaces made one, "" for none.
 //
 // The master number (Saleem 2026-10-06) is the number the operator knows the
 // customer by outside the gateway — its own billing or CRM number. It is
-// optional and not unique: several companies may be billed under one. It is
-// shown wherever a company is named (invoices, the audit log, message logs
-// and exports, the gateway's log files) and decides nothing.
+// optional and not unique. Since config/0181 (Saleem 17 Nov 2026) it is kept
+// per sender of an account, no longer per company (sendermaster.go): the
+// summaries and the money are split by it, the log files carry it, and it
+// decides nothing.
 //
 // The rule is the Admin API's (services/masterNumber.js cleanMasterNumber) —
 // change together: at most 64 characters; letters, digits, spaces and
@@ -207,11 +210,10 @@ func EmailList(label, v string) (string, error) {
 func (c *Company) normalise() error {
 	c.Name = strings.TrimSpace(c.Name)
 	c.Currency = strings.ToUpper(strings.TrimSpace(c.Currency))
-	m, err := CleanMasterNumber(c.MasterNumber)
-	if err != nil {
-		return err
+	if strings.TrimSpace(c.MasterNumber) != "" {
+		return companyMasterRetired()
 	}
-	c.MasterNumber = m
+	c.MasterNumber = ""
 	if currencyRE.MatchString(c.Currency) {
 		r, err := CleanBaseRate(c.Currency, c.BaseRate)
 		if err != nil {
@@ -332,6 +334,11 @@ type CompanyDetail struct {
 	// TemplateApproval is companies.template_approval (config/0145): who
 	// signs off its templates, one of TemplateApprovalLevels.
 	TemplateApproval string
+	// CampaignCredit is its campaign approval level and credit limit
+	// (config/0196, campaign_store.go); HasCampaignCredit false on a store
+	// without the columns.
+	CampaignCredit    dal.CompanyCreditRow
+	HasCampaignCredit bool
 }
 
 // GetCompany reads one company.
@@ -349,6 +356,10 @@ func (s Store) GetCompany(ctx context.Context, id int64) (CompanyDetail, error) 
 	if err != nil {
 		return d, fmt.Errorf("read company %d: %w", id, err)
 	}
+	d.CampaignCredit, d.HasCampaignCredit, err = s.DB.CompanyCampaignCredit(ctx, id)
+	if err != nil {
+		return d, fmt.Errorf("read company %d's campaign and credit settings: %w", id, err)
+	}
 	return d, nil
 }
 
@@ -364,7 +375,7 @@ var companyEmailCols = []struct{ key, col, label string }{
 // rest of the portal's form (type, timezone, quotas, throughput, privacy,
 // theme…) is the portal's; the currency cannot be changed (CompanyFixed).
 func CompanyFields() []Field {
-	return []Field{
+	return append([]Field{
 		{Key: "name", Label: "Name", Kind: "text",
 			Hint: "how the company is shown in every list. No two companies may share one"},
 		{Key: "billing", Label: "Billing", Kind: "choice", Choices: []string{BillingPrepaid, BillingPostpaid},
@@ -377,9 +388,8 @@ func CompanyFields() []Field {
 			Hint: "invoices and low-balance alerts go here; one or more addresses, separated by commas"},
 		{Key: "rates_email", Label: "Rates emails", Kind: "text",
 			Hint: "rate change notices go here; one or more addresses, separated by commas"},
-		// Last, so the numbers operators know for the settings above stay.
-		{Key: "master_number", Label: "Master number", Kind: "text",
-			Hint: "your own number for this customer (billing or CRM), shown on its invoices, audit rows, message logs and log files. Optional; type " + MasterNumberNone + " to clear it"},
+		// The master number was here until config/0181 (17 Nov 2026): it is
+		// kept per sender of an account now (Accounts → Master numbers).
 		{Key: "base_rate", Label: "Rate to " + config.BaseCurrency(), Kind: "text",
 			Hint: "Base Conversion Rate: how much " + config.BaseCurrency() + " ONE unit of the company's currency is worth, like 0.0036. The loss check and the dashboards state this company's amounts in " + config.BaseCurrency() + " by it. Fixed at 1 for a company that keeps " + config.BaseCurrency()},
 		// Last again (D-136), so the numbers of the settings above stay.
@@ -388,7 +398,9 @@ func CompanyFields() []Field {
 		// Last again (config/0145), so the numbers of the settings above stay.
 		{Key: "template_approval", Label: "Template approval", Kind: "choice", Choices: TemplateApprovalLevels,
 			Hint: "who signs off its message templates: NONE = approved when saved; COMPANY = the company only; ADMIN = an admin only (the default); ADMIN_OR_COMPANY = either; ADMIN_AND_COMPANY = one of each, in any order. Nobody signs a template they wrote. Not for a company we buy from"},
-	}
+		// Last again (config/0196, bulk campaigns), so the numbers of the
+		// settings above stay.
+	}, companyCampaignFields()...)
 }
 
 // plainDecimal is a stored DECIMAL as a person types it: "0.0036000000" is
@@ -416,6 +428,11 @@ func BaseRateSet(d CompanyDetail) bool {
 // keeps the value, so an empty answer cannot mean "none").
 const MasterNumberNone = "none"
 
+// ErrCompanyMaster is the words of a refused company master number.
+const ErrCompanyMaster = "a company has no master number since 17 Nov 2026: it is set on each sender of an account (Accounts → an account → Master numbers)"
+
+func companyMasterRetired() error { return refusef("%s", ErrCompanyMaster) }
+
 // TemplateApprovalLevels are who may sign off a company's templates, as the
 // Admin API spells them (services/templateApproval.js LEVELS — change
 // together). ADMIN is the column's default.
@@ -436,8 +453,6 @@ func CompanyValue(d CompanyDetail, key string) string {
 	switch key {
 	case "name":
 		return d.Name
-	case "master_number":
-		return d.MasterNumber
 	case "billing":
 		return BillingWord(d.Prepaid)
 	case "currency":
@@ -466,6 +481,9 @@ func CompanyValue(d CompanyDetail, key string) string {
 		}
 		return d.TemplateApproval
 	}
+	if companyCampaignKeys[key] {
+		return companyCampaignValue(d, key)
+	}
 	return ""
 }
 
@@ -484,8 +502,8 @@ const MaxHotDays = 730
 //     company has is refused, as CreateCompany refuses it (the Admin API's
 //     checkCompany since 2026-10-02 — compared as the column compares, case
 //     and accents ignored);
-//   - master_number: CleanMasterNumber; "none" (MasterNumberNone) or an
-//     empty value clears it;
+//   - master_number: refused since config/0181 — it is kept per sender of
+//     an account (SetSenderMaster);
 //   - currency: cannot be changed once the company exists;
 //   - an email list: every address valid, none twice, at most 512
 //     characters (EmailList). Emptying one is refused (the Admin API refuses
@@ -505,6 +523,10 @@ func (s Store) UpdateCompany(ctx context.Context, id int64, key, value string) (
 		return false, err
 	}
 	value = strings.TrimSpace(value)
+	// Bulk campaigns (config/0196): judged by campaign.go's rules.
+	if companyCampaignKeys[key] {
+		return s.setCompanyCampaign(ctx, cur, key, value)
+	}
 	var col string
 	var before, after any
 	switch key {
@@ -527,18 +549,7 @@ func (s Store) UpdateCompany(ctx context.Context, id int64, key, value string) (
 		}
 		col, before, after = "name", cur.Name, value
 	case "master_number":
-		if strings.EqualFold(value, MasterNumberNone) {
-			value = ""
-		}
-		m, err := CleanMasterNumber(value)
-		if err != nil {
-			return false, err
-		}
-		if m == cur.MasterNumber {
-			return false, nil
-		}
-		// NULL, not "", for none — as the Admin API stores it.
-		col, before, after = "master_number", nullStr(cur.MasterNumber), nullStr(m)
+		return false, companyMasterRetired()
 	case "base_rate":
 		if KeepsBaseCurrency(cur.Currency) {
 			if value == "" || value == cur.BaseRate {

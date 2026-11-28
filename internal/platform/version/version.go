@@ -7,7 +7,7 @@ package version
 import "fmt"
 
 var (
-	Version = "1.2.0" // bumped by hand per VERSIONS.md §1.2
+	Version = "1.3.3" // bumped by hand per VERSIONS.md §1.2
 	Commit  = "unknown"   // -X github.com/yakugate/yakugate/internal/platform/version.Commit=<short sha>
 	Date    = "unknown"   // -X github.com/yakugate/yakugate/internal/platform/version.Date=<UTC stamp>
 )

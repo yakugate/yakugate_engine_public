@@ -129,6 +129,20 @@ func (c *retentionUpkeep) PruneUsageBatches(ctx context.Context, keepDays int) (
 	return n, nil
 }
 
+// PruneUsageOnce removes up to 5000 usage_once rows older than keepDays
+// (MySQL's; config/0204, RETEST-F1).
+func (c *retentionUpkeep) PruneUsageOnce(ctx context.Context, keepDays int) (int64, error) {
+	res, err := c.db.ExecContext(ctx, stRetPruneOnce.SQL, keepDays)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+var stRetPruneOnce = RetentionStmts.Add("retention.prune_usage_once",
+	"DELETE TOP (5000) FROM usage_once WHERE created_at < DATEADD(DAY, -@p1, SYSUTCDATETIME())", false)
+
 // LedgerPartitions says the month named "pYYYYMM" has its place: on one
 // table it always has (1).
 func (c *retentionUpkeep) LedgerPartitions(ctx context.Context, name string) (int, error) {

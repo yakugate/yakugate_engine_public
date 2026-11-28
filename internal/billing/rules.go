@@ -113,6 +113,21 @@ func RateIDOf(detail []byte, side string) int64 {
 	return m[side].RateID
 }
 
+// CardIDOf is the rate card that priced one side ("sell" | "buy") of a
+// rating's audit JSON (Rated.Detail); 0 when none did.
+func CardIDOf(detail string, side string) int64 {
+	if detail == "" {
+		return 0
+	}
+	var m map[string]struct {
+		CardID int64 `json:"card_id"`
+	}
+	if json.Unmarshal([]byte(detail), &m) != nil {
+		return 0
+	}
+	return m[side].CardID
+}
+
 // Terms of an account that a moment books by, from its quote or (a quote
 // written before the billing queue) from the account as it stands now.
 type AccountTerms struct {
@@ -124,6 +139,42 @@ type AccountTerms struct {
 	// The account's own cards, for what has no quote (incoming messages,
 	// a message accepted with no prices wired).
 	MOSellCard, MTSellCard, DLRSellCard int64
+	// MTPromoSellCard and MOPromoSellCard price the account's Promotional
+	// messages (config/0186); 0 = none: such a message is not charged.
+	MTPromoSellCard, MOPromoSellCard int64
+	// BundleUse is how the account pays (config/0192, bundleuse.go): read
+	// by the moments that have no quote (an incoming message). "" = bundle
+	// first.
+	BundleUse string
+	// SenderCards are the account's cards per short code
+	// (sender_rate_cards, config/0194): sender -> {MT, MO} (0 = none).
+	SenderCards map[string][2]int64
+}
+
+// MTSenderCard is the account's MT card for a short code (0 = none):
+// RateOpts.SenderCard of an outgoing message.
+func (a AccountTerms) MTSenderCard(sender string) int64 { return a.SenderCards[sender][0] }
+
+// MOSenderCard is the account's MO card for a short code (an incoming
+// message's destination; 0 = none).
+func (a AccountTerms) MOSenderCard(sender string) int64 { return a.SenderCards[sender][1] }
+
+// MTCardFor is the account's MT selling card for a message of msgType: the
+// Promotional one for a Promotional message (0 = none, never the
+// Transactional card), else its MT card.
+func (a AccountTerms) MTCardFor(msgType string) int64 {
+	if msgType == "P" {
+		return a.MTPromoSellCard
+	}
+	return a.MTSellCard
+}
+
+// MOCardFor is MTCardFor for an incoming message.
+func (a AccountTerms) MOCardFor(msgType string) int64 {
+	if msgType == "P" {
+		return a.MOPromoSellCard
+	}
+	return a.MOSellCard
 }
 
 // TermsOf fills what the quote leaves out from the account's terms.
@@ -149,19 +200,28 @@ type Accepted struct {
 	Company int64
 	Account int64
 	Vendor  int64  // the vendor the route chose
+	Sender  string // the message's sender (Event.Sender)
+	MsgType string // the message's transaction type (Event.MsgType)
 	Model   string // prepaid | postpaid
 	Parts   int    // the parts counted at acceptance
 	Quote   Quote
+	// Bundles is the parts SMS bundles paid for (Bundles.Cover, an account
+	// charged at acceptance): the message's sell side is then the price of
+	// the other parts only.
+	Bundles []BundleUse
 }
 
 // AcceptEvents are what is booked when a message is accepted: its sell side
 // when the account is charged at acceptance, and its number lookup whatever
 // the charge point (Saleem, 26 Oct: the lookup fee is taken at acceptance).
-// No price in the quote = nothing, for the lookup too (D-130). The buy side
-// is the vendor's to decide (VendorEvents).
+// No price in the quote = no money, for the lookup too (D-130) — but the
+// units SMS bundles paid for are booked all the same (Saleem, 19 Nov 2026:
+// "if bundle is there and active use bundle limits first then consume
+// balance"; a bundle covers a message whether or not a card prices it). The
+// buy side is the vendor's to decide (VendorEvents).
 func AcceptEvents(a Accepted) []Event {
 	q := a.Quote
-	if a.Company == 0 || q.MT == nil {
+	if a.Company == 0 || (q.MT == nil && len(a.Bundles) == 0) {
 		return nil
 	}
 	parts := a.Parts
@@ -171,14 +231,17 @@ func AcceptEvents(a Accepted) []Event {
 	var out []Event
 	if NormalPoint(q.Point) == PointAcceptance {
 		e := NewEvent(EventMT, a.MsgID, a.Company, a.Account, a.Vendor)
+		e.Sender, e.MsgType = SenderOf(a.Sender), a.MsgType
 		e.Items, e.Parts = 1, int64(parts)
-		e.Sell = SellSide(q.ChargeFor(parts), q.Cur, a.Model, RateIDOf(q.MT.Detail, "sell")).With(q.MT.Conv())
+		e.Sell = SellSide(q.chargeOrZero(parts-int(UnitsOf(a.Bundles))), q.Cur, a.Model, q.sellRateID()).With(q.MT.Conv())
+		e.Bundles = a.Bundles
 		if !e.Empty() {
 			out = append(out, e)
 		}
 	}
-	if q.HLR != nil {
+	if q.HLR != nil && q.MT != nil {
 		e := NewEvent(EventHLR, a.MsgID, a.Company, a.Account, 0)
+		e.Sender, e.MsgType = SenderOf(a.Sender), a.MsgType
 		e.Items = 1
 		e.Sell = SellSide(q.HLR.Charge, q.Cur, a.Model, RateIDOf(q.HLR.Detail, "sell")).With(q.HLR.Conv())
 		if !e.Empty() {
@@ -197,6 +260,8 @@ type VendorAnswer struct {
 	Company   int64
 	Account   int64
 	Vendor    int64
+	Sender    string // the message's sender (Event.Sender)
+	MsgType   string // the message's transaction type (Event.MsgType)
 	Model     string
 	Segments  int // the parts counted at acceptance
 	SentParts int // the parts this vendor was sent (0 = Segments)
@@ -208,6 +273,11 @@ type VendorAnswer struct {
 	// sent (nil = no buying card priced it).
 	VendorPoint string
 	Buy         *Side
+	// SubmitBundles is the parts SMS bundles paid for when the account is
+	// charged on submit (Bundles.Cover at this answer); CorrBundles the
+	// bundles' part of a difference in parts of a message charged at
+	// acceptance (units taken for more parts, negative for fewer).
+	SubmitBundles, CorrBundles []BundleUse
 }
 
 // Booking is events to book in one step. There are no once-only marks
@@ -246,11 +316,12 @@ func VendorEvents(v VendorAnswer) []Booking {
 	if v.Quoted && !q.Booked && q.MT != nil {
 		q.Cur, q.Point = cur, point
 		if evs := AcceptEvents(Accepted{MsgID: v.MsgID, Company: v.Company, Account: v.Account, Vendor: v.Vendor,
-			Model: v.Model, Parts: v.Segments, Quote: q}); len(evs) > 0 {
+			Sender: v.Sender, MsgType: v.MsgType, Model: v.Model, Parts: v.Segments, Quote: q}); len(evs) > 0 {
 			out = append(out, Booking{Events: evs})
 		}
 	}
 	mt := NewEvent(EventMT, v.MsgID, v.Company, v.Account, v.Vendor)
+	mt.Sender, mt.MsgType = SenderOf(v.Sender), v.MsgType
 	mt.Items, mt.Parts = 1, int64(parts)
 	switch NormalVendorPoint(v.VendorPoint) {
 	case VendorSubmission:
@@ -260,10 +331,13 @@ func VendorEvents(v VendorAnswer) []Booking {
 			mt.Buy = v.Buy
 		}
 	}
-	if v.Quoted && q.MT != nil && v.Accepted {
+	// An unpriced message (no MT in its quote) books no money here, but the
+	// units bundles paid for are booked all the same (19 Nov 2026).
+	if v.Quoted && v.Accepted && (q.MT != nil || len(v.SubmitBundles) > 0 || len(v.CorrBundles) > 0) {
 		switch point {
 		case PointSubmit:
-			mt.Sell = SellSide(q.ChargeFor(parts), cur, v.Model, RateIDOf(q.MT.Detail, "sell")).With(q.MT.Conv())
+			mt.Sell = SellSide(q.chargeOrZero(parts-int(UnitsOf(v.SubmitBundles))), cur, v.Model, q.sellRateID()).With(q.MT.Conv())
+			mt.Bundles = v.SubmitBundles
 		case PointAcceptance:
 			quoted := q.Parts
 			if quoted < 1 {
@@ -271,9 +345,19 @@ func VendorEvents(v VendorAnswer) []Booking {
 			}
 			if parts != quoted {
 				d := NewEvent(EventMT, v.MsgID, v.Company, v.Account, v.Vendor)
+				d.Sender, d.MsgType = mt.Sender, mt.MsgType
 				d.Parts = int64(parts - quoted)
-				if diff := RoundLedger(q.ChargeFor(parts) - q.ChargeFor(quoted)); diff != 0 {
-					d.Sell = &Side{Units: toUnits(diff), Currency: strings.ToUpper(cur), Model: v.Model, RateID: RateIDOf(q.MT.Detail, "sell"), Conv: q.MT.Conv()}
+				// The parts paid as they go before and after: bundles paid
+				// for some at acceptance (q.Bundles), and the difference's
+				// own (v.CorrBundles). Without bundles, the price of the
+				// parts sent less that of the parts quoted, as before.
+				paidBefore := quoted - int(UnitsOf(q.Bundles))
+				paidAfter := paidBefore + (parts - quoted) - int(UnitsOf(v.CorrBundles))
+				if diff := RoundLedger(q.chargeOrZero(paidAfter) - q.chargeOrZero(paidBefore)); diff != 0 {
+					d.Sell = &Side{Units: toUnits(diff), Currency: strings.ToUpper(cur), Model: v.Model, RateID: q.sellRateID(), Conv: q.MT.Conv()}
+				}
+				d.Bundles = v.CorrBundles
+				if !d.Empty() {
 					out = append(out, Booking{Events: []Event{d}})
 				}
 			}
@@ -314,6 +398,37 @@ type BillNote struct {
 	// Took says the vendor accepted it (a message charged on submit was
 	// charged, so its receipt may be).
 	Took bool `json:"t,omitempty"`
+	// Sender is the message's sender (Event.Sender), so what its receipt
+	// books is booked by it too (config/0182). "" in a note made before.
+	Sender string `json:"sd,omitempty"`
+	// MsgType is the message's transaction type (Event.MsgType), so what
+	// its receipt books is booked by it too (config/0184). "" in a note
+	// made before.
+	MsgType string `json:"ty,omitempty"`
+	// What a bundle looks at when a message charged on delivery is
+	// delivered (SMS bundles, 18 Nov 2026): its account sender and its
+	// network ("mcc:mnc"). "" in a note made before: such a message pays as
+	// it goes.
+	AcctSender string `json:"as,omitempty"`
+	Net        string `json:"nw,omitempty"`
+	// Cover says a message charged on delivery that no card priced (MT 0)
+	// is still paid for by the bundles that cover it when it is delivered
+	// (Saleem, 19 Nov 2026: a bundle covers a message whether or not a card
+	// prices it). It keeps the note from being empty, so it is filed and its
+	// final looks for a bundle. A note made before (or by an older engine)
+	// has none: such a message uses no units.
+	Cover bool `json:"cv,omitempty"`
+	// NoBundle says the account pays from its balance only (bundle_use
+	// balance_only, config/0192): no bundle pays for the message at its
+	// delivery. A note made before (or by an older engine) has none.
+	NoBundle bool `json:"nb,omitempty"`
+}
+
+// CoverOfNote is the cover request a note gives for its message's delivery.
+func (n BillNote) CoverOfNote(company, account int64) CoverReq {
+	mcc, mnc, _ := strings.Cut(n.Net, ":")
+	return CoverReq{Company: company, Account: account, MsgType: n.MsgType, MCC: mcc, MNC: mnc,
+		Sender: n.AcctSender, Parts: maxi(n.Parts, 1)}
 }
 
 // WithTerms fills what a note leaves out from the account's terms (a note
@@ -337,7 +452,7 @@ func (n BillNote) WithTerms(t AccountTerms) BillNote {
 
 // Empty reports a note with nothing left to book.
 func (n BillNote) Empty() bool {
-	return n.MT == 0 && n.DLR == 0 && n.Buy == nil && n.DLRBuy == nil
+	return n.MT == 0 && n.DLR == 0 && n.Buy == nil && n.DLRBuy == nil && !n.Cover
 }
 
 // String is the note as it is filed; "" for an empty one.
@@ -370,6 +485,15 @@ func NoteFor(model string, q Quote, quoted bool, t AccountTerms, parts int, vend
 	cur, point, dlrMode := q.TermsOf(t)
 	n := BillNote{Model: model, Cur: strings.ToUpper(cur), Point: point, DLRMode: dlrMode, Parts: parts,
 		VendorPoint: NormalVendorPoint(vendorPoint)}
+	if quoted && q.BundleUse() == BalanceOnly {
+		// The account pays from its balance only (config/0192): no bundle
+		// pays for it at delivery, priced or not.
+		n.NoBundle = true
+	} else if quoted && q.MT == nil && point == PointDelivery {
+		// No price: free as it goes, but a bundle that covers it when it
+		// is delivered pays for it (19 Nov 2026).
+		n.Cover = true
+	}
 	if quoted && q.MT != nil {
 		if point == PointDelivery {
 			n.MT, n.MTRate, n.MTConv = toUnits(q.ChargeFor(parts)), RateIDOf(q.MT.Detail, "sell"), q.MT.Conv()
@@ -391,6 +515,11 @@ type Final struct {
 	Company int64
 	Account int64
 	Vendor  int64
+	// Sender is the message's sender (Event.Sender); "" = the note's.
+	Sender string
+	// MsgType is the message's transaction type (Event.MsgType); "" = the
+	// note's.
+	MsgType string
 	Note    BillNote
 	// Status is the final status at this moment (delivered, failed, expired).
 	Status string
@@ -403,6 +532,19 @@ type Final struct {
 	// VendorTook says a vendor took the message (it carries a vendor id): a
 	// message charged on submit was charged.
 	VendorTook bool
+	// Bundles is the parts SMS bundles paid for at delivery (an account
+	// charged on delivery, Moments.CoverFinal): the sell side is then the
+	// price of the other parts only.
+	Bundles []BundleUse
+}
+
+// BundleDue says this final is the moment a bundle pays for its message: the
+// client is told it was delivered and the account is charged on delivery —
+// priced or not (Note.Cover, 19 Nov 2026) — unless the account pays from
+// its balance only (Note.NoBundle, config/0192).
+func (f Final) BundleDue() bool {
+	return f.ToClient && f.Status == "delivered" && f.Note.Point == PointDelivery && (f.Note.MT != 0 || f.Note.Cover) &&
+		!f.Note.NoBundle && f.Company != 0
 }
 
 // FinalEvents are what a message's final books:
@@ -421,11 +563,33 @@ func FinalEvents(f Final) []Booking {
 		return nil
 	}
 	delivered := f.Status == "delivered"
+	sender := f.Sender
+	if sender == "" {
+		sender = n.Sender
+	}
+	sender = SenderOf(sender)
+	msgType := f.MsgType
+	if msgType == "" {
+		msgType = n.MsgType
+	}
 	var out []Booking
 	mt := NewEvent(EventMT, f.MsgID, f.Company, f.Account, f.Vendor)
+	mt.Sender, mt.MsgType = sender, msgType
 	mt.Items, mt.Parts = 1, int64(maxi(n.Parts, 1))
-	if f.ToClient && delivered && n.Point == PointDelivery && n.MT != 0 {
-		mt.Sell = &Side{Units: n.MT, Currency: n.Cur, Model: n.Model, RateID: n.MTRate, Conv: n.MTConv}
+	if f.ToClient && delivered && n.Point == PointDelivery && (n.MT != 0 || len(f.Bundles) > 0) {
+		parts := int64(maxi(n.Parts, 1))
+		payg := parts - UnitsOf(f.Bundles)
+		switch {
+		case n.MT == 0:
+			// No price (Note.Cover): the bundles' units only, no money.
+		case payg >= parts:
+			mt.Sell = &Side{Units: n.MT, Currency: n.Cur, Model: n.Model, RateID: n.MTRate, Conv: n.MTConv}
+		case payg > 0:
+			// The price of the parts no bundle paid for: the note's price is
+			// of every part, so it is shared out by parts.
+			mt.Sell = &Side{Units: n.MT * payg / parts, Currency: n.Cur, Model: n.Model, RateID: n.MTRate, Conv: n.MTConv}
+		}
+		mt.Bundles = f.Bundles
 	}
 	if f.FromVendor && delivered && n.VendorPoint == VendorDelivery && n.Buy != nil {
 		b := *n.Buy
@@ -435,6 +599,7 @@ func FinalEvents(f Final) []Booking {
 		out = append(out, Booking{Events: []Event{mt}})
 	}
 	rc := NewEvent(EventDLR, f.MsgID, f.Company, f.Account, f.Vendor)
+	rc.Sender, rc.MsgType = sender, msgType
 	rc.Items = 1
 	if f.ToClient && n.DLR != 0 && messageCharged(n.Point, f.Status, f.VendorTook || n.Took) &&
 		!(n.DLRMode == "delivered_only" && !delivered) {
@@ -463,6 +628,7 @@ func NoticeEvents(msgID string, company, account, vendor int64, n BillNote, vend
 		return nil
 	}
 	e := NewEvent(EventDLR, msgID, company, account, vendor)
+	e.Sender, e.MsgType = SenderOf(n.Sender), n.MsgType
 	e.Items = 1
 	e.Sell = &Side{Units: n.DLR, Currency: n.Cur, Model: n.Model, RateID: n.DLRRt, Conv: n.DLRConv}
 	return []Booking{{Events: []Event{e}}}

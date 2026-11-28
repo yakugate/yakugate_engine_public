@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"github.com/yakugate/yakugate/internal/auth"
+	"github.com/yakugate/yakugate/internal/blockhist"
+	"github.com/yakugate/yakugate/internal/lockout"
 	"github.com/yakugate/yakugate/internal/seclog"
 )
 
@@ -45,14 +47,14 @@ func (g *Guard) Identify(r *http.Request, body []byte, doors []Endpoint, urlToke
 		if locked, retry := g.ipLock.Locked("ip:" + ip); locked {
 			g.event(seclog.EventIPThrottled, Endpoint{}, ip, where, "address is throttled for repeated inbound failures", retry, 0)
 			return Endpoint{}, Result{Status: http.StatusTooManyRequests, Reason: "address throttled",
-				RetryAfter: secs(retry), Identity: where}
+				RetryAfter: secs(retry), Identity: where, Code: "IP_THROTTLED"}
 		}
 	}
 	if g.spray != nil {
 		if locked, retry := g.spray.Locked(ip); locked {
 			g.event(seclog.EventSprayBlocked, Endpoint{}, ip, where, "address is blocked for probing many vendors", retry, 0)
 			return Endpoint{}, Result{Status: http.StatusTooManyRequests, Reason: "address blocked",
-				RetryAfter: secs(retry), Identity: where}
+				RetryAfter: secs(retry), Identity: where, Code: "SPRAY_BLOCKED"}
 		}
 	}
 	req := newRequestValues(r, body)
@@ -68,21 +70,29 @@ func (g *Guard) Identify(r *http.Request, body []byte, doors []Endpoint, urlToke
 		return named[0], ok()
 	case 0:
 		reason := "the credentials name none of the doors that read with this dialect"
+		// The login block history (12 Nov 2026): each block this starts.
+		at := blockhist.Context{Address: ip}
+		if len(doors) > 0 {
+			at.Door = doors[0].Kind
+		}
+		blockhist.Failed(ip, where)
 		if g.ipLock != nil {
-			g.ipLock.Fail("ip:" + ip)
+			locked, retry, level := g.ipLock.Fail("ip:" + ip)
+			blockhist.Trip("ip:"+ip, locked, retry, level, lockout.Shares(g.ipLock), at)
 		}
 		if g.spray != nil {
-			g.spray.Observe(ip, where)
+			tripped, retry, level := g.spray.Observe(ip, where)
+			blockhist.Trip(ip, tripped, retry, level, lockout.Shares(g.spray), at)
 		}
 		g.event(seclog.EventAuthFail, Endpoint{}, ip, where, reason, 0, 0)
-		return Endpoint{}, Result{Status: http.StatusForbidden, Reason: reason, Identity: where}
+		return Endpoint{}, Result{Status: http.StatusForbidden, Reason: reason, Identity: where, Code: "AUTH_FAILED"}
 	}
 	cids := make([]string, 0, len(named))
 	for _, e := range named {
 		cids = append(cids, e.VendorCID)
 	}
 	sort.Strings(cids)
-	return Endpoint{}, Result{Status: http.StatusForbidden, Identity: where,
+	return Endpoint{}, Result{Status: http.StatusForbidden, Identity: where, Code: "AUTH_FAILED",
 		Reason: "the credentials name more than one door (vendors " + strings.Join(cids, ", ") +
 			") — give each door its own token and username"}
 }

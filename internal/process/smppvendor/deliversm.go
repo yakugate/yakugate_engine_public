@@ -15,6 +15,7 @@ import (
 	dlrsvc "github.com/yakugate/yakugate/internal/dlr"
 	mosvc "github.com/yakugate/yakugate/internal/mo"
 	"github.com/yakugate/yakugate/internal/model"
+	"github.com/yakugate/yakugate/internal/wire"
 	"github.com/yakugate/yakugate/lib/smpp/pdu"
 	"github.com/yakugate/yakugate/lib/smpp/session"
 )
@@ -44,6 +45,9 @@ func (p *Process) onDeliverSM(ctx context.Context, v vendorConn, key sessionKey,
 	} else {
 		p.countMO(key)
 	}
+	// When the vendor's rate counts what it sends us, this PDU uses a unit
+	// of it (tpscount.go): one a deliver_sm, an MO part as much as a whole.
+	p.chargeIn(v, key, isReceipt)
 	// The database work goes to the receipt/MO workers (inbound.go), so this
 	// reader returns at once to the vendor's submit_sm_resp. Detached from the
 	// session's context: a shutdown must finish the write rather than cancel
@@ -79,6 +83,9 @@ func (p *Process) onDeliverSM(ctx context.Context, v vendorConn, key sessionKey,
 		in := dlrsvc.ReceiptIn{
 			VendorID: v.id, VendorMsgID: vmid, AltID: alt, Number: d.Number,
 			RawStatus: stat, ErrorCode: errCode, Raw: raw, StatusMap: v.statusMap, Arrived: arrived,
+			// The wire log (12 Nov 2026): the deliver_sm and our answer, kept
+			// under the message this receipt matches.
+			WireToken: p.wireDeliver(v, key, pd, true, "", &answer),
 		}
 		// Keyed by vendor message id: one message's receipts stay in order.
 		// Applied with the other receipts waiting on that worker
@@ -113,6 +120,10 @@ func (p *Process) onDeliverSM(ctx context.Context, v vendorConn, key sessionKey,
 		part := model.Message{ID: ulid.Make().String(), Direction: model.DirectionMO, VendorID: v.id,
 			Sender: in.Source, Destination: in.Dest, Body: in.Text, Encoding: enc,
 			ConcatRef: ref, ConcatTotal: total, ConcatSeq: seq}
+		// The wire log (12 Nov 2026): this part's deliver_sm and our answer
+		// are held under the part's id; the joined MO (whole.PartIDs) or
+		// the group given up (reapMOParts) releases them all.
+		p.wireDeliver(v, key, pd, false, part.ID, &answer)
 		p.inbound.submit(in.Source, func() {
 			complete, whole, err := p.moParts.AddPart(wctx, &part)
 			if err != nil {
@@ -120,6 +131,9 @@ func (p *Process) onDeliverSM(ctx context.Context, v vendorConn, key sessionKey,
 				// than lose it (its text, at least, is clean now).
 				p.log.Printf("mo part %d/%d from %s not buffered (%v) — staged on its own", seq, total, in.Source, err)
 				in.Text = pdu.MendSplitEscapes(in.Text)
+				if wire.Vendor(v.id) {
+					in.WireTokens = []string{part.ID}
+				}
 				answer.send(p.ingestMO(wctx, v, in))
 				return
 			}
@@ -130,9 +144,15 @@ func (p *Process) onDeliverSM(ctx context.Context, v vendorConn, key sessionKey,
 			// An extension character a part boundary cut in two is one
 			// again (pdu.MendSplitEscapes).
 			in.Text, in.Segments = pdu.MendSplitEscapes(whole.Body), total
+			if wire.Vendor(v.id) {
+				in.WireTokens = whole.PartIDs
+			}
 			answer.send(p.ingestMO(wctx, v, in))
 		})
 		return
+	}
+	if tok := p.wireDeliver(v, key, pd, false, "", &answer); tok != "" {
+		in.WireTokens = []string{tok}
 	}
 	// Keyed by subscriber: one person's messages reach the client in order.
 	p.inbound.submit(in.Source, func() { answer.send(p.ingestMO(wctx, v, in)) })
@@ -227,6 +247,9 @@ func (p *Process) reapMOParts(ctx context.Context) {
 		for _, g := range groups {
 			in := mosvc.Inbound{VendorID: g.VendorID, Source: g.Sender, Dest: g.Destination,
 				Text: pdu.MendSplitEscapes(g.Body), Encoding: g.Encoding, Transport: model.TransportSMPP}
+			if wire.Vendor(g.VendorID) {
+				in.WireTokens = g.PartIDs // the wire log: every part's deliver_sm
+			}
 			if err := p.mo.RecordIncomplete(ctx, p.moRec(), in, len(g.PartIDs), partsExpected(g)); err != nil {
 				p.log.Printf("record incomplete mo from %s: %v", g.Sender, err)
 			}

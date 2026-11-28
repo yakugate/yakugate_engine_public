@@ -48,6 +48,10 @@ type ReceiptIn struct {
 	AltID string
 	// Arrived is when the receipt reached the gateway: its row says so.
 	Arrived time.Time
+	// WireToken names the wire log rows its role holds for it (the vendor's
+	// deliver_sm or HTTP call; wire.Hold): released with the message it
+	// matched. "" = none.
+	WireToken string
 }
 
 // ApplyMany applies receipts that were waiting together, in order. For each
@@ -80,7 +84,7 @@ func (s *Service) ApplyMany(ctx context.Context, in []ReceiptIn) ([]bool, []erro
 		if coll != nil {
 			coll.at = i
 		}
-		oks[i], errs[i] = s.applyTo(ctx, receiptKey{vendorID: r.VendorID, id: r.VendorMsgID, alt: r.AltID, number: r.Number},
+		oks[i], errs[i] = s.applyTo(ctx, receiptKey{vendorID: r.VendorID, id: r.VendorMsgID, alt: r.AltID, number: r.Number, token: r.WireToken},
 			r.RawStatus, r.ErrorCode, r.Raw, r.StatusMap, doneTime(r.VendorID, r.VendorMsgID, r.DoneAt), grace, true, coll)
 	}
 	var mf ManyFacts
@@ -134,7 +138,7 @@ func (s *Service) ApplyMany(ctx context.Context, in []ReceiptIn) ([]bool, []erro
 			if sender == 0 {
 				sender = r.VendorID
 			}
-			if ParseStat(r.RawStatus, s.mapFor(r.StatusMap, sender, r.VendorID)).Final() {
+			if ParseStat(r.RawStatus, s.mapFor(r.StatusMap, r.RawStatus, sender, r.VendorID)).Final() {
 				oks[i], errs[i] = s.handleTaken(ctx, r, r.VendorMsgID, fs, false)
 				continue
 			}

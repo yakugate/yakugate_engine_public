@@ -124,16 +124,18 @@ var recArchiveKey = map[string]struct {
 	key   string
 	ident []string
 }{
-	billingstore.KindMT:      {"msg_id", []string{"msg_id"}},
-	billingstore.KindMO:      {"msg_id", []string{"msg_id"}},
-	billingstore.KindMOOut:   {"msg_id", []string{"msg_id"}},
-	billingstore.KindRejects: {"msg_id", []string{"msg_id"}},
-	billingstore.KindSub:     {"id", []string{"msg_id", "part", "attempt", "result"}},
-	billingstore.KindDLR:     {"id", []string{"msg_id", "created_at"}},
-	billingstore.KindHLR:     {"id", []string{"looked_up_at", "destination"}},
-	billingstore.KindOrphans: {"id", []string{"kind", "received_at"}},
-	billingstore.KindMOSub:   {"id", []string{"try_id"}},
-	billingstore.KindDLRSub:  {"id", []string{"try_id"}},
+	billingstore.KindMT:          {"msg_id", []string{"msg_id"}},
+	billingstore.KindMO:          {"msg_id", []string{"msg_id"}},
+	billingstore.KindMOOut:       {"msg_id", []string{"msg_id"}},
+	billingstore.KindRejects:     {"msg_id", []string{"msg_id"}},
+	billingstore.KindSub:         {"id", []string{"msg_id", "part", "attempt", "result"}},
+	billingstore.KindDLR:         {"id", []string{"msg_id", "created_at"}},
+	billingstore.KindHLR:         {"id", []string{"looked_up_at", "destination"}},
+	billingstore.KindOrphans:     {"id", []string{"kind", "received_at"}},
+	billingstore.KindMOSub:       {"id", []string{"try_id"}},
+	billingstore.KindDLRSub:      {"id", []string{"try_id"}},
+	billingstore.KindWire:        {"id", []string{"wire_id"}},
+	billingstore.KindDoorRejects: {"id", []string{"reject_id"}},
 }
 
 // recArchiveChecksumOff is YAKU_RETENTION_SKIP_CHECKSUM: check only that

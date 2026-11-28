@@ -4,9 +4,13 @@
 package smppvendor
 
 import (
+	"os"
+	"strings"
 	"time"
 
 	"github.com/yakugate/yakugate/internal/deployment"
+	"github.com/yakugate/yakugate/internal/model"
+	"github.com/yakugate/yakugate/lib/smpp/window"
 )
 
 // shareFor is how much of a vendor's rate one session asks for in one check
@@ -68,7 +72,64 @@ func answerLagLimit(respTimeout time.Duration) time.Duration {
 	return 2 * time.Second
 }
 
+// waitAnswersName is the setting that makes a session wait for its last
+// batch's answers before it sends the next (answersOut).
+const waitAnswersName = "YAKU_SMPP_WAIT_ANSWERS"
+
+// waitAnswersOn reads YAKU_SMPP_WAIT_ANSWERS, the gateway's default for a
+// vendor that names none: off unless it says 1, true, on or yes (Saleem,
+// 28 Nov 2026: "default is off").
+func waitAnswersOn() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(waitAnswersName))) {
+	case "1", "true", "on", "yes":
+		return true
+	}
+	return false
+}
+
+// waitAnswersOf reads protocol_config.wait_answers: "yes", "no", or "" (the
+// gateway's setting) for anything else. provision.CleanWaitAnswers is the
+// rule both doors write by.
+func waitAnswersOf(w string) string {
+	switch w = strings.ToLower(strings.TrimSpace(w)); w {
+	case "yes", "no":
+		return w
+	}
+	return ""
+}
+
+// waitsForAnswers says whether this vendor's sessions wait for the last
+// batch's answers: its own protocol_config.wait_answers, else the gateway's
+// YAKU_SMPP_WAIT_ANSWERS.
+func (p *Process) waitsForAnswers(v vendorConn) bool {
+	switch v.waitAnswers {
+	case "yes":
+		return true
+	case "no":
+		return false
+	}
+	return p.waitAnswers
+}
+
+// answersOut says a session may not send its next batch yet: its vendor
+// waits for answers (waitsForAnswers) and a submit_sm it sent is still in
+// the window. A send leaves the window when its submit_sm_resp comes or its
+// response timeout passes (a late answer is still taken then, but no longer
+// waited for).
+//
+// Saleem, 28 Nov 2026: "each submit_sm in one second must wait for
+// submit_sm_responses then submit new chunk" — sending a new batch every
+// check while the last one was unanswered stressed the vendor. Then: the
+// gateway's default is off and each vendor can say yes or no. Without it a
+// check sends whatever the window has free, so batches overlap. Parts of
+// long messages sent again (resendParts) and messages held from the last
+// check wait too: they go in the next batch.
+func (p *Process) answersOut(v vendorConn, win *window.Window[model.Message]) bool {
+	return p.waitsForAnswers(v) && win.Depth() > 0
+}
+
 // noteSendHeld counts a tick on which a session did not claim — because the
+// last batch is not all answered yet ("batch"), because the
 // receipt workers were behind ("receipts"), because its own answers were
 // coming back late ("answers") or because the record queue is full
 // ("records") — and says so in the vendor's log at most once
@@ -83,6 +144,10 @@ func (p *Process) noteSendHeld(cid, why string) {
 	}
 	if why == "records" {
 		p.log.ForVendor(cid).Warnf("send_held", "sending is waiting for the DB worker: the record queue is full (%v)", p.recQ.Stats())
+		return
+	}
+	if why == "batch" {
+		p.log.ForVendor(cid).Infof("send_wait", "the next batch waits: a submit_sm of the last batch has no answer yet; it goes once every one is answered or timed out (YAKU_SMPP_WAIT_ANSWERS)")
 		return
 	}
 	if why == "answers" {
@@ -111,33 +176,48 @@ func (p *Process) sendBudget(cid string, limit, max int) int {
 	if limit <= 0 {
 		return max
 	}
-	key := "vendor:" + cid
-	if id := deployment.ID(); id != "" {
-		key = "dep:" + id + "|" + key
-	}
+	key := rateKey(cid)
+	in := inKey(key)
+	// Packets sent past an earlier grant (the parts after a long message's
+	// first), and the receipts and MO the vendor sent us when its rate
+	// counts them (chargeIn), are paid first out of this one
+	// (ratelimit.Owed).
+	want := max + p.owed.Of(key) + p.owed.Of(in)
+	pay := func(got int) int { return min(p.owed.Pay(in, p.owed.Pay(key, got)), max) }
 	// The shared (Redis) limiter gives the whole budget in one call; asking
 	// for it one message at a time was a round trip per message.
 	if t, ok := p.rate.(interface {
 		Take(key string, limit, max int) int
 	}); ok {
-		return t.Take(key, limit, max)
+		return pay(t.Take(key, limit, want))
 	}
 	n := 0
-	for n < max && p.rate.Allow(key, limit, 1) {
+	for n < want && p.rate.Allow(key, limit, 1) {
 		n++
 	}
-	return n
+	return pay(n)
 }
 
-// spendOne records one more unit against the same bucket sendBudget uses, so
-// the two can never drift onto different keys.
-func (p *Process) spendOne(cid string, limit int) {
-	if limit <= 0 {
-		return
-	}
+// rateKey names a vendor's rate bucket: this deployment's share of it.
+func rateKey(cid string) string {
 	key := "vendor:" + cid
 	if id := deployment.ID(); id != "" {
 		key = "dep:" + id + "|" + key
 	}
-	p.rate.Allow(key, limit, 1)
+	return key
+}
+
+// oweParts records the packets of a long message after its first: the
+// claim paid one unit for the message, the vendor meters every PDU (Saleem,
+// 11 Nov 2026: packets everywhere). They are owed, on the same key
+// sendBudget uses, and paid out of the next budget — never gated: a long
+// message stopped halfway would leave the handset with a fragment. Until
+// 11 Nov they were spent on the bucket of the second they went out, which
+// the next second forgot, so long traffic went out at up to its parts times
+// the rate.
+func (p *Process) oweParts(cid string, limit, n int) {
+	if limit <= 0 || n < 1 {
+		return
+	}
+	p.owed.Add(rateKey(cid), n)
 }

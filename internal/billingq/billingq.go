@@ -26,6 +26,7 @@ import (
 
 	"github.com/yakugate/yakugate/internal/billing"
 	"github.com/yakugate/yakugate/internal/dal"
+	"github.com/yakugate/yakugate/internal/model"
 	"github.com/yakugate/yakugate/internal/monitor"
 )
 
@@ -73,6 +74,11 @@ type Worker struct {
 	// PerCheck is the most events one check books, in one booking
 	// (YAKU_QUEUE_BILLING_PER_INTERVAL); Batch when zero.
 	PerCheck int
+	// KeepUsed moves bundles.units_used by the batch's bundle units in the
+	// booking's transaction (SMS bundles, with Redis: the live counters are
+	// the truth). Without Redis the units are taken on the row itself, so it
+	// stays false.
+	KeepUsed bool
 
 	start  time.Time
 	mu     sync.Mutex
@@ -81,6 +87,9 @@ type Worker struct {
 	batchC *monitor.Counter // batches booked
 	repeat int64            // batches found in "doing" (a worker stopped)
 	dupes  int64            // batches found booked already
+	// onceSkipped is events marked once (billing.Event.Once) found booked
+	// before and left out (RETEST-F1, 24 Nov 2026).
+	onceSkipped int64
 	lastN  int
 	lastMS int64
 	lastAt time.Time
@@ -380,8 +389,19 @@ type row struct {
 	bucket                   time.Time
 	side                     string
 	company, account, vendor int64
-	kind, model, currency    string
-	items, parts, units      int64
+	// sender is the events' sender (billing.Event.Sender, config/0182): part
+	// of the key, after the vendor as in the table's primary key.
+	sender string
+	// msgType is the events' transaction type (billing.Event.MsgType,
+	// config/0184): part of the key, after the sender as in the table's
+	// primary key. "" = an event of an older engine.
+	msgType string
+	// bundle is the SMS bundle that paid for the row's parts (config/0188;
+	// 0 = pay as you go), bundleUnits its units: part of the key after the
+	// type, as in the table's primary key.
+	bundle, bundleUnits   int64
+	kind, model, currency string
+	items, parts, units   int64
 	// The conversions (config/0163, 27 Oct 2026): part of the key, so a
 	// different rate is a row of its own. conv says the events carried them
 	// (a row of older events has none: NULL amounts).
@@ -393,8 +413,8 @@ type row struct {
 }
 
 func (r row) key() string {
-	return fmt.Sprintf("%020d|%s|%020d|%020d|%020d|%s|%s|%s|%s|%s|%s", r.bucket.Unix(), r.side, r.company, r.account, r.vendor,
-		r.kind, r.model, r.currency, r.cardCur, r.ownCur, r.fx)
+	return fmt.Sprintf("%020d|%s|%020d|%020d|%020d|%q|%q|%020d|%s|%s|%s|%s|%s|%s", r.bucket.Unix(), r.side, r.company, r.account, r.vendor,
+		r.sender, r.msgType, r.bundle, r.kind, r.model, r.currency, r.cardCur, r.ownCur, r.fx)
 }
 
 // fxKey is a rate as the bucket key keeps it: 6 significant digits, so the
@@ -453,6 +473,16 @@ func convOf(side string, s *billing.Side) (cardCur, ownCur, fx string, card, own
 	return cardCur, ownCur, fxKey(rate), card, own, base, convKnown, baseKnown, true
 }
 
+// usageType is an event's transaction type as usage_buckets.msg_type keeps
+// it: "T" or "P"; anything else (none: an event queued by an engine older
+// than config/0184) is "".
+func usageType(t string) string {
+	if t == model.MsgTransactional || t == model.MsgPromotional {
+		return t
+	}
+	return ""
+}
+
 // Rows adds a batch's events up into usage_buckets rows, keys sorted.
 func rows(evs []billing.Event) []row {
 	sum := map[string]*row{}
@@ -461,7 +491,7 @@ func rows(evs []billing.Event) []row {
 			return
 		}
 		r := row{bucket: billing.BucketOf(e.At), side: side, company: e.Company, account: e.Account, vendor: e.Vendor,
-			kind: e.Kind, currency: strings.ToUpper(s.Currency), fx: "0"}
+			sender: billing.SenderOf(e.Sender), msgType: usageType(e.MsgType), kind: e.Kind, currency: strings.ToUpper(s.Currency), fx: "0"}
 		if side == "sell" {
 			r.model = s.Model
 		}
@@ -496,11 +526,39 @@ func rows(evs []billing.Event) []row {
 		}
 		sum[k] = &r
 	}
+	// A bundle's parts (SMS bundles, 18 Nov 2026): a sell row of their own
+	// under the bundle, with no money; the message is counted on the
+	// pay-as-you-go row when it has one, else on its first bundle's.
+	addBundle := func(e billing.Event, u billing.BundleUse, items int64) {
+		r := row{bucket: billing.BucketOf(e.At), side: "sell", company: e.Company, account: e.Account, vendor: e.Vendor,
+			sender: billing.SenderOf(e.Sender), msgType: usageType(e.MsgType), bundle: u.ID, kind: e.Kind, fx: "0"}
+		k := r.key()
+		if got := sum[k]; got != nil {
+			r = *got
+		}
+		r.items += items
+		r.parts += u.Units
+		r.bundleUnits += u.Units
+		sum[k] = &r
+	}
 	for _, e := range evs {
 		if e.Company == 0 {
 			continue
 		}
-		add(e, "sell", e.Sell)
+		if len(e.Bundles) > 0 {
+			sell := e
+			sell.Parts -= billing.UnitsOf(e.Bundles)
+			for i, u := range e.Bundles {
+				var items int64
+				if i == 0 && e.Sell == nil {
+					items = e.Items
+				}
+				addBundle(e, u, items)
+			}
+			add(sell, "sell", e.Sell)
+		} else {
+			add(e, "sell", e.Sell)
+		}
 		add(e, "buy", e.Buy)
 	}
 	out := make([]row, 0, len(sum))
@@ -514,19 +572,25 @@ func rows(evs []billing.Event) []row {
 // bookTx books a batch's rows under its guard row in one transaction of the
 // usage books (dal.UsageBooks): a guard already there = booked before.
 func (w *Worker) bookTx(ctx context.Context, batch string, evs []billing.Event) error {
-	rs := rows(evs)
 	guard := batch
 	if len(guard) > 26 {
 		guard = guardID(guard)
 	}
-	out := make([]dal.UsageRow, len(rs))
-	for i, r := range rs {
-		out[i] = dal.UsageRow{Bucket: r.bucket, Side: r.side, Company: r.company, Account: r.account, Vendor: r.vendor,
-			Kind: r.kind, Model: r.model, Currency: r.currency, CardCurrency: r.cardCur, CompanyCurrency: r.ownCur, FX: r.fx,
-			Items: r.items, Parts: r.parts, Units: r.units, Conv: r.conv, CardUnits: r.cardUnits, CompanyUnits: r.ownUnits,
-			BaseUnits: r.baseUnits, ConvMissing: r.convMissing, BaseMissing: r.baseMissing}
+	if ob, ok := w.db.(dal.UsageOnceBooks); ok && hasOnce(evs) {
+		return w.bookOnce(ctx, ob, guard, evs)
 	}
-	already, err := w.db.Book(ctx, guard, out)
+	rs := rows(evs)
+	out := usageRows(rs)
+	var already bool
+	var err error
+	used := bundleUnits(rs)
+	if bu, ok := w.db.(dal.BundleUsageBooks); ok && w.KeepUsed && len(used) > 0 {
+		// With Redis the live counters are the truth: units_used follows
+		// them, in the transaction that books the rows (once, by the guard).
+		already, err = bu.BookUsed(ctx, guard, out, used)
+	} else {
+		already, err = w.db.Book(ctx, guard, out)
+	}
 	if err != nil {
 		return err
 	}
@@ -536,6 +600,109 @@ func (w *Worker) bookTx(ctx context.Context, batch string, evs []billing.Event) 
 		w.mu.Unlock()
 	}
 	return nil // booked, or booked already: a worker stopped after its commit
+}
+
+// usageRows is a batch's rows as the usage books take them.
+func usageRows(rs []row) []dal.UsageRow {
+	out := make([]dal.UsageRow, len(rs))
+	for i, r := range rs {
+		out[i] = dal.UsageRow{Bucket: r.bucket, Side: r.side, Company: r.company, Account: r.account, Vendor: r.vendor,
+			Sender: r.sender, MsgType: r.msgType, BundleID: r.bundle, BundleUnits: r.bundleUnits, Kind: r.kind, Model: r.model, Currency: r.currency, CardCurrency: r.cardCur, CompanyCurrency: r.ownCur, FX: r.fx,
+			Items: r.items, Parts: r.parts, Units: r.units, Conv: r.conv, CardUnits: r.cardUnits, CompanyUnits: r.ownUnits,
+			BaseUnits: r.baseUnits, ConvMissing: r.convMissing, BaseMissing: r.baseMissing}
+	}
+	return out
+}
+
+// hasOnce says a batch holds an event marked once.
+func hasOnce(evs []billing.Event) bool {
+	for _, e := range evs {
+		if e.Once {
+			return true
+		}
+	}
+	return false
+}
+
+// onceKey is the key an event marked once is booked under: its message,
+// side and kind (the sell and buy halves of one event are booked by their
+// own workers).
+func onceKey(e billing.Event) dal.OnceKey {
+	side := "mixed"
+	switch {
+	case e.Buy == nil:
+		side = billing.SideSell
+	case e.Sell == nil && len(e.Bundles) == 0:
+		side = billing.SideBuy
+	}
+	return dal.OnceKey{Msg: e.Msg, Side: side, Kind: e.Kind}
+}
+
+// bookOnce books a batch that holds events marked once (RETEST-F1, 24 Nov
+// 2026): such an event is left out when an earlier booking holds its key
+// (usage_once), or when an event before it in this batch has it — so a
+// held campaign message's usage, queued by its send and again by the
+// bulk-run that settled its row after a stop, is booked once.
+func (w *Worker) bookOnce(ctx context.Context, ob dal.UsageOnceBooks, guard string, evs []billing.Event) error {
+	var keys []dal.OnceKey
+	has := map[dal.OnceKey]bool{}
+	for _, e := range evs {
+		if !e.Once || e.Msg == "" {
+			continue
+		}
+		if k := onceKey(e); !has[k] {
+			has[k] = true
+			keys = append(keys, k)
+		}
+	}
+	skipped := 0
+	_, withUsed := w.db.(dal.BundleUsageBooks)
+	already, err := ob.BookOnce(ctx, guard, keys, func(seen map[dal.OnceKey]bool) ([]dal.UsageRow, map[int64]int64) {
+		skipped = 0
+		kept := make([]billing.Event, 0, len(evs))
+		taken := map[dal.OnceKey]bool{}
+		for _, e := range evs {
+			if e.Once && e.Msg != "" {
+				k := onceKey(e)
+				if seen[k] || taken[k] {
+					skipped++
+					continue
+				}
+				taken[k] = true
+			}
+			kept = append(kept, e)
+		}
+		rs := rows(kept)
+		var used map[int64]int64
+		if withUsed && w.KeepUsed {
+			used = bundleUnits(rs)
+		}
+		return usageRows(rs), used
+	})
+	if err != nil {
+		return err
+	}
+	w.mu.Lock()
+	if already {
+		w.dupes++
+	}
+	w.onceSkipped += int64(skipped)
+	w.mu.Unlock()
+	return nil
+}
+
+// bundleUnits is a batch's units by bundle (its bundles' rows).
+func bundleUnits(rs []row) map[int64]int64 {
+	var used map[int64]int64
+	for _, r := range rs {
+		if r.bundle != 0 && r.bundleUnits != 0 {
+			if used == nil {
+				used = map[int64]int64{}
+			}
+			used[r.bundle] += r.bundleUnits
+		}
+	}
+	return used
 }
 
 // guardID fits a longer id (a batch's id plus an event's) into the guard
@@ -637,7 +804,7 @@ func (w *Worker) Section(ctx context.Context) map[string]any {
 	return map[string]any{
 		"lanes": r.lanes, "waiting": r.waiting, "delayed": r.delayed, "doing": r.doing, "oldest_ms": r.oldest,
 		"booked": w.booked.Snapshot(uptimeSec), "batches": w.batchC.Snapshot(uptimeSec),
-		"repeat_batches": w.repeat, "already_booked": w.dupes,
+		"repeat_batches": w.repeat, "already_booked": w.dupes, "once_skipped": w.onceSkipped,
 		"last_batch_events": w.lastN, "last_book_ms": w.lastMS, "last_error": r.lastErr,
 	}
 }

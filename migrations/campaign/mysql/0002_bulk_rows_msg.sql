@@ -1,0 +1,11 @@
+-- The prepared message of a campaign's row (bulk campaigns, 19 Nov 2026;
+-- agent E-bulk, build-spec.md "Changes to the contract"): bulk_rows.msg is
+-- the message as prepare's dry run left it (the route chosen, its rewrites,
+-- the network, the encoding and parts, the sender resolved, the template),
+-- as JSON with its text left out (the text is in bulk_rows.text, sealed by
+-- the company's message privacy). bulk-run sends it as it was approved: it
+-- is not routed or priced again. NULL on a row written before (none: the
+-- store is new). The twin of migrations/campaign/mssql/0002_bulk_rows_msg.sql.
+--
+-- Additive and run again without harm: no triggers, no rows written.
+ALTER TABLE bulk_rows ADD COLUMN msg JSON NULL;

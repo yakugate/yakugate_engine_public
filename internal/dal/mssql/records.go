@@ -77,6 +77,9 @@ type RecordStore struct {
 	clone *Cloner
 	// ensured: the day tables known to be there.
 	ensured sync.Map
+	// subAt: sub_ day tables whose uq_answer has sent_at (hot/0092), true
+	// or false, as read once from the catalog (subKeyAt).
+	subAt sync.Map
 	// owner is the deployment whose waiting messages this process answers
 	// for (deployment.Owner, D-121); "" = the shared ones.
 	owner string
@@ -253,10 +256,35 @@ func recQuoteLookup(q string) (float64, string) {
 	return v.HLR.Charge, v.HLR.Currency
 }
 
+// recLookupApart says the quote's lookup was logged, counted and charged
+// on its own before the message was sent (MySQL's lookupApart).
+func recLookupApart(q string) bool {
+	if q == "" || !strings.Contains(q, `"la"`) {
+		return false
+	}
+	var v struct {
+		Apart bool `json:"la"`
+	}
+	return json.Unmarshal([]byte(q), &v) == nil && v.Apart
+}
+
+// recLookupRowRates is the rate id, the conversion and the base rate of a
+// lookup that carries its price (MySQL's lookupRowRates).
+func recLookupRowRates(r dal.LookupRow) (rate, fx, base any) {
+	q, ok := billing.ParseQuote(r.Quote)
+	if !ok || q.HLR == nil || q.HLR.Charge <= 0 {
+		return nil, nil, nil
+	}
+	return rNZ(billing.RateIDOf(q.HLR.Detail, "sell")), rDec(q.HLR.FX), rDec(q.HLR.B)
+}
+
 // recHLRLogged is the rule for the lookup log (MySQL's hlrLogged): every
 // lookup an HLR provider answered, one answered from our own data only when
 // it was charged.
 func recHLRLogged(source, quote string) bool {
+	if recLookupApart(quote) {
+		return false // logged when the campaign was prepared
+	}
 	switch source {
 	case "dip", "dip_miss":
 		return true
@@ -389,14 +417,14 @@ func recFinalsIn(ctx context.Context, x Querier, table string, ids []string) (ma
 // types their JSON values are read as.
 var recMTCols = jcols(
 	"msg_id", jID, "trace_id", jTxt, "request_id", jTxt, "account_id", jBig, "company_id", jBig,
-	"sender", jTxt, "destination", jTxt, "body", jMax, "body_enc", jTxt, "campaign_hash", jTxt, "campaign_id", jTxt,
+	"sender", jTxt, "msg_type", jTxt, "bulk_id", jBig, "destination", jTxt, "body", jMax, "body_enc", jTxt, "campaign_hash", jTxt, "campaign_id", jTxt,
 	"encoding", jTxt, "segments", jInt, "udh_ref", jInt, "udh_total", jInt, "udh_seq", jInt, "label", jTxt,
 	"ap1", jTxt, "ap2", jTxt, "apg1", jTxt, "apg2", jTxt, "priority", jInt, "client_protocol", jTxt, "ip_address", jTxt,
 	"mcc", jTxt, "mnc", jTxt, "hlr_source", jTxt, "hlr_ported", jInt, "route_id", jBig, "template_id", jBig,
 	"no_receipt", jInt, "failure_receipt_only", jInt, "want_intermediate", jInt, "bind_slot", jInt, "mask_body", jInt,
 	"queue_owner", jTxt, "deployment_id", jTxt, "sender_by", jTxt, "client_sender", jTxt, "client_ref", jTxt,
 	"spam_flag", jTxt, "sell_rate_id", jBig, "dlr_sell_rate_id", jBig, "hlr_sell_rate_id", jBig, "fx_rate", jDec,
-	"base_rate", jDec, "accepted_at", jTime)
+	"base_rate", jDec, "bundle_id", jBig, "bundle_units", jInt, "bundle_left", jBig, "accepted_at", jTime)
 
 // recInsertOnce is "insert the JSON's rows whose key is not there": the
 // statement says the ids it made.
@@ -413,8 +441,14 @@ func recAcceptRates(m model.Message) billing.RecordRates {
 }
 
 func recMTArgs(m model.Message, rates billing.RecordRates, acc time.Time) []any {
+	bid, bunits, bleft := model.BundleArgs(billing.AcceptMarkOf(m))
 	return []any{
-		m.ID, rStr(m.TraceID), rStr(m.RequestID), m.AccountID, rNZ(m.CompanyID), m.Sender, m.Destination,
+		m.ID, rStr(m.TraceID), rStr(m.RequestID), m.AccountID, rNZ(m.CompanyID), m.Sender,
+		// The sender's transaction type, stamped at acceptance (hot/0086).
+		recMsgType(m),
+		// Its bulk campaign, 0 = live traffic (hot/0088).
+		m.BulkID,
+		m.Destination,
 		rStr(recStoredBody(m)), recBodyEnc(m),
 		rStr(m.CampaignHash), rStr(m.CampaignID),
 		rOr(m.Encoding, "gsm7"), m.Segments,
@@ -431,6 +465,8 @@ func recMTArgs(m model.Message, rates billing.RecordRates, acc time.Time) []any 
 		rStr(m.IdempotencyKey),
 		rStr(m.SpamFlag),
 		rNZ(rates.Sell), rNZ(rates.DLRSell), rNZ(rates.HLRSell), rDec(rates.FX), rDec(rates.BaseRate),
+		// What SMS bundles paid for it at acceptance (hot/0087).
+		bid, bunits, bleft,
 		rTimeText(acc),
 	}
 }
@@ -449,6 +485,11 @@ func recVendorProtocol(t model.Transport) any {
 	switch t {
 	case model.TransportHTTP, model.TransportSMPP, "soap", "blackhole":
 		return string(t)
+	case model.TransportPull:
+		// A pull vendor fetched it over HTTP (23 Nov 2026). Recorded as http:
+		// the day tables' vendor_protocol has no 'pull', and a day table made
+		// before a migration would refuse it.
+		return string(model.TransportHTTP)
 	}
 	return nil
 }
@@ -705,6 +746,11 @@ func recPricedAnswers(group []dal.TerminalRecord) []model.SubmitAnswer {
 				if a.RouteID == 0 {
 					a.RouteID, a.RouteLevel, a.SendRound = m.RouteID, m.RouteLevel, m.SendRound
 				}
+				// The bundles of a message charged on submit go on its
+				// accepted answer, its first part's (hot/0087).
+				if a.Bundle == nil && a.Result == model.AnswerAccepted && a.Part <= 1 {
+					a.Bundle = m.BundleOn(model.BundleAtSubmit)
+				}
 			}
 			out = append(out, a)
 		}
@@ -750,6 +796,7 @@ var recSubCols = jcols(
 	"buy_fx_rate", jDec, "buy_base_rate", jDec, "route_id", jBig, "route_level", jInt, "send_round", jInt,
 	"method", jTxt, "url", jTxt, "req_headers", jMax, "req_body", jMax, "req_cut", jInt, "resp_headers", jMax,
 	"resp_body", jMax, "resp_cut", jInt, "sealed", jInt, "took_ms", jBig,
+	"bundle_id", jBig, "bundle_units", jInt, "bundle_left", jBig,
 	"sent_at", jTime, "answered_at", jTime)
 
 // The answers' insert leaves out an answer whose key (a message, a part, a
@@ -757,6 +804,36 @@ var recSubCols = jcols(
 var stRecSubInsert = RecordStmts.Add("record.sub.insert", "INSERT INTO {sub} ("+jNames(recSubCols, "")+") SELECT "+
 	jNames(recSubCols, "j.")+" FROM "+jRows(recSubCols)+" WHERE NOT EXISTS (SELECT 1 FROM {sub} AS t"+
 	" WHERE t.msg_id = j.msg_id AND t.part = j.part AND t.attempt = j.attempt AND t.result = j.result)"+jInOrder, true)
+
+// The same into a day table whose key has the send time (hot/0092, NEWC-F2,
+// 24 Nov 2026): a part refused again at a new send is a row of its own; the
+// same answer written again (same send time) is still left out.
+var stRecSubInsertAt = RecordStmts.Add("record.sub.insert_at", "INSERT INTO {sub} ("+jNames(recSubCols, "")+") SELECT "+
+	jNames(recSubCols, "j.")+" FROM "+jRows(recSubCols)+" WHERE NOT EXISTS (SELECT 1 FROM {sub} AS t"+
+	" WHERE t.msg_id = j.msg_id AND t.part = j.part AND t.attempt = j.attempt AND t.result = j.result"+
+	" AND (t.sent_at = j.sent_at OR (t.sent_at IS NULL AND j.sent_at IS NULL)))"+jInOrder, true)
+
+// stRecSubKeyAt says a sub_ table's uq_answer has the send time (hot/0092).
+var stRecSubKeyAt = RecordStmts.Add("record.sub.key_at", `SELECT COUNT(*) FROM sys.indexes i
+	JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+	JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+	WHERE i.object_id = OBJECT_ID(@p1) AND i.name = N'uq_answer' AND c.name = N'sent_at'`, false)
+
+// subKeyAt says whether a sub_ day table's key has the send time: a table
+// made after hot/0092 does, an older day's does not (its key is left as it
+// was). Read once a table; a read that fails says no (the old key's
+// statement, which can never break on either key).
+func (s *RecordStore) subKeyAt(ctx context.Context, table string) bool {
+	if v, ok := s.subAt.Load(table); ok {
+		return v.(bool)
+	}
+	var n int
+	if err := rRow(ctx, s.db, stRecSubKeyAt, stRecSubKeyAt.SQL, table).Scan(&n); err != nil {
+		return false
+	}
+	s.subAt.Store(table, n > 0)
+	return n > 0
+}
 
 // writeAnswers files vendor answers in table (sub_), the ones there already
 // left out by their key.
@@ -767,12 +844,20 @@ func (s *RecordStore) writeAnswers(ctx context.Context, x Querier, table string,
 	if err := s.ensureRecords(ctx, table); err != nil {
 		return err
 	}
-	// MySQL's INSERT IGNORE keeps the first of two answers with one key.
+	// MySQL's INSERT IGNORE keeps the first of two answers with one key; the
+	// key has the send time on a day table made after hot/0092.
+	st, at := stRecSubInsert, s.subKeyAt(ctx, table)
+	if at {
+		st = stRecSubInsertAt
+	}
 	seen := map[string]bool{}
 	var rows [][]any
 	for _, a := range as {
 		row := recAnswerArgs(a)
 		k := fmt.Sprintf("%v\x00%v\x00%v\x00%v", row[0], row[2], row[4], row[10])
+		if at {
+			k += fmt.Sprintf("\x00%v", row[len(row)-2])
+		}
 		if seen[k] {
 			continue
 		}
@@ -780,9 +865,9 @@ func (s *RecordStore) writeAnswers(ctx context.Context, x Querier, table string,
 		rows = append(rows, row)
 	}
 	for from := 0; from < len(rows); from += rChunk {
-		text := rOn(stRecSubInsert.SQL, "sub", table)
+		text := rOn(st.SQL, "sub", table)
 		arg := rJSON(rows[from:min(from+rChunk, len(rows))])
-		if _, err := recIgnoring(ctx, x, stRecSubInsert, text, arg); err != nil {
+		if _, err := recIgnoring(ctx, x, st, text, arg); err != nil {
 			return s.forgetIfMissing(err, table)
 		}
 	}
@@ -832,12 +917,24 @@ func recAnswerArgs(a model.SubmitAnswer) []any {
 	if result == "" {
 		result = model.AnswerAccepted
 	}
+	// What SMS bundles paid for the message on submit (hot/0087).
+	bid, bunits, bleft := model.BundleArgs(a.Bundle)
 	return []any{a.MsgID, rNZ(a.AccountID), part, parts, attempt, rNZ(a.VendorID), rStr(rTrunc(a.VendorMsgID, 64)),
 		recVendorProtocol(model.Transport(a.VendorProtocol)), cs, rNZi(a.HTTPStatus), result, rStr(rTrunc(a.Code, 32)),
 		rStr(rTrunc(a.Words, 255)), rStr(rOr(a.Deployment, deployment.ID())), rStr(rTrunc(a.Session, 64)),
 		rNZ(a.BuyRateID), rDec(a.BuyFX), rDec(a.BuyBase), rNZ(a.RouteID), rNZi(a.RouteLevel), rNZi(a.SendRound),
 		c.method, c.url, c.reqHeaders, c.reqBody, c.reqCut, c.respHeaders, c.respBody, c.respCut, c.sealed, c.took,
-		rTimeText(a.SentAt), rTimeText(a.AnsweredAt)}
+		bid, bunits, bleft, rTimeText(sentAtOf(a)), rTimeText(a.AnsweredAt)}
+}
+
+// sentAtOf is an answer's send time, or its answer's time when it has none:
+// the send time is in sub_'s key (hot/0092) and a NULL there would never be
+// a copy on MySQL (NEWC-F2).
+func sentAtOf(a model.SubmitAnswer) time.Time {
+	if a.SentAt.IsZero() {
+		return a.AnsweredAt
+	}
+	return a.SentAt
 }
 
 // recCallArgs are an answer's call columns (hot/0077; MySQL's callArgsOf).
@@ -948,7 +1045,8 @@ func recOrStatus(s model.Status) model.Status {
 var recDLRCols = jcols(
 	"msg_id", jID, "account_id", jBig, "source", jTxt, "vendor_id", jBig, "vendor_msg_id", jTxt, "part", jInt,
 	"attempt", jInt, "status", jTxt, "stat", jTxt, "error_code", jTxt, "raw", jTxt, "final_of", jID,
-	"deployment_id", jTxt, "done_date", jSec, "sell_rate_id", jBig, "buy_rate_id", jBig, "fx_rate", jDec, "delivered_at", jTime)
+	"deployment_id", jTxt, "done_date", jSec, "sell_rate_id", jBig, "buy_rate_id", jBig, "fx_rate", jDec,
+	"bundle_id", jBig, "bundle_units", jInt, "bundle_left", jBig, "delivered_at", jTime)
 
 var stRecDLRInsert = RecordStmts.Add("record.dlr.insert", "INSERT INTO {dlr} ("+jNames(recDLRCols, "")+") SELECT "+
 	jNames(recDLRCols, "j.")+" FROM "+jRows(recDLRCols)+jInOrder, true)
@@ -992,12 +1090,12 @@ func (s *RecordStore) writeSubmitReceipts(ctx context.Context, x Querier, dlrTab
 			vendor = rNZ(m.VendorID)
 		}
 		rows = append(rows, []any{m.ID, m.AccountID, recSourceSystem, vendor, rStr(r.VendorMsgID), nil, recAttemptOf(r), st,
-			stat, rStr(code), raw, closes, rStr(rOr(m.SentDeploymentID, m.DeploymentID)), nil, nil, nil, nil, rTimeText(now)})
+			stat, rStr(code), raw, closes, rStr(rOr(m.SentDeploymentID, m.DeploymentID)), nil, nil, nil, nil, nil, nil, nil, rTimeText(now)})
 		vid := m.VendorID
 		if r.AckAt.IsZero() {
 			vid = 0
 		}
-		d.addReceipt(now, m.AccountID, vid, stat, code)
+		d.addReceipt(now, m.AccountID, vid, m.MCC, m.MNC, m.Sender, recMsgType(m), m.BulkID, stat, code)
 		if final {
 			row := recAcceptedRowOf(m, now)
 			if !r.AckAt.IsZero() {

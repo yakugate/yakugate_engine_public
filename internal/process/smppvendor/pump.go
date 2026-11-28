@@ -5,10 +5,12 @@ package smppvendor
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"time"
 
 	"github.com/yakugate/yakugate/internal/crypto"
+	"github.com/yakugate/yakugate/internal/dal"
 	"github.com/yakugate/yakugate/internal/deployment"
 	"github.com/yakugate/yakugate/internal/model"
 	"github.com/yakugate/yakugate/internal/queuecheck"
@@ -45,6 +47,10 @@ func (p *Process) mtCheck() queuecheck.Check {
 type heldMsg struct {
 	msg model.Message
 	at  time.Time // when it was claimed
+	// parts is how many packets it goes as, once a send was tried (0 = not
+	// known yet): a session that sends evenly asks for that room again
+	// without opening the message a second time (even.go).
+	parts int
 }
 
 // heldFor is how long a session keeps a claimed message it has not sent.
@@ -66,17 +72,7 @@ func (p *Process) pump(ctx context.Context, v vendorConn, key sessionKey, cl *se
 	// Let go of what has been held too long, whatever stops this tick below:
 	// back on its queue for any session (issue 22: a take leaves no lease).
 	now := time.Now()
-	kept := held[:0]
-	var stale []model.Message
-	for _, h := range held {
-		if now.Sub(h.at) < heldFor {
-			kept = append(kept, h)
-		} else {
-			stale = append(stale, h.msg)
-		}
-	}
-	held = kept
-	p.putBack(ctx, v.cid, stale)
+	held = p.dropStale(ctx, v, held, now)
 	// The settings a live bind can take are read fresh every tick (rate,
 	// validity, encodings, multipart mode, TON/NPI, fair share, breaker).
 	v = p.withLive(v)
@@ -102,6 +98,11 @@ func (p *Process) pump(ctx context.Context, v vendorConn, key sessionKey, cl *se
 	free := win.Free()
 	if free <= 0 {
 		return held, true // full: there is more to send the moment answers come
+	}
+	// Parts of long messages the vendor refused while it took the others go
+	// again first, each in its own window slot (resendParts).
+	if free -= p.resendParts(ctx, v, key, cl, win, now, free); free <= 0 {
+		return held, true
 	}
 	// [SCOPE P3-TPS] Take the vendor's rate budget BEFORE claiming, and claim
 	// only what we may actually send.
@@ -160,24 +161,27 @@ func (p *Process) pump(ctx context.Context, v vendorConn, key sessionKey, cl *se
 		room = per
 	}
 	if room > 0 {
-		// One check asks for its interval's share of the vendor's rate
-		// (shareFor).
-		if share := shareFor(v.submitTPS, v.sessions, every); share > 0 && share < room {
-			room = share
-		}
-		if budget := p.sendBudget(v.cid, v.submitTPS, room); budget > 0 {
-			// At the cap this second the rows stay queued and unclaimed.
-			if msgs, err := p.claim(ctx, v, budget); err == nil {
-				work = make([]heldMsg, 0, len(held)+len(msgs))
-				work = append(work, held...)
-				for _, m := range msgs {
-					work = append(work, heldMsg{msg: m, at: now})
-				}
-				// A claim that came back full: the queue probably holds more.
-				more = len(msgs) >= budget
-			}
+		// One check takes this session's equal share of the vendor's
+		// messages for the interval (dealt: taken once for all the vendor's
+		// sessions, within its rate, what is owed paid first). At the cap
+		// this second the rows stay queued.
+		got, more2, err := p.dealt(ctx, v, key, room, every, now)
+		if err == nil || len(got) > 0 {
+			work = make([]heldMsg, 0, len(held)+len(got))
+			work = append(work, held...)
+			work = append(work, got...)
+			more = more2
 		}
 	}
+	left, more2 := p.sendWork(ctx, v, key, cl, win, work, nil)
+	return left, more || more2
+}
+
+// sendWork puts work on the wire in order, each message whole, and returns
+// what is claimed and still not sent. With a gate (even.go) a message goes
+// only when its packets fit (gate.allow) and they are counted once written
+// (gate.sent); without one the parts after the first are owed (oweParts).
+func (p *Process) sendWork(ctx context.Context, v vendorConn, key sessionKey, cl *session.Client, win *window.Window[model.Message], work []heldMsg, gate *sendGate) (left []heldMsg, more bool) {
 	if len(work) == 0 {
 		return nil, false
 	}
@@ -185,6 +189,10 @@ func (p *Process) pump(ctx context.Context, v vendorConn, key sessionKey, cl *se
 	rest := func(i int) []heldMsg { return append([]heldMsg(nil), work[i:]...) }
 	for i := range work {
 		m := work[i].msg
+		// Its packets known from a try before: no room, no need to open it.
+		if gate != nil && work[i].parts > 0 && (win.Free() < work[i].parts || !gate.allow(work[i].parts)) {
+			return rest(i), true
+		}
 		// Decrypt for the WIRE only. m itself keeps the stored (possibly encrypted)
 		// body, so the MDR record written from the window stays encrypted at rest.
 		// This must happen before wireParts, which splits/encodes the text. [P1-CRYPTO]
@@ -206,12 +214,17 @@ func (p *Process) pump(ctx context.Context, v vendorConn, key sessionKey, cl *se
 		// A long message needs one window slot per part; if the window can't take
 		// the whole group now, leave it queued rather than send a partial message.
 		if win.Free() < len(parts) {
+			work[i].parts = len(parts)
 			return rest(i), true // this one and those after it wait for room, not a lease
 		}
-		reg := byte(1) // request a delivery receipt
+		if gate != nil && !gate.allow(len(parts)) {
+			work[i].parts = len(parts)
+			return rest(i), true // its packets do not fit the last second yet
+		}
+		reg := registeredDelivery(v) // a receipt asked for, unless the vendor sends none
 		if len(parts) > 1 {
 			// Its record waits for every part's answer (parts.go).
-			p.partsBook(key).start(m.ID, len(parts))
+			p.partsBook(key).start(m, len(parts))
 		}
 		// [SCOPE P13-CAPTURE] Resolved once per message, reused for every PDU
 		// of a long one. One atomic load when nothing is being captured.
@@ -220,12 +233,11 @@ func (p *Process) pump(ctx context.Context, v vendorConn, key sessionKey, cl *se
 			// The PDU index is WINDOW bookkeeping — kept off the message so the
 			// record still persists the message's real concatenation group. [D-038]
 			// One PDU is one send, the way a carrier meters it — so the parts
-			// AFTER the first each cost another unit. Spent, never gated: a
+			// AFTER the first each cost another unit. Owed, never gated: a
 			// long message that stopped halfway would leave the handset with
-			// a fragment, which is worse than briefly exceeding the cap. The
-			// spend is still recorded, so the next second self-corrects.
-			if n > 0 {
-				p.spendOne(v.cid, v.submitTPS)
+			// a fragment. The next budget pays them first (oweParts).
+			if n > 0 && gate == nil {
+				p.oweParts(v.cid, v.submitTPS, 1)
 			}
 			seq, ok := win.ReservePart(m, time.Now(), n+1, len(parts))
 			if !ok {
@@ -254,9 +266,20 @@ func (p *Process) pump(ctx context.Context, v vendorConn, key sessionKey, cl *se
 			// socket did not go to the vendor, and recording it as though it
 			// had would send an operator looking for a response that can never
 			// arrive. wm.Body is the decrypted wire text (see config/0084).
+			if len(parts) > 1 {
+				// Kept until the message is decided: a refused part is sent
+				// again as it was (14 Nov 2026, resendParts).
+				p.partsBook(key).keep(m.ID, n+1, sm)
+			}
 			p.captureSubmit(cap, m, v.cid, wm.Body, len(short), seq, n+1, len(parts), dc)
+			p.wireMT(v, key, m, dal.WireOut, n+1, sm) // the wire log (12 Nov 2026)
 		}
-		p.countSubmitted(key, 1) // monitor: one message fully on the wire (item 7)
+		if gate != nil {
+			gate.sent(len(parts))
+		}
+		// Monitor: its packets, once all are on the wire (item 7; packets,
+		// not messages, since 11 Nov 2026).
+		p.countSubmitted(key, int64(len(parts)))
 		p.countEncoding(key, wm.Encoding)
 	}
 	return nil, more
@@ -301,4 +324,47 @@ func (p *Process) plainBody(ctx context.Context, stored string) (string, error) 
 		return stored, nil
 	}
 	return p.cry.Decrypt(ctx, stored)
+}
+
+// resendParts sends again the parts of long messages that are due (refused
+// while the message's other parts were taken: parts.go), at most room, and
+// says how many went. Each is its PDU as first written with a new sequence
+// number, so the phone gets the part it is missing under the same
+// concatenation reference. One that cannot go now (no window slot, a write
+// that failed) is due again at the next check.
+func (p *Process) resendParts(ctx context.Context, v vendorConn, key sessionKey, cl *session.Client, win *window.Window[model.Message], now time.Time, room int) int {
+	book := p.partsBook(key)
+	sent := 0
+	for _, r := range book.dueResends(now, room) {
+		seq, ok := win.ReservePart(r.msg, now, r.part, r.total)
+		if !ok {
+			book.notSent(r.msg.ID, r.part)
+			continue
+		}
+		sm := withSeq(r.pdu, seq)
+		if err := cl.Write(sm); err != nil {
+			win.Ack(seq)
+			book.notSent(r.msg.ID, r.part)
+			return sent
+		}
+		if !v.evenly() {
+			p.oweParts(v.cid, v.submitTPS, 1) // one more packet for the vendor's rate
+		}
+		p.countSubmitted(key, 1)
+		p.bump(key, func(s *vendorState) { s.partResends++ })
+		p.wireMT(v, key, r.msg, dal.WireOut, r.part, sm)
+		p.log.ForVendor(v.cid).Infof("part_resend", "message %s: part %d of %d sent again (session %d)", r.msg.ID, r.part, r.total, key.Idx)
+		sent++
+	}
+	return sent
+}
+
+// withSeq is a copy of a PDU with its sequence number (header bytes 12-15)
+// replaced.
+func withSeq(pdu []byte, seq uint32) []byte {
+	out := append([]byte(nil), pdu...)
+	if len(out) >= 16 {
+		binary.BigEndian.PutUint32(out[12:16], seq)
+	}
+	return out
 }

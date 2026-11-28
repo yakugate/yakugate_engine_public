@@ -349,6 +349,12 @@ func liftQueues(snap map[string]any) []byte {
 			if n <= 0 || code == "" {
 				continue
 			}
+			// A muted row (vendor_status_codes.mute_alert, 26 Nov 2026) raises
+			// no vendor_code event: it stays in the report for Monitoring's
+			// list, and is left out of the counts the events read.
+			if muted, _ := m["muted"].(bool); muted {
+				continue
+			}
 			cid, _ := m["cid"].(string)
 			scope, _ := m["scope"].(string)
 			action, _ := m["action"].(string)

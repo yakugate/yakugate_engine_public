@@ -49,6 +49,8 @@ var refusalText = map[string]string{
 
 	// How much may be sent
 	"INSUFFICIENT_BALANCE": "The balance is too low to send this message.",
+	"NO_BUNDLE_UNITS":      "This account pays with bundles only, and no active bundle has units left for this message.",
+	"CREDIT_LIMIT":         "The account's company has reached its credit limit.",
 	"QUOTA_EXHAUSTED":      "The sending quota for this period is used up.",
 	"QUOTA_EXCEEDED":       "The sending quota for this period is used up.",
 	"RATE_LIMIT_EXCEEDED":  "Too many messages per second. Slow down and try again.",

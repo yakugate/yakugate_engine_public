@@ -38,6 +38,7 @@ import (
 // or inside a transaction.
 type ConfigQueries interface {
 	Accounts
+	AccountCampaigns // config/0195-0196: campaign settings and the credit limit (bulk campaigns)
 	Companies
 	Vendors
 	Routing
@@ -118,6 +119,24 @@ type NullString struct {
 type NullInt64 struct {
 	Int64 int64
 	Valid bool
+}
+
+// IntPtr is the value as an int, nil when NULL.
+func (n NullInt64) IntPtr() *int {
+	if !n.Valid {
+		return nil
+	}
+	v := int(n.Int64)
+	return &v
+}
+
+// Ptr is the value, nil when NULL.
+func (n NullString) Ptr() *string {
+	if !n.Valid {
+		return nil
+	}
+	v := n.String
+	return &v
 }
 
 // NullTime is a time that may be NULL.

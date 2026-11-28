@@ -11,10 +11,13 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/yakugate/yakugate/internal/blockhist"
 	"github.com/yakugate/yakugate/internal/deployment"
+	"github.com/yakugate/yakugate/internal/lockout"
 	"github.com/yakugate/yakugate/internal/platform/logging"
 	"github.com/yakugate/yakugate/internal/refdata"
 	"github.com/yakugate/yakugate/internal/seclog"
+	"github.com/yakugate/yakugate/internal/wire"
 	"github.com/yakugate/yakugate/lib/smpp/pdu"
 )
 
@@ -101,19 +104,27 @@ func (p *Process) handleBind(s *session, pd *pdu.PDU, log *logging.Logger) {
 		// system stream an operator reads.
 		p.security(seclog.Event{Type: seclog.EventAuthFail, Account: acctName,
 			Identity: "u:" + b.SystemID, IP: s.ip, Reason: reason})
+		// The login block history (12 Nov 2026): what was tried from this
+		// address, and each block this failure starts.
+		blockhist.Failed(s.ip, "smpp:"+b.SystemID)
+		at := blockhist.Context{Address: s.ip, Account: acctName, Door: "smpp"}
 		// Rung-3 alerts (chunk-2 ruling 2.6, 2026-08-03): the third rung means
 		// an attack is in progress, not a typo — seclog logs those at error, so
 		// they survive an account or system set to level "error". These were
 		// ad-hoc [audit] printf lines until 2026-09-05.
 		if countIdentity && p.lock != nil {
-			if _, retry, level := p.lock.Fail("smpp:" + b.SystemID); level >= 3 {
+			locked, retry, level := p.lock.Fail("smpp:" + b.SystemID)
+			blockhist.Trip("smpp:"+b.SystemID, locked, retry, level, lockout.Shares(p.lock), at)
+			if level >= 3 {
 				p.security(seclog.Event{Type: seclog.EventLadderRung, Account: acctName,
 					Identity: "u:" + b.SystemID, IP: s.ip, Reason: "bind-auth ladder",
 					Rung: level, RetryAfter: retry})
 			}
 		}
 		if p.ipLock != nil {
-			if _, retry, level := p.ipLock.Fail("ip:" + s.ip); level >= 3 {
+			locked, retry, level := p.ipLock.Fail("ip:" + s.ip)
+			blockhist.Trip("ip:"+s.ip, locked, retry, level, lockout.Shares(p.ipLock), at)
+			if level >= 3 {
 				p.security(seclog.Event{Type: seclog.EventLadderRung, IP: s.ip,
 					Reason: "source-IP throttle", Rung: level, RetryAfter: retry})
 			}
@@ -122,7 +133,9 @@ func (p *Process) handleBind(s *session, pd *pdu.PDU, log *logging.Logger) {
 		// this IP regardless of the skip-table above — a spraying attacker's
 		// system_id is by definition unknown/not the allowlisted account's own.
 		if p.spray != nil {
-			if _, retry, level := p.spray.Observe(s.ip, "smpp:"+b.SystemID); level >= 3 {
+			tripped, retry, level := p.spray.Observe(s.ip, "smpp:"+b.SystemID)
+			blockhist.Trip(s.ip, tripped, retry, level, lockout.Shares(p.spray), at)
+			if level >= 3 {
 				p.security(seclog.Event{Type: seclog.EventSprayBlocked, IP: s.ip,
 					Identity: "u:" + b.SystemID, Reason: "many distinct system_ids from one IP",
 					Rung: level, RetryAfter: retry})
@@ -182,6 +195,10 @@ func (p *Process) handleBind(s *session, pd *pdu.PDU, log *logging.Logger) {
 	s.mode = mode
 	s.acct = acct
 	s.boundAt = time.Now()
+	// The wire log (12 Nov 2026): every PDU sent is seen, for an account
+	// whose wire_log is on (wirelog.go).
+	s.wireID = wire.NewToken()
+	s.onSent = func(b []byte) { p.wireSent(s, b) }
 	if p.stats != nil {
 		username := acct.Username
 		s.onSubmitResp = func(status uint32) { p.stats.NoteAccountSMPP(username, pdu.StatusName(status)) }
@@ -194,7 +211,7 @@ func (p *Process) handleBind(s *session, pd *pdu.PDU, log *logging.Logger) {
 	// counts TX too), and only now — a bind on the list can be handed a
 	// receipt, so it goes on the list just before it is told it is bound.
 	if !p.binds.addIfRoom(acct.ID, s, acct.SMPPMaxBinds) {
-		s.mode, s.acct, s.sem, s.onSubmitResp = unbound, nil, nil, nil
+		s.mode, s.acct, s.sem, s.onSubmitResp, s.onSent = unbound, nil, nil, nil, nil
 		p.countAuthFail()
 		// Deliberately NOT a security event: the credentials were right, the
 		// client simply has too many connections open. That is a capacity

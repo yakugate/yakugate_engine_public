@@ -1,0 +1,19 @@
+-- How an account pays (Saleem, 19 Nov 2026): the twin of
+-- migrations/config/mssql/0192_account_bundle_use.sql.
+--
+--   sms_service_config.bundle_use
+--     bundle_first  an active bundle that covers the message pays first, then
+--                   the balance / pay as you go (the default: every account
+--                   pays as it did before this column)
+--     bundle_only   bundle units only, taken at acceptance whatever the
+--                   charge point; a message no active bundle covers in full
+--                   is refused (NO_BUNDLE_UNITS); never money for an MT
+--     balance_only  bundles are never used for the account
+--
+-- Read by the engine (provision.CleanBundleUse writes it; refdata and the
+-- billing terms read it) and the Admin API (services/bundleUse.js). A plain
+-- VARCHAR (no ENUM): the rule lives in the code at both doors.
+--
+-- Run again, MySQL says the column is there and the statement is passed.
+-- Additive only: no triggers, no rows written.
+ALTER TABLE sms_service_config ADD COLUMN bundle_use VARCHAR(16) NOT NULL DEFAULT 'bundle_first';

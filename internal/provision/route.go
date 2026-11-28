@@ -523,6 +523,11 @@ func (s Store) DeleteRoute(ctx context.Context, id int64) error {
 	if n == 0 {
 		return refusef("there is no rule #%d", id)
 	}
+	// Its cards per short code (config/0194) go with it; a store without
+	// the table has none.
+	if _, err := s.DB.DeleteRouteSenderCards(ctx, id, nil); err != nil && !s.DB.MissingTable(err) {
+		return fmt.Errorf("rule %d deleted, its cards per short code not: %w", id, err)
+	}
 	return nil
 }
 
@@ -635,6 +640,9 @@ type RouteCardSlot struct {
 func RouteCardSlots(direction string) []RouteCardSlot {
 	slots := []RouteCardSlot{
 		{"sell", "selling_rate_card_id", "sell", "what the customer pays for these messages"},
+		// A Promotional message's (config/0186, customer scope PF-01): none set
+		// here, on the vendor or on the account = sent, not charged.
+		{"promo_sell", "promo_selling_rate_card_id", "sell", "what the customer pays for these messages when they are Promotional"},
 		{"buy", "buying_rate_card_id", "buy", "what the vendor charges us for them"},
 	}
 	if strings.EqualFold(direction, "MT") {
@@ -664,7 +672,7 @@ func (s Store) GetRouteCards(ctx context.Context, routeID int64) (RouteCards, er
 	}
 	out.Direction = row.Direction
 	sell, buy, dsell, dbuy := row.Sell, row.Buy, row.DLRSell, row.DLRBuy
-	for k, v := range map[string]int64{"sell": sell, "buy": buy, "dlr_sell": dsell, "dlr_buy": dbuy} {
+	for k, v := range map[string]int64{"sell": sell, "buy": buy, "dlr_sell": dsell, "dlr_buy": dbuy, "promo_sell": row.PromoSell} {
 		out.Cards[k] = v
 		if v != 0 {
 			if name, err := s.DB.RuleCardName(ctx, v); err == nil {
@@ -885,6 +893,10 @@ func (s Store) assertPlan(ctx context.Context, r Route, ignoreID int64) error {
 				}
 			}
 		}
+	}
+	// Each vendor's buying cards per short code (sender_buy_cards).
+	if err := s.assertPlanSenderBuyCards(ctx, r.Plan); err != nil {
+		return err
 	}
 	// Priority 0 = placed for the operator (PlaceRules): nothing to clash.
 	if r.Priority <= 0 {

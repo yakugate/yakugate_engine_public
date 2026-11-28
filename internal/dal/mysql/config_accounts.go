@@ -61,8 +61,12 @@ var (
 	stAccountSetChargePoint = ConfigStmts.Add("config.accounts.set_charge_point", "UPDATE sms_service_config SET charge_point = ? WHERE id = ?", false)
 	stAccountSetMultipart   = ConfigStmts.Add("config.accounts.set_multipart",
 		`UPDATE sms_service_config SET smpp_config = JSON_SET(COALESCE(smpp_config,'{}'),'$.multipart_mode',?) WHERE id = ?`, false)
-	stAccountSetHTTP          = ConfigStmts.Add("config.accounts.set_http", "UPDATE sms_service_config SET http = ? WHERE id = ?", false)
-	stAccountSetSMPP          = ConfigStmts.Add("config.accounts.set_smpp", "UPDATE sms_service_config SET smpp = ? WHERE id = ?", false)
+	stAccountSetHTTP = ConfigStmts.Add("config.accounts.set_http", "UPDATE sms_service_config SET http = ? WHERE id = ?", false)
+	stAccountSetSMPP = ConfigStmts.Add("config.accounts.set_smpp", "UPDATE sms_service_config SET smpp = ? WHERE id = ?", false)
+	// How the account pays (config/0192).
+	stAccountBundleUse        = ConfigStmts.Add("config.accounts.bundle_use", "SELECT bundle_use FROM sms_service_config WHERE id = ?", false)
+	stAccountSetBundleUse     = ConfigStmts.Add("config.accounts.set_bundle_use", "UPDATE sms_service_config SET bundle_use = ? WHERE id = ?", false)
+	stAccountSetWireLog       = ConfigStmts.Add("config.accounts.set_wire_log", "UPDATE sms_service_config SET wire_log = ? WHERE id = ?", false)
 	stAccountSetSpamCheck     = ConfigStmts.Add("config.accounts.set_spam_check", "UPDATE sms_service_config SET enforce_spam_check = ? WHERE id = ?", false)
 	stAccountSetSpamStrict    = ConfigStmts.Add("config.accounts.set_spam_strict", "UPDATE sms_service_config SET enforce_spam_strict = ? WHERE id = ?", false)
 	stAccountSetDefaultSender = ConfigStmts.Add("config.accounts.set_default_sender", "UPDATE sms_service_config SET default_sender = NULLIF(?, '') WHERE id = ?", false)
@@ -74,6 +78,18 @@ var (
 	stAccountAllowedSenders    = ConfigStmts.Add("config.accounts.allowed_senders", "SELECT allowed_sender_ids FROM sms_service_config WHERE id = ?", false)
 	stAccountApprovedSenders   = ConfigStmts.Add("config.accounts.approved_senders", "SELECT sender FROM sender_ids WHERE account_id = ? AND status = 'approved' ORDER BY id", false)
 	stAccountSetAllowedSenders = ConfigStmts.Add("config.accounts.set_allowed_senders", "UPDATE sms_service_config SET allowed_sender_ids = ? WHERE id = ?", false)
+
+	// ---- a master number per sender (config/0181) ----
+	stSenderMasters   = ConfigStmts.Add("config.accounts.sender_masters", "SELECT sender, master_number, COALESCE(updated_by,'') FROM sender_master_numbers WHERE account_id = ? ORDER BY sender", false)
+	stSenderMasterPut = ConfigStmts.Add("config.accounts.sender_master_put", `INSERT INTO sender_master_numbers (account_id, sender, master_number, updated_by) VALUES (?, ?, ?, ?)
+			ON DUPLICATE KEY UPDATE master_number = VALUES(master_number), updated_by = VALUES(updated_by)`, false)
+	stSenderMastersDelete = ConfigStmts.Add("config.accounts.sender_masters_delete", "DELETE FROM sender_master_numbers WHERE account_id = ? AND sender IN (?)", false)
+
+	// ---- a transaction type per sender (config/0183) ----
+	stSenderTypes   = ConfigStmts.Add("config.accounts.sender_types", "SELECT sender, msg_type, COALESCE(updated_by,'') FROM sender_msg_types WHERE account_id = ? ORDER BY sender", false)
+	stSenderTypePut = ConfigStmts.Add("config.accounts.sender_type_put", `INSERT INTO sender_msg_types (account_id, sender, msg_type, updated_by) VALUES (?, ?, ?, ?)
+			ON DUPLICATE KEY UPDATE msg_type = VALUES(msg_type), updated_by = VALUES(updated_by)`, false)
+	stSenderTypesDelete = ConfigStmts.Add("config.accounts.sender_types_delete", "DELETE FROM sender_msg_types WHERE account_id = ? AND sender IN (?)", false)
 
 	// ---- push channels ----
 	// The column is one of dlr_channel, dlr_bind_attempts, mo_channel,
@@ -301,6 +317,11 @@ func (c configQ) SetAccountSMPP(ctx context.Context, id int64, on int) error {
 	return err
 }
 
+func (c configQ) SetAccountWireLog(ctx context.Context, id int64, on int) error {
+	_, err := c.q.ExecContext(ctx, stAccountSetWireLog.SQL, on, id)
+	return err
+}
+
 func (c configQ) SetAccountSpamCheck(ctx context.Context, id int64, on int) error {
 	_, err := c.q.ExecContext(ctx, stAccountSetSpamCheck.SQL, on, id)
 	return err
@@ -370,6 +391,90 @@ func (c configQ) ApprovedSenderRows(ctx context.Context, id int64) ([]string, er
 func (c configQ) SetAccountAllowedSenders(ctx context.Context, id int64, listJSON string) error {
 	_, err := c.q.ExecContext(ctx, stAccountSetAllowedSenders.SQL, listJSON, id)
 	return err
+}
+
+// ---- a master number per sender (config/0181) ----
+
+func (c configQ) SenderMasterRows(ctx context.Context, accountID int64) ([]dal.SenderMasterRow, error) {
+	rows, err := c.q.QueryContext(ctx, stSenderMasters.SQL, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []dal.SenderMasterRow
+	for rows.Next() {
+		var r dal.SenderMasterRow
+		if err := rows.Scan(&r.Sender, &r.MasterNumber, &r.UpdatedBy); err != nil {
+			return nil, dal.RowsError{Err: err}
+		}
+		out = append(out, r)
+	}
+	return out, accountRowsErr(rows)
+}
+
+func (c configQ) PutSenderMaster(ctx context.Context, accountID int64, sender, master, by string) error {
+	_, err := c.q.ExecContext(ctx, stSenderMasterPut.SQL, accountID, sender, master, nullStr(by))
+	return err
+}
+
+func (c configQ) DeleteSenderMasters(ctx context.Context, accountID int64, senders []string) (int64, error) {
+	if len(senders) == 0 {
+		return 0, nil
+	}
+	_ = stSenderMastersDelete
+	args := make([]any, 0, len(senders)+1)
+	args = append(args, accountID)
+	for _, v := range senders {
+		args = append(args, v)
+	}
+	res, err := c.q.ExecContext(ctx, "DELETE FROM sender_master_numbers WHERE account_id = ? AND sender IN ("+
+		strings.TrimSuffix(strings.Repeat("?,", len(senders)), ",")+")", args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// ---- a transaction type per sender (config/0183) ----
+
+func (c configQ) SenderTypeRows(ctx context.Context, accountID int64) ([]dal.SenderTypeRow, error) {
+	rows, err := c.q.QueryContext(ctx, stSenderTypes.SQL, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []dal.SenderTypeRow
+	for rows.Next() {
+		var r dal.SenderTypeRow
+		if err := rows.Scan(&r.Sender, &r.MsgType, &r.UpdatedBy); err != nil {
+			return nil, dal.RowsError{Err: err}
+		}
+		out = append(out, r)
+	}
+	return out, accountRowsErr(rows)
+}
+
+func (c configQ) PutSenderType(ctx context.Context, accountID int64, sender, msgType, by string) error {
+	_, err := c.q.ExecContext(ctx, stSenderTypePut.SQL, accountID, sender, msgType, nullStr(by))
+	return err
+}
+
+func (c configQ) DeleteSenderTypes(ctx context.Context, accountID int64, senders []string) (int64, error) {
+	if len(senders) == 0 {
+		return 0, nil
+	}
+	_ = stSenderTypesDelete
+	args := make([]any, 0, len(senders)+1)
+	args = append(args, accountID)
+	for _, v := range senders {
+		args = append(args, v)
+	}
+	res, err := c.q.ExecContext(ctx, "DELETE FROM sender_msg_types WHERE account_id = ? AND sender IN ("+
+		strings.TrimSuffix(strings.Repeat("?,", len(senders)), ",")+")", args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 // ---- push channels ----
@@ -620,4 +725,27 @@ func accountRowsErr(rows *sql.Rows) error {
 		return dal.RowsError{Err: err}
 	}
 	return nil
+}
+
+// AccountBundleUse reads how the account pays (config/0192); have=false on a
+// store without the column.
+func (c configQ) AccountBundleUse(ctx context.Context, id int64) (string, bool, error) {
+	var use string
+	err := c.q.QueryRowContext(ctx, stAccountBundleUse.SQL, id).Scan(&use)
+	if isUnknownColumn(err, "bundle_use") {
+		return "", false, nil
+	}
+	if err == sql.ErrNoRows {
+		return "", true, dal.ErrNoRows
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return use, true, nil
+}
+
+// SetAccountBundleUse writes how the account pays (config/0192).
+func (c configQ) SetAccountBundleUse(ctx context.Context, id int64, use string) error {
+	_, err := c.q.ExecContext(ctx, stAccountSetBundleUse.SQL, use, id)
+	return err
 }

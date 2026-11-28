@@ -36,6 +36,7 @@ func init() {
 		Receipts:      openReceipts,
 		HandOffs:      openHandOffs,
 		ConcatBuffer:  openConcatBuffer,
+		PartResends:   openPartResends,
 		VendorQuality: openVendorQuality,
 		// Monitoring's live view (main Redis) and the servers' own figures:
 		// monitoring.go, storereadings.go.
@@ -48,6 +49,12 @@ func init() {
 		// The console's live balances and live view, on one client of its
 		// own on the main Redis (console.go).
 		LiveParts: openLiveParts,
+		// The SMS bundles' live counters, on the live balances' client
+		// (bundles.go).
+		LiveBundles: openLiveBundles,
+		// The postpaid companies' live credit counts, on the live balances'
+		// client (credit.go).
+		LiveCredit: openLiveCredit,
 	})
 }
 

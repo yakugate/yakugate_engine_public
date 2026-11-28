@@ -18,7 +18,10 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
-	"time"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/yakugate/yakugate/internal/model"
 )
 
 // The ways a rule picks a vendor inside a level.
@@ -57,6 +60,69 @@ type Vendor struct {
 	// 0 = the vendor's own default buy card / the rule's sell card.
 	BuyRateCardID  int64 `json:"buy_rate_card_id,omitempty"`
 	SellRateCardID int64 `json:"sell_rate_card_id,omitempty"`
+	// PromoSellRateCardID prices a Promotional message sent to this vendor
+	// for this rule (config/0186, customer scope PF-01); 0 = the rule's
+	// Promotional card.
+	PromoSellRateCardID int64 `json:"promo_sell_rate_card_id,omitempty"`
+	// SenderBuyCards are this vendor's buying cards for THIS rule per short
+	// code of the vendor (Saleem, 19 Nov 2026): a message sent to the vendor
+	// with that sender (after the rule's rewrite) is bought by the card,
+	// before the vendor's own card for the short code
+	// (vendor_sender_rate_cards, config/0194) and every other buy card.
+	// Rules (CheckSenderBuyCards; the Admin API's services/sendPlan.js is
+	// the twin): each sender trimmed, 1 to 32 characters, not "*", once per
+	// vendor; each rate_card_id a whole number >= 1. The doors also check
+	// that the sender is one of the vendor's short_codes and the card a BUY
+	// card for MT, switched on. Empty = none.
+	SenderBuyCards []SenderCard `json:"sender_buy_cards,omitempty"`
+}
+
+// SenderCard is one short code's card: a plan vendor's buying card for one
+// of the vendor's short codes.
+type SenderCard struct {
+	Sender     string `json:"sender"`
+	RateCardID int64  `json:"rate_card_id"`
+}
+
+// SenderBuyCard is the vendor's card for this rule for a sender (0 = none).
+func (v Vendor) SenderBuyCard(sender string) int64 {
+	if sender == "" {
+		return 0
+	}
+	for _, c := range v.SenderBuyCards {
+		if c.Sender == sender {
+			return c.RateCardID
+		}
+	}
+	return 0
+}
+
+// SenderMaxLen is the longest short code a card per short code may name.
+const SenderMaxLen = 32
+
+// CheckSenderBuyCards is the shape rule of one vendor's sender_buy_cards:
+// each sender trimmed (no spaces round it), 1 to 32 characters, not "*",
+// once; each card id >= 1. It answers a refusal in words, or nil.
+func CheckSenderBuyCards(cards []SenderCard) error {
+	seen := map[string]bool{}
+	for _, c := range cards {
+		switch {
+		case strings.TrimSpace(c.Sender) == "":
+			return fmt.Errorf("a card per short code names no short code")
+		case c.Sender != strings.TrimSpace(c.Sender):
+			return fmt.Errorf("short code %q has spaces round it", c.Sender)
+		case c.Sender == "*":
+			return fmt.Errorf(`"*" is not a short code: a card is for one short code`)
+		case utf8.RuneCountInString(c.Sender) > SenderMaxLen:
+			return fmt.Errorf("short code %q is longer than %d characters", c.Sender, SenderMaxLen)
+		case seen[c.Sender]:
+			return fmt.Errorf("short code %q has two cards: one card per short code", c.Sender)
+		case c.RateCardID < 1:
+			return fmt.Errorf("short code %q: name a rate card (a whole number of 1 or more)", c.Sender)
+		}
+		seen[c.Sender] = true
+	}
+	return nil
 }
 
 // Level is Main or one backup.
@@ -294,8 +360,11 @@ func validLevels(where, planMethod string, levels []Level) error {
 			if v.Pct < 0 || v.Pct > 100 {
 				return fmt.Errorf("send plan (%s): vendor %d share %d%% is outside 0..100", name, v.VendorID, v.Pct)
 			}
-			if v.BuyRateCardID < 0 || v.SellRateCardID < 0 {
+			if v.BuyRateCardID < 0 || v.SellRateCardID < 0 || v.PromoSellRateCardID < 0 {
 				return fmt.Errorf("send plan (%s): vendor %d has a bad rate card id", name, v.VendorID)
+			}
+			if err := CheckSenderBuyCards(v.SenderBuyCards); err != nil {
+				return fmt.Errorf("send plan (%s): vendor %d: %v", name, v.VendorID, err)
 			}
 			total += v.Pct
 		}
@@ -357,75 +426,13 @@ func MethodFromRouteType(rt string) string {
 	}
 }
 
-// Retry is a rule's retries (config/0131). A round is Main, then every
-// backup; a round in which no vendor took the message sends it back to the
-// queue to wait, and the next round starts again from Main.
-type Retry struct {
-	Rounds     int    `json:"rounds"`       // retries after the first round
-	FirstSec   int    `json:"first_sec"`    // wait before the second round
-	Backoff    string `json:"backoff"`      // "double" | "same"
-	MaxWaitSec int    `json:"max_wait_sec"` // longest wait when doubling
-}
+// Retry is a rule's retries (config/0131): model.Retry, where its rules live
+// (moved 16 Nov 2026 so the vendor roles can read a rule's retries; a
+// message tried again on the same vendor uses them too).
+type Retry = model.Retry
 
-// DefaultRetry is today's gateway behaviour (YAKU_MAX_ATTEMPTS 5, 30 s
-// doubling up to 30 min).
-var DefaultRetry = Retry{Rounds: 5, FirstSec: 30, Backoff: "double", MaxWaitSec: 1800}
-
-// Validate checks a rule's retries.
-func (r Retry) Validate() error {
-	if r.Rounds < 0 || r.Rounds > 50 {
-		return fmt.Errorf("retries: %d is outside 0..50", r.Rounds)
-	}
-	if r.FirstSec < 1 || r.FirstSec > 86400 {
-		return fmt.Errorf("retries: first wait %d s is outside 1 s..1 day", r.FirstSec)
-	}
-	if r.Backoff != "double" && r.Backoff != "same" {
-		return fmt.Errorf("retries: backoff %q must be double or same", r.Backoff)
-	}
-	if r.MaxWaitSec < r.FirstSec || r.MaxWaitSec > 86400 {
-		return fmt.Errorf("retries: longest wait %d s must be between the first wait and 1 day", r.MaxWaitSec)
-	}
-	return nil
-}
-
-// Wait is how long a message waits before round n+1, after n failed rounds
-// (n >= 1).
-func (r Retry) Wait(n int) time.Duration {
-	if n < 1 {
-		n = 1
-	}
-	s := r.FirstSec
-	if r.Backoff == "double" {
-		for i := 1; i < n && s < r.MaxWaitSec; i++ {
-			s *= 2
-		}
-		if s > r.MaxWaitSec {
-			s = r.MaxWaitSec
-		}
-	}
-	return time.Duration(s) * time.Second
-}
-
-// WithDefaults fills unset fields from DefaultRetry (a rule stores NULL for
-// "the gateway's default").
-func (r Retry) WithDefaults(set bool) Retry {
-	if !set {
-		return DefaultRetry
-	}
-	if r.FirstSec == 0 {
-		r.FirstSec = DefaultRetry.FirstSec
-	}
-	if r.Backoff == "" {
-		r.Backoff = DefaultRetry.Backoff
-	}
-	if r.MaxWaitSec == 0 {
-		r.MaxWaitSec = DefaultRetry.MaxWaitSec
-		if r.MaxWaitSec < r.FirstSec {
-			r.MaxWaitSec = r.FirstSec
-		}
-	}
-	return r
-}
+// DefaultRetry is the gateway's retries for a rule that sets none.
+var DefaultRetry = model.DefaultRetry
 
 // ShareWarning is what the screens say when a level shares by % and the
 // rule's way orders by a score (Saleem 2026-09-30); "" for Direct. Pass the

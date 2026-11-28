@@ -18,8 +18,10 @@ package runtimequeue
 
 import (
 	"context"
+	"strings"
 	"time"
 
+	"github.com/yakugate/yakugate/internal/dal"
 	"github.com/yakugate/yakugate/internal/dal/mysql"
 	"github.com/yakugate/yakugate/internal/dal/redis"
 	"github.com/yakugate/yakugate/internal/platform/config"
@@ -106,8 +108,9 @@ func HandOver(cfg config.Config, logf func(string, ...any)) {
 				defer my.Close()
 			}
 		}
+		skip := pullSkip(ctx, cfg, logf)
 		for try := 1; try <= repopTries; try++ {
-			if err = handOverOnce(ctx, cfg, qrs, main, my, logf); err == nil {
+			if err = handOverOnce(ctx, cfg, qrs, main, my, skip, logf); err == nil {
 				return
 			}
 			if ctx.Err() != nil {
@@ -122,10 +125,36 @@ func HandOver(cfg config.Config, logf func(string, ...any)) {
 	}()
 }
 
+// pullSkip is the vendors whose queues the hand-over leaves where they are:
+// the pull vendors whose pull_store names the store that is not the
+// install's (23 Nov 2026) — their messages are kept there on purpose. Read
+// at each hand-over; when it cannot be read nothing is skipped (as before
+// pull vendors), and that is said.
+func pullSkip(ctx context.Context, cfg config.Config, logf func(string, ...any)) func(vendor string) bool {
+	if !dal.VendorStoresOn(cfg) {
+		return nil
+	}
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	set, err := dal.PullVendorsElsewhere(rctx, cfg)
+	if err != nil {
+		logf("queue hand-over: the pull vendors' stores could not be read (%v) — every queue is handed over", err)
+		return nil
+	}
+	if len(set) == 0 {
+		return nil
+	}
+	return func(vendor string) bool { return set[strings.ToLower(strings.TrimSpace(vendor))] }
+}
+
 // handOverOnce does one pass: qrs is the queue Redis (or the main one when the
 // queues have none of their own), main the main Redis when it is a different
-// one, my the MySQL queue database when there is one.
-func handOverOnce(ctx context.Context, cfg config.Config, qrs, main *redis.Store, my *mysql.Store, logf func(string, ...any)) error {
+// one, my the MySQL queue database when there is one. skip names the pull
+// vendors whose queues stay in the store that is not the install's (nil =
+// none): only the moves between the queue Redis and the SQL database leave
+// them; what waits in the main Redis still moves (into the install's store,
+// where the pull vendor's takes find it).
+func handOverOnce(ctx context.Context, cfg config.Config, qrs, main *redis.Store, my *mysql.Store, skip func(vendor string) bool, logf func(string, ...any)) error {
 	// The outgoing queues of before 27 Oct 2026 (issue 22): rows with no pick
 	// time get one, and what waits under the old Redis keys moves into
 	// today's queues.
@@ -149,7 +178,7 @@ func handOverOnce(ctx context.Context, cfg config.Config, qrs, main *redis.Store
 	}
 	if cfg.QueuesInRedis() {
 		if my != nil {
-			c, err := my.HandOverTo(ctx, qrs)
+			c, err := my.HandOverToSkipping(ctx, qrs, skip)
 			if err != nil {
 				return err
 			}
@@ -159,7 +188,7 @@ func handOverOnce(ctx context.Context, cfg config.Config, qrs, main *redis.Store
 			}
 		}
 		if main != nil {
-			return drain(ctx, main, qrs, "the main Redis ("+cfg.RedisWhere()+")", "the queues' own Redis ("+cfg.ForQueueRedis().RedisWhere()+")", logf)
+			return drain(ctx, main, qrs, nil, "the main Redis ("+cfg.RedisWhere()+")", "the queues' own Redis ("+cfg.ForQueueRedis().RedisWhere()+")", logf)
 		}
 		return nil
 	}
@@ -168,25 +197,26 @@ func handOverOnce(ctx context.Context, cfg config.Config, qrs, main *redis.Store
 		return nil
 	}
 	if cfg.QueueRedisSet() {
-		if err := drain(ctx, qrs, my, "the queues' own Redis ("+cfg.ForQueueRedis().RedisWhere()+")", "MySQL", logf); err != nil {
+		if err := drain(ctx, qrs, my, skip, "the queues' own Redis ("+cfg.ForQueueRedis().RedisWhere()+")", "MySQL", logf); err != nil {
 			return err
 		}
 		if main != nil {
-			return drain(ctx, main, my, "the main Redis ("+cfg.RedisWhere()+")", "MySQL", logf)
+			return drain(ctx, main, my, nil, "the main Redis ("+cfg.RedisWhere()+")", "MySQL", logf)
 		}
 		return nil
 	}
-	return drain(ctx, qrs, my, "Redis ("+cfg.RedisWhere()+")", "MySQL", logf)
+	return drain(ctx, qrs, my, skip, "Redis ("+cfg.RedisWhere()+")", "MySQL", logf)
 }
 
-// drain moves everything queued in from into to, when from holds anything.
-func drain(ctx context.Context, from *redis.Store, to redis.QueueSink, fromName, toName string, logf func(string, ...any)) error {
-	pending, err := from.Pending(ctx)
+// drain moves everything queued in from into to, when from holds anything,
+// but the outgoing queues of the vendors skip names (nil = none).
+func drain(ctx context.Context, from *redis.Store, to redis.QueueSink, skip func(vendor string) bool, fromName, toName string, logf func(string, ...any)) error {
+	pending, err := from.PendingSkipping(ctx, skip)
 	if err != nil || !pending {
 		return err
 	}
 	logf("queue hand-over: %s still holds queued items — moving them to %s", fromName, toName)
-	c, err := from.HandOverTo(ctx, to)
+	c, err := from.HandOverToSkipping(ctx, to, skip)
 	if err != nil {
 		return err
 	}

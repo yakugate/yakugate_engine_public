@@ -14,7 +14,6 @@ import (
 	"net"
 	"runtime"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -29,34 +28,6 @@ type Store struct {
 	// owner is the deployment whose queues this process serves
 	// (deployment.Owner, D-121); "" = the shared queues only, as before.
 	owner string
-
-	// The most times a message may be sent (attemptcap): a take hands a
-	// message that has had its tries to its vendor role, which writes it off
-	// (MaxAttempts).
-	capMu     sync.RWMutex
-	capGlobal int            // 0 = no cap, as before
-	capVendor map[string]int // by vendor cid; wins over capGlobal
-}
-
-// SetAttemptCap sets the most times a message may be sent: global for every
-// queue, perVendor (by vendor cid) where a vendor has its own. 0 = no cap.
-// [attemptcap.Setter]
-func (s *Store) SetAttemptCap(global int, perVendor map[string]int) {
-	s.capMu.Lock()
-	s.capGlobal, s.capVendor = global, perVendor
-	s.capMu.Unlock()
-}
-
-// MaxAttempts is the most times a vendor's message may be sent (0 = no cap).
-func (s *Store) MaxAttempts(vendor string) int { return s.attemptCap(vendor) }
-
-func (s *Store) attemptCap(vendor string) int {
-	s.capMu.RLock()
-	defer s.capMu.RUnlock()
-	if n, ok := s.capVendor[vendor]; ok && n > 0 {
-		return n
-	}
-	return s.capGlobal
 }
 
 // SetQueueOwner points the store at another deployment's queues — tests only;

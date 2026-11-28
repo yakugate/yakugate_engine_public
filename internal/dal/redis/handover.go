@@ -52,9 +52,16 @@ const handOverPage = 500
 // has it. An error stops the hand-over where it is; what was not moved stays
 // in Redis for the next start.
 func (s *Store) HandOverTo(ctx context.Context, sink QueueSink) (HandOverCounts, error) {
+	return s.HandOverToSkipping(ctx, sink, nil)
+}
+
+// HandOverToSkipping is HandOverTo leaving alone the outgoing queues of the
+// vendors skip names (nil = none): the pull vendors whose messages are kept
+// in this store on purpose (pull_store, 23 Nov 2026).
+func (s *Store) HandOverToSkipping(ctx context.Context, sink QueueSink, skip func(vendor string) bool) (HandOverCounts, error) {
 	var c HandOverCounts
 	var err error
-	if c.MT, err = s.handOverMT(ctx, sink); err != nil {
+	if c.MT, err = s.handOverMT(ctx, sink, skip); err != nil {
 		return c, err
 	}
 	if c.Receipts, err = s.handOverAccounts(ctx, "cdlr:accts", nil, func(member string, b []byte) error {
@@ -88,7 +95,7 @@ func (s *Store) HandOverTo(ctx context.Context, sink QueueSink) (HandOverCounts,
 // handOverMT empties the outgoing queues into sink: what is left under the
 // keys used before 27 Oct 2026 (oldMT), then every scope's queues of today.
 // Each message is handed to sink before it is removed here.
-func (s *Store) handOverMT(ctx context.Context, sink QueueSink) (int, error) {
+func (s *Store) handOverMT(ctx context.Context, sink QueueSink, skip func(vendor string) bool) (int, error) {
 	moved, err := s.oldMT(ctx, sink)
 	if err != nil {
 		return moved, err
@@ -96,6 +103,9 @@ func (s *Store) handOverMT(ctx context.Context, sink QueueSink) (int, error) {
 	var lists []string
 	iter := s.c.Scan(ctx, 0, "queues:*:mt:*:list", 1000).Iterator()
 	for iter.Next(ctx) {
+		if skip != nil && skip(listVendor(iter.Val())) {
+			continue
+		}
 		lists = append(lists, iter.Val())
 	}
 	if err := iter.Err(); err != nil {
@@ -113,9 +123,15 @@ func (s *Store) handOverMT(ctx context.Context, sink QueueSink) (int, error) {
 
 // handOverVendor empties one vendor's queues in one scope (its list key) into
 // sink: ready items as they are, delayed ones with their pick time.
+// listVendor is the vendor of a vendor's list key (queues:<dep>:mt:<cid>:list).
+func listVendor(list string) string {
+	base := strings.TrimSuffix(list, ":list")
+	return base[strings.LastIndexByte(base, ':')+1:]
+}
+
 func (s *Store) handOverVendor(ctx context.Context, list string, sink QueueSink) (int, error) {
 	base := strings.TrimSuffix(list, ":list")
-	vendor := base[strings.LastIndexByte(base, ':')+1:]
+	vendor := listVendor(list)
 	subs, err := s.c.SMembers(ctx, list).Result()
 	if err != nil {
 		return 0, err
@@ -153,6 +169,7 @@ func (s *Store) handOverVendor(ctx context.Context, list string, sink QueueSink)
 				}
 			}
 		}
+		s.c.Del(ctx, base+":"+sub+":retrying") // its retries went with it
 	}
 	s.c.Del(ctx, list)
 	return moved, nil
@@ -327,13 +344,20 @@ func (s *Store) HandInQueued(ctx context.Context, m model.Message) (bool, error)
 // Pending reports whether Redis holds any queued item at all — the check
 // before a hand-over. A SCAN page can come back empty while the cursor goes
 // on, so each pattern is followed to its first match or to the end.
-func (s *Store) Pending(ctx context.Context) (bool, error) {
+func (s *Store) Pending(ctx context.Context) (bool, error) { return s.PendingSkipping(ctx, nil) }
+
+// PendingSkipping is Pending not counting the outgoing queues of the
+// vendors skip names (nil = none; HandOverToSkipping's).
+func (s *Store) PendingSkipping(ctx context.Context, skip func(vendor string) bool) (bool, error) {
 	if n, err := s.c.SCard(ctx, oldVendorsKey).Result(); err != nil || n > 0 {
 		return n > 0, err
 	}
 	for _, p := range []string{"queues:*:mt:*:list", "cdlr:accts*", "mo:accts*", "cparts:*"} {
 		iter := s.c.Scan(ctx, 0, p, 1000).Iterator()
-		if iter.Next(ctx) {
+		for iter.Next(ctx) {
+			if p == "queues:*:mt:*:list" && skip != nil && skip(listVendor(iter.Val())) {
+				continue // a list of a vendor kept here: look on
+			}
 			return true, nil
 		}
 		if err := iter.Err(); err != nil {

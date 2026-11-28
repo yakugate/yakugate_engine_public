@@ -26,6 +26,43 @@ func (l *MySQL) Lookup(msisdn string) (hlr.Entry, bool) {
 	return hlrEntry(r), true
 }
 
+// LookupMany resolves many MSISDNs, one query a shard (hlr.ManyStore; a bulk
+// prepare's batch, 20 Nov 2026): every number answered, found or not, as
+// Lookup answers it. A shard whose read fails is left out (its numbers are
+// looked up one by one).
+func (l *MySQL) LookupMany(ctx context.Context, msisdns []string) (map[string]hlr.Answer, error) {
+	out := make(map[string]hlr.Answer, len(msisdns))
+	if l.hlr == nil {
+		for _, n := range msisdns {
+			out[n] = hlr.Answer{}
+		}
+		return out, nil
+	}
+	by := map[string][]string{}
+	var order []string
+	for _, n := range msisdns {
+		sh := hlr.Shard(n)
+		if _, had := by[sh]; !had {
+			order = append(order, sh)
+		}
+		by[sh] = append(by[sh], n)
+	}
+	for _, sh := range order {
+		rows, err := l.hlr.LookupMany(ctx, sh, by[sh])
+		if err != nil {
+			continue
+		}
+		for _, n := range by[sh] {
+			if r, ok := rows[n]; ok {
+				out[n] = hlr.Answer{Entry: hlrEntry(r), Found: true}
+			} else {
+				out[n] = hlr.Answer{}
+			}
+		}
+	}
+	return out, nil
+}
+
 // hlrEntry is a row of the HLR store as the hlr package holds it.
 func hlrEntry(r dal.HLRRow) hlr.Entry {
 	return hlr.Entry{MSISDN: r.MSISDN, MCC: r.MCC, MNC: r.MNC, OperatorName: r.OperatorName, CCC: r.CCC,

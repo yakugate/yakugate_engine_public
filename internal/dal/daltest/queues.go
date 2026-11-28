@@ -131,6 +131,48 @@ func RunQueues(t *testing.T, q dal.Queues, o QueueOpts) {
 		}
 	})
 
+	// A move between two stores (pull vendors, 23 Nov 2026): the message
+	// PeekMovable gave is taken off its queue once, and is then gone.
+	t.Run("a waiting message dropped is gone, once", func(t *testing.T) {
+		d, ok := q.(dal.QueueDropper)
+		if !ok {
+			t.Skip("this store does not drop a queued message")
+		}
+		v := vendor()
+		m, keep := msg(stamp, 901, v, acct), msg(stamp, 902, v, acct)
+		for _, x := range []model.Message{m, keep} {
+			if err := q.Enqueue(ctx, x); err != nil {
+				t.Fatalf("enqueue: %v", err)
+			}
+		}
+		seen, _, err := q.PeekMovable(ctx, v, 0, 10)
+		if err != nil {
+			t.Fatalf("peek: %v", err)
+		}
+		var peeked model.Message
+		for _, x := range seen {
+			if x.ID == m.ID {
+				peeked = x
+			}
+		}
+		if peeked.ID == "" {
+			t.Fatalf("peek did not show %s: %v", m.ID, seen)
+		}
+		if gone, err := d.DropQueued(ctx, v, peeked); err != nil || !gone {
+			t.Fatalf("drop: %v, %v", gone, err)
+		}
+		if gone, err := d.DropQueued(ctx, v, peeked); err != nil || gone {
+			t.Fatalf("a message dropped twice: %v, %v", gone, err)
+		}
+		if c, err := q.QueuedForVendor(ctx, v); err != nil || c != 1 {
+			t.Fatalf("QueuedForVendor = %d, %v; want 1 (the other one)", c, err)
+		}
+		got, err := q.Claim(ctx, v, 10)
+		if err != nil || len(got) != 1 || got[0].ID != keep.ID {
+			t.Fatalf("after the drop only %s waits: %v, %v", keep.ID, got, err)
+		}
+	})
+
 	t.Run("takers side by side never share a message", func(t *testing.T) {
 		v := vendor()
 		const total = 300

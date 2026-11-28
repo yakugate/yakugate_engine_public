@@ -1,0 +1,25 @@
+-- ============================================================================
+-- 0083_mo_status_key.sql — the incoming log's status filter no longer times
+-- out (Saleem, 11 Nov 2026: "in mo status wise filter is timing out")
+--
+-- An incoming message's status is its final try to give it to its client: the
+-- day's mo_sub_ row whose final_of is the message (accepted = delivered,
+-- expired = expired, refused / no_answer / failed = failed; none yet =
+-- received). The filter worked that out for EVERY message of the day, one by
+-- one, before it could tell which ones matched — a full read of the day plus
+-- a lookup per message, past the Admin API's 30 s on a day of millions.
+--
+--   idx_result_final  mo_sub_ (result, final_of): one outcome's final tries,
+--                     in message order — the count reads only those, the
+--                     page the newest 50
+--
+-- On the template only, as hot/0081 and hot/0082: day tables made from now on
+-- have it; days made before keep their keys (a status search there reads the
+-- day, as before). By hand, one day at a time, in a quiet hour (writes go on
+-- while it runs; SET SESSION lock_wait_timeout = 10 first):
+--
+--   ALTER TABLE mo_sub_<company>_<YYYYMMDD> ADD KEY idx_result_final (result, final_of), ALGORITHM=INPLACE, LOCK=NONE;
+--
+-- "Already there" skips the statement, so a second run changes nothing.
+-- ============================================================================
+ALTER TABLE tpl_day_mo_sub ADD KEY idx_result_final (result, final_of);

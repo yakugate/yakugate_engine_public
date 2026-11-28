@@ -57,7 +57,8 @@ const (
 // doors' default paths, the http-server's own (sms, messages, admin, status,
 // metrics) and the health checks every role answers.
 func ReservedPathParts() []string {
-	return []string{"dlr", "mo", "sms", "messages", "admin", "status", "metrics", "healthz", "readyz"}
+	// "pull": a pull vendor's default fetch path /pull/<cid> (23 Nov 2026).
+	return []string{"dlr", "mo", "pull", "sms", "messages", "admin", "status", "metrics", "healthz", "readyz"}
 }
 
 // Why a custom path is refused, for the shared cases.

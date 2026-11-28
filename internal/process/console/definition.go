@@ -119,12 +119,14 @@ func New(cfg config.Config) worker.Worker {
 // Name is the role name. [SCOPE P14-00]
 func (p *Process) Name() string { return "console" }
 
-// connect opens the config and queue stores. Only MySQL: the console writes
-// configuration, and config on MSSQL or Mongo is Phase 2 (GW-40/GW-41), so
-// saying that plainly beats a driver error further down.
+// connect opens the config and queue stores through the DAL of the install's
+// SQL database, MySQL or SQL Server (DAL plan, 1.1.0-beta; the MySQL-only
+// guard stayed until 13 Nov 2026 and refused every SQL Server install).
+// Config on Mongo is still Phase 2, so saying that plainly beats a driver
+// error further down.
 func (p *Process) connect() error {
-	if p.cfg.ConfigBackend != config.BackendMySQL {
-		return fmt.Errorf("the console configures a MySQL config store; this gateway is set to %q (MSSQL and Mongo are Phase 2)", p.cfg.ConfigBackend)
+	if !sqlConfig(p.cfg) {
+		return fmt.Errorf("the console configures the settings database (MySQL or SQL Server); this gateway's is set to %q (Mongo is Phase 2)", p.cfg.ConfigBackend)
 	}
 	// Say the real cause before the driver says a confusing one. With no
 	// settings file the DSN is empty, and MySQL then reports "Access denied
@@ -144,7 +146,7 @@ func (p *Process) connect() error {
 	// because a vendor's queue table lives there. A console that can still
 	// manage accounts with the queue store down is more useful than one that
 	// refuses to start.
-	if p.cfg.QueueStoreMySQL() {
+	if p.cfg.QueueStoreSQL() != "" {
 		if q, err := dal.OpenVendorQueueTables(p.cfg); err == nil {
 			if c, ok := q.(io.Closer); ok {
 				p.opened = append(p.opened, c)
@@ -168,6 +170,12 @@ func (p *Process) connect() error {
 		}
 	}
 	return nil
+}
+
+// sqlConfig reports whether the settings store is a SQL database the console
+// writes through the DAL: MySQL or SQL Server.
+func sqlConfig(cfg config.Config) bool {
+	return cfg.ConfigBackend == config.BackendMySQL || cfg.ConfigBackend == config.BackendMSSQL
 }
 
 // numberRanges is where the number-range index loads from (hlr.Ranges,

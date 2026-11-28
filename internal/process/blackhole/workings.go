@@ -3,7 +3,6 @@ package blackhole
 import (
 	"context"
 	"encoding/json"
-	"github.com/yakugate/yakugate/internal/attemptcap"
 	"github.com/yakugate/yakugate/internal/billing"
 	"github.com/yakugate/yakugate/internal/deployment"
 	dlrsvc "github.com/yakugate/yakugate/internal/dlr"
@@ -15,6 +14,7 @@ import (
 	"github.com/yakugate/yakugate/internal/dal"
 	"github.com/yakugate/yakugate/internal/model"
 	"github.com/yakugate/yakugate/internal/monitor"
+	"github.com/yakugate/yakugate/internal/ratelimit"
 	"github.com/yakugate/yakugate/internal/recordq"
 )
 
@@ -60,7 +60,13 @@ func (p *Process) Step(ctx context.Context) error {
 				break // this second's rate is spent; the next tick asks again
 			}
 			msgs, err := p.take(ctx, v.cid, want)
-			p.giveBack(v, want-len(msgs)) // what the queue did not have
+			// Settled in packets (Saleem, 11 Nov 2026): what the queue did
+			// not have goes back, a long message's other parts are owed.
+			packets := 0
+			for _, m := range msgs {
+				packets += ratelimit.Packets(m.Segments, m.ConcatTotal)
+			}
+			p.settle(v, want, packets)
 			msgs = stampSender(msgs)
 			if err != nil || len(msgs) == 0 {
 				break
@@ -142,7 +148,7 @@ func (p *Process) Step(ctx context.Context) error {
 			// batch is durable — a batch that failed to write above was never
 			// "sent" and is retried. Every message was accepted by the pretend
 			// network; only the delivered/failed share produced a receipt.
-			monitor.Flow.NoteOut(int64(len(recs)))
+			monitor.Flow.NoteOut(int64(packets)) // packets, not messages (11 Nov 2026)
 			var rcpts int64
 			for _, r := range recs {
 				if r.Msg.Status == model.StatusDelivered || r.Msg.Status == model.StatusFailed {
@@ -175,7 +181,7 @@ func (p *Process) Step(ctx context.Context) error {
 					// vendor's own sides).
 					toClient := model.WantsTerminalReceipt(r.Msg.NoReceipt, r.Msg.FailureReceiptOnly, r.Msg.Status)
 					p.bill.Final(ctx, billing.Final{MsgID: r.Msg.ID, Company: r.Msg.CompanyID, Account: r.Msg.AccountID, Vendor: v.id,
-						Note: notes[r.Msg.ID], Status: string(r.Msg.Status), ToClient: toClient, FromVendor: true, VendorTook: true})
+						Sender: r.Msg.Sender, MsgType: model.MsgTypeOf(r.Msg.MsgType), Note: notes[r.Msg.ID], Status: string(r.Msg.Status), ToClient: toClient, FromVendor: true, VendorTook: true})
 					// registered_delivery bits 0-1: WantsTerminalReceipt reads the
 					// SAME two flags WriteTerminalBatch just stamped onto
 					// record_index above, so the push and the billing/audit
@@ -208,19 +214,34 @@ func rateKey(cid string) string {
 }
 
 // budget says how many messages v may take right now, at most max: what is
-// left of this second's rate on this deployment. A vendor with no rate here
-// takes max, as every blackhole did before a rate was read.
+// left of this second's rate on this deployment, after what earlier takes
+// owe (settle). A vendor with no rate here takes max, as every blackhole did
+// before a rate was read.
 func (p *Process) budget(v simVendor, max int) int {
 	if v.tps <= 0 || p.rate == nil {
 		return max
 	}
-	return p.rate.Grant(rateKey(v.cid), v.tps, max)
+	key := rateKey(v.cid)
+	n := p.owed.Pay(key, p.rate.Grant(key, v.tps, max+p.owed.Of(key)))
+	if n > max {
+		p.rate.Return(key, n-max)
+		n = max
+	}
+	return n
 }
 
-// giveBack returns n messages of budget the queue did not have, so a short
-// claim does not use up the second for the messages that arrive in it.
-func (p *Process) giveBack(v simVendor, n int) {
-	if n > 0 && v.tps > 0 && p.rate != nil {
+// settle squares a take with its budget in packets: granted units the
+// queue did not fill go back, so a short claim does not use up the second
+// for the messages that arrive in it; packets past them are owed.
+func (p *Process) settle(v simVendor, granted, packets int) {
+	if v.tps <= 0 || p.rate == nil {
+		return
+	}
+	if packets > granted {
+		p.owed.Add(rateKey(v.cid), packets-granted)
+		return
+	}
+	if n := granted - packets; n > 0 {
 		p.rate.Return(rateKey(v.cid), n)
 	}
 }
@@ -248,9 +269,12 @@ func (p *Process) pushReceipts(ctx context.Context, pushes []dlrsvc.Push) {
 
 // loadVendors refreshes the list of blackhole vendors and their outcome split.
 func (p *Process) loadVendors(ctx context.Context) {
-	// The most times a message may be sent (attemptcap), read with the
-	// vendors: a take refuses one that has had its tries (issue 22).
-	attemptcap.Apply(ctx, p.engine().VendorSends, p.queue, p.log.Printf)
+	// Every routing rule's retries, read with the vendors, so a changed rule
+	// applies at the next reload (they replaced the vendors' max_attempts,
+	// 16 Nov 2026). A read that fails keeps the last ones.
+	if err := p.retries.Load(ctx, p.engine().VendorSends, p.log.Printf); err != nil {
+		p.log.Printf("routing rules' retries not read: %v — the ones read last apply", err)
+	}
 	// Only the vendors placed on THIS deployment (config/0122), like every
 	// vendor role: a blackhole is placed and chosen like any other vendor
 	// (Saleem 2026-10-02). A vendor placed nowhere is still claimed

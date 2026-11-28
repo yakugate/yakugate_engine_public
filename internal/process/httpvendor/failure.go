@@ -33,6 +33,7 @@ func vendorFailure(err error) (code, text string) {
 	text = maskURLs(err.Error())
 	var rj *httpadapter.Rejection
 	var na *httpadapter.NotAccepted
+	var tr *httpadapter.Transient
 	var ae *httpadapter.AuthError
 	var ne net.Error
 	switch {
@@ -42,6 +43,8 @@ func vendorFailure(err error) (code, text string) {
 		return "NO_SESSION", text
 	case errors.As(err, &na):
 		return fmt.Sprintf("HTTP_%d", na.Code), text
+	case errors.As(err, &tr):
+		return fmt.Sprintf("HTTP_%d", tr.Code), text
 	}
 	if m := answerStatus.FindStringSubmatch(text); m != nil {
 		return "HTTP_" + m[1], text

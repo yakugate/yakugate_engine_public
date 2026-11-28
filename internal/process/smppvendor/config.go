@@ -8,16 +8,14 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
-	"os"
-	"strconv"
 	"strings"
 	"time"
 
-	"github.com/yakugate/yakugate/internal/attemptcap"
 	"github.com/yakugate/yakugate/internal/dal"
 	"github.com/yakugate/yakugate/internal/deployment"
 	dlrsvc "github.com/yakugate/yakugate/internal/dlr"
 	"github.com/yakugate/yakugate/internal/queues"
+	"github.com/yakugate/yakugate/internal/throttlectl"
 	"github.com/yakugate/yakugate/lib/encoding"
 	"github.com/yakugate/yakugate/lib/smpp/pdu"
 )
@@ -30,11 +28,29 @@ type vendorConn struct {
 	// hand this vendor. 0 = no limit, which is every vendor's current value
 	// and the behaviour before this column was read at all.
 	//
-	// PER PROCESS, by ruling (PO 2026-09-09), not a shared bucket: N running
-	// smpp-vendor processes therefore send N times this rate. That is a real
-	// consequence, so a vendor with a limit says so at start-up rather than
-	// leaving anyone to discover it from the carrier.
+	// One bucket per deployment (dep:<id>|vendor:<cid>, rateKey): shared by
+	// every smpp-vendor process of the deployment when main Redis or the SQL
+	// limit_buckets table is there, else each process's own (start-up says
+	// which). tpsPer says whether it is for the deployment or for each of its
+	// sessions.
 	submitTPS int
+	// tpsPer is what submitTPS is for (protocol_config.tps_per, 14 Nov
+	// 2026): "deployment" (default) = the whole deployment, shared equally
+	// by its live sessions; "session" = each live session, so the
+	// deployment sends submitTPS × its sessions that are up (rateNow).
+	tpsPer string
+	// waitAnswers is protocol_config.wait_answers: "yes", "no", or "" = the
+	// gateway's YAKU_SMPP_WAIT_ANSWERS (answersOut).
+	waitAnswers string
+	// sendEvenly is protocol_config.send_evenly (even.go): each session
+	// sends its packets evenly, MT and the counted DLR/MO together within
+	// its limit in any second.
+	sendEvenly bool
+	// tpsCounts is what submitTPS counts (protocol_config.tps_counts, 12
+	// Nov 2026): "mt" (default) our submits only; "mt_dlr", "mt_mo", "all" =
+	// the receipts and/or MO the vendor sends us use the same rate, so we
+	// send that much less (a carrier that meters every PDU on the account).
+	tpsCounts string
 	id        int64
 	cid       string
 	// statusMap is this vendor's own words for the eight delivery states
@@ -51,6 +67,9 @@ type vendorConn struct {
 	// firstReceiptCloses: the vendor sends one final receipt per long
 	// message, so the first part's final closes it (4 Nov 2026).
 	firstReceiptCloses bool
+	// rebindAt is protocol_config.rebind_at: a restart asked for by hand.
+	// Part of the bind fingerprint, so a new value re-binds the vendor.
+	rebindAt string
 
 	hosts    []string // one or more "host:port" endpoints; sessions round-robin across them
 	sessions int      // concurrent binds to open (>=1)
@@ -71,9 +90,15 @@ type vendorConn struct {
 	// bound session (or with the error breaker open) before routing counts
 	// this vendor as down, and while down, how often to try binding again.
 	downAfter, recheckAfter time.Duration
-	maxReconnect            int // 0 = unlimited (unchanged default behavior)
-	throttlePause           time.Duration
+	maxReconnect            int           // 0 = unlimited (unchanged default behavior)
+	throttlePause           time.Duration // 0 = no pause (25 Nov 2026: "0 means 0"); always 0 in reduce mode
 	batchSize               int
+	// throttle is what a throttle does (protocol_config.throttle_mode and
+	// its numbers, the throttle_pause_sec column; internal/throttlectl), and
+	// ctl the vendor's controller in this process, shared by its sessions:
+	// in reduce mode it lowers the TPS rateNow gives.
+	throttle throttlectl.Settings
+	ctl      *throttlectl.Controller
 
 	multipartMode string // "udh" (default) | "tlv"
 	gsm7Packing   string // "unpacked" (default: 8-bit, one septet an octet; "gsm" is read as this) | "packed" (7-bit): MT sent and MO read so
@@ -141,7 +166,23 @@ type protocolCfgJSON struct {
 	// QueueSplit is how the rate is shared between the vendor's queues:
 	// "fair" (default) or "priority" (issue 22). fair_share_by (per account)
 	// is no longer read: the take splits by short code.
-	QueueSplit     string `json:"queue_split"`
+	QueueSplit string `json:"queue_split"`
+	// TPSCounts is what the vendor's rate counts: mt | mt_dlr | mt_mo | all.
+	TPSCounts string `json:"tps_counts"`
+	// TPSPer is what the rate is for: deployment | session.
+	TPSPer string `json:"tps_per"`
+	// WaitAnswers is whether a session's next batch waits for every answer
+	// of the last: yes | no | none = the gateway's YAKU_SMPP_WAIT_ANSWERS
+	// (Saleem, 28 Nov 2026).
+	WaitAnswers string `json:"wait_answers"`
+	// SendEvenly is whether its sessions send evenly, counted in packets
+	// (even.go): yes | anything else no (Saleem, 28 Nov 2026).
+	SendEvenly string `json:"send_evenly"`
+	// RebindAt is when someone last asked for this vendor's binds to be
+	// restarted (Monitoring's Restart, the console's "Restart its binds";
+	// Saleem, 28 Nov 2026). Any change to it restarts every session of the
+	// vendor on every gateway at its next reload: it is in bindFingerprint.
+	RebindAt       string `json:"rebind_at"`
 	CircuitBreaker *struct {
 		ThresholdPct int `json:"threshold_pct"`
 		WindowSec    int `json:"window_sec"`
@@ -172,9 +213,12 @@ type protocolCfgJSON struct {
 // could not be resolved this time keeps the settings it was last loaded with,
 // if it had any, so its running sessions are not stopped for it.
 func (p *Process) loadVendors(ctx context.Context) (vendors []vendorConn, ok bool) {
-	// The most times a message may be sent, for the claim (attemptcap): read
-	// with the vendors, so a changed max_attempts applies at the next reload.
-	attemptcap.Apply(ctx, p.engine().VendorSends, p.queue, p.log.Printf)
+	// Every routing rule's retries, read with the vendors, so a changed rule
+	// applies at the next reload (they replaced the vendors' max_attempts,
+	// 16 Nov 2026). A read that fails keeps the last ones.
+	if err := p.retries.Load(ctx, p.engine().VendorSends, p.log.Printf); err != nil {
+		p.log.Printf("routing rules' retries not read: %v — the ones read last apply", err)
+	}
 	// The vendors' companies, for matching receipts (vendorgroup).
 	if err := p.groups.Load(ctx, p.traffic.VendorCompanies()); err != nil {
 		p.log.Printf("vendor companies for receipts: %v", err)
@@ -241,7 +285,15 @@ func (p *Process) loadVendors(ctx context.Context) (vendors []vendorConn, ok boo
 			return
 		}
 		v.hosts = hosts
+		// This deployment's own number of binds (Saleem, 12 Nov 2026:
+		// "use sessions defined in deployment, defaults to 1"); config/0179
+		// copied each vendor's old number onto its entries. The vendor-wide
+		// sessions is read only for a vendor placed on no deployment (an
+		// install that registered none), which has no entry to hold one.
 		v.sessions = sessions
+		if len(deps) > 0 {
+			v.sessions = max(deps.Sessions(deployment.ID()), 1)
+		}
 		if v.sessions < 1 {
 			v.sessions = 1
 		}
@@ -257,22 +309,22 @@ func (p *Process) loadVendors(ctx context.Context) (vendors []vendorConn, ok boo
 		v.respTimeout = time.Duration(respSec) * time.Second
 		v.enquireLinkEvery = time.Duration(enquireSec) * time.Second
 		v.retryInterval = time.Duration(retrySec) * time.Second
-		// throttle_pause_sec: column first; a zero/absent column falls back to
-		// YAKU_SMPP_THROTTLE_PAUSE_SEC, then 1s. Closes the P3 backlog docs
-		// drift (2026-08-19): the env knob was documented in the spec/backlog
-		// but never read — the docs and the register now both hold.
-		if throttleSec <= 0 {
-			if es, err := strconv.Atoi(os.Getenv("YAKU_SMPP_THROTTLE_PAUSE_SEC")); err == nil && es > 0 {
-				throttleSec = es
-			} else {
-				throttleSec = 1
-			}
-		}
-		v.throttlePause = time.Duration(throttleSec) * time.Second
+		// What a throttle does (Saleem, 25 Nov 2026): the vendor's own
+		// settings only. throttle_pause_sec 0 is no pause — it used to fall
+		// back to YAKU_SMPP_THROTTLE_PAUSE_SEC and then 1 s, which is no
+		// longer read. throttle_mode reduce lowers the TPS instead.
+		v.throttle = throttlectl.Parse(protocolJSON, throttleSec)
+		v.throttlePause = v.throttle.Pause()
+		v.ctl = p.throttleCtl(v.id, cid, v.throttle)
 		v.batchSize = batchSize
 
 		var pc protocolCfgJSON
 		_ = json.Unmarshal([]byte(protocolJSON), &pc)
+		v.tpsCounts = tpsCountsOf(pc.TPSCounts)
+		v.tpsPer = tpsPerOf(pc.TPSPer)
+		v.waitAnswers = waitAnswersOf(pc.WaitAnswers)
+		v.sendEvenly = sendEvenlyOf(pc.SendEvenly)
+		v.rebindAt = strings.TrimSpace(pc.RebindAt)
 		v.bindOpt = pdu.BindOptions{SystemType: pc.SystemType, AddressRange: pc.AddressRange}
 		if pc.InterfaceVersion != nil {
 			v.bindOpt.InterfaceVersion = byte(*pc.InterfaceVersion)
@@ -386,12 +438,13 @@ func (p *Process) loadVendors(ctx context.Context) (vendors []vendorConn, ok boo
 
 // bindFingerprint is what a connection was bound with: hosts, bind type,
 // login, system type, address range, SMPP version, TLS, window size, the
-// keepalive and the response timeout. A change to any of these restarts the
-// bind; nothing else does.
+// keepalive and the response timeout, and the last restart asked for by hand
+// (protocol_config.rebind_at). A change to any of these restarts the bind;
+// nothing else does.
 func bindFingerprint(v vendorConn, tlsJSON []byte) string {
-	return fmt.Sprintf("%v|%d|%s|%s|%s|%s|%d|%s|%d|%s|%s",
+	return fmt.Sprintf("%v|%d|%s|%s|%s|%s|%d|%s|%d|%s|%s|%s",
 		v.hosts, v.mode, v.systemID, v.password, v.bindOpt.SystemType, v.bindOpt.AddressRange,
-		v.bindOpt.InterfaceVersion, tlsJSON, v.window, v.enquireLinkEvery, v.respTimeout)
+		v.bindOpt.InterfaceVersion, tlsJSON, v.window, v.enquireLinkEvery, v.respTimeout, v.rebindAt)
 }
 
 // withLive returns the vendor's latest loaded settings for a running session,

@@ -201,6 +201,18 @@ func RunReceiptFacts(t *testing.T, a, b dal.ReceiptFacts) {
 			t.Fatalf("second part %d", n)
 		}
 	})
+	t.Run("a part counted once counts once (NEWC-F3)", func(t *testing.T) {
+		ko := kp + "o"
+		if n, ok, err := a.CountPartOnce(ctx, ko, ko+":s", 1, 1, time.Minute); err != nil || !ok || n != 1 {
+			t.Fatalf("part 1: %d %v %v", n, ok, err)
+		}
+		if n, ok, _ := b.CountPartOnce(ctx, ko, ko+":s", 1, 1, time.Minute); ok || n != 1 {
+			t.Fatalf("part 1 again: %d counted=%v, want 1 and not counted", n, ok)
+		}
+		if n, ok, _ := b.CountPartOnce(ctx, ko, ko+":s", 2, 1_000_000, time.Minute); !ok || n != 1_000_001 {
+			t.Fatalf("part 2: %d %v", n, ok)
+		}
+	})
 }
 
 // RunReceiptWrites is the write-behind list's contract: a and b are one

@@ -30,62 +30,36 @@ const (
 // every message handed to it timing out. Now, when NOTHING has come from the
 // vendor (no answer to a keepalive, to a submit, no receipt) for one keepalive
 // interval plus the response timeout, the bind is closed and made again.
-func (p *Process) serveVendor(ctx context.Context, v vendorConn, key sessionKey, cl *session.Client) string {
-	win := window.New[model.Message](v.window)
+func (p *Process) serveVendor(ctx context.Context, v vendorConn, key sessionKey, cl *session.Client, l *sessionLine) string {
+	// The window and the record writer are the session's line, kept across
+	// its binds (line.go, 16 Nov 2026): sends of the last bind still waiting
+	// for an answer are in it, and its numbers carry on.
+	win, outc := l.win, l.outc
+	win.Reconnected()
+	l.bound.Store(true)
+	defer l.bound.Store(false)
 	p.setBound(key, win)        // monitor: bind is up (item 7)
 	defer p.setUnbound(key, "") // monitor: bind is down on any exit
-	// Batch record writer (2026-07-26 rework): onSubmitResp used to persist
-	// each outcome inline on the READ goroutine — 5 SQL statements + 1 ack per
-	// message, measured 41 msg/s, and while the reader sat in MySQL the window
-	// never freed, so the configured window was a fiction. Outcomes now flow
-	// through this channel to a writer goroutine that flushes multi-row
-	// terminal batches (mysql.WriteTerminalBatch — proven 10.8x on blackhole)
-	// plus ONE batched ack. The reader only frees window slots and classifies.
-	// [SCOPE P3-BATCH]
-	outc := make(chan outcome, 4096)
-	// The writer must outlive the parent cancel: gracefulUnbind drains
-	// submit_sm_resp after ctx is cancelled and those outcomes still need
-	// persisting. wcancel (deferred: after the drain) is its only stop signal.
-	wctx, wcancel := context.WithCancel(context.WithoutCancel(ctx))
-	// A session is over only when its last outcomes are RECORDED. The writer
-	// was told to stop and the session returned at once, so a role that was
-	// being stopped could end before the writer's last flush: the messages
-	// answered in the last tenth of a second were sent, never recorded, and
-	// sent again when their lease ran out (restart drill of 2026-10-13: 35
-	// messages, 37 PDUs the vendor received twice, after one restart at 300 a
-	// second).
-	wdone := make(chan struct{})
-	defer func() {
-		wcancel()
-		select {
-		case <-wdone:
-		case <-time.After(writerStopFor):
-			p.log.ForVendor(v.cid).Warnf("shutdown", "session %d: its last records were not written within %s", key.Idx, writerStopFor)
-		}
-	}()
-	go func() {
-		defer close(wdone)
-		p.batchWriter(wctx, v, outc)
-	}()
 	// Claimed by this session and not yet on the wire (see heldMsg).
 	var held []heldMsg
-	// What the session took and did not see through goes back on its queue
-	// when it ends (issue 22: a take leaves no lease): its sends with no
-	// answer — no answer can come on a connection that is gone — and what it
-	// held unsent.
-	defer func() { p.putBack(ctx, v.cid, append(unanswered(win), heldMsgs(held)...)) }()
-	// The long messages still waiting for parts when the session ends go
-	// back on their queue (with the unanswered sends); what their parts
-	// answered is written.
-	// Runs before the writer is told to stop (defers run last first).
+	// When the bind ends (issue 22: a take leaves no lease):
+	//   - the long messages waiting to send parts again go to another live
+	//     session, the store, or are tried again whole (endParts);
+	//   - each send with no answer is a timeout now (Saleem, 16 Nov 2026:
+	//     "it should timeout waiting for its submit sms response and go to
+	//     error, if it has retries then retry else fail"): its TIMEOUT answer,
+	//     then kept, late, so the vendor's answer on the next bind is still
+	//     taken; none by then and it is tried again after its gap, or failed
+	//     (line.go);
+	//   - what was taken and never written goes back as it was.
 	defer func() {
-		if as := p.partsBook(key).stale(0, time.Now()); len(as) > 0 {
-			select {
-			case outc <- outcome{loose: as}:
-			default:
-			}
-		}
-		p.partBooks.Delete(key)
+		handled := p.endParts(ctx, v, key, ctx.Err() != nil, outc)
+		forgetHandled(win, handled)
+		p.timedOutSends(ctx, v, key, win, -1, time.Now(), outc, "the bind ended")
+		p.putBack(ctx, v.cid, heldMsgs(held))
+		// What the vendor's dealer holds goes back too: its other sessions
+		// take it again from the queue (tpscount.go).
+		p.dealerRelease(ctx, v)
 	}()
 	dead := make(chan struct{})
 	var heardAt atomic.Int64 // when the vendor last sent anything at all
@@ -104,10 +78,7 @@ func (p *Process) serveVendor(ctx context.Context, v vendorConn, key sessionKey,
 			p.handlePDU(ctx, v, key, cl, win, pd, outc, &due)
 		}
 	}()
-	respTimeout := v.respTimeout
-	if respTimeout <= 0 {
-		respTimeout = 60 * time.Second
-	}
+	respTimeout := respTimeoutOf(v)
 	enquireEvery := v.enquireLinkEvery
 	if enquireEvery <= 0 {
 		enquireEvery = 20 * time.Second
@@ -123,18 +94,51 @@ func (p *Process) serveVendor(ctx context.Context, v vendorConn, key sessionKey,
 	check := time.NewTicker(mt.Every)
 	tick := time.NewTicker(pumpEvery)
 	keep := time.NewTicker(enquireEvery)
+	// A vendor that sends evenly (even.go) has its due packets written on
+	// this tick; it reads no queue.
+	pace := time.NewTicker(paceEvery)
+	defer pace.Stop()
 	defer check.Stop()
 	defer tick.Stop()
 	defer keep.Stop()
 	var kaSeq uint32 = 0x40000000
+	var adoptAt time.Time
+	// batchDue says a check found the last batch's answers still out
+	// (YAKU_SMPP_WAIT_ANSWERS): the next batch goes on the first tick after
+	// every one is answered or timed out, not a whole interval later.
+	batchDue := false
 	for {
 		select {
 		case <-check.C:
+			// The vendor's setting as it is now (withLive): a change
+			// needs no rebind.
+			lv := p.withLive(v)
+			if lv.evenly() {
+				batchDue = false
+				held = p.pumpEvenly(ctx, v, key, cl, win, held, true)
+				p.noteHeld(key, held)
+				continue
+			}
+			if p.answersOut(lv, win) {
+				batchDue = true
+				p.noteSendHeld(v.cid, "batch")
+				continue
+			}
+			batchDue = false
 			held, _ = p.pump(ctx, v, key, cl, win, held, mt.Every)
+			p.noteHeld(key, held)
+		case <-pace.C:
+			if p.withLive(v).evenly() {
+				held = p.pumpEvenly(ctx, v, key, cl, win, held, false)
+				p.noteHeld(key, held)
+			}
 		case <-ctx.Done():
 			// Graceful shutdown (item 4): stop sending, let the read loop drain
 			// outstanding submit_sm_resp, then unbind cleanly before the caller
 			// closes the socket. In-flight sends are never abandoned mid-window.
+			// Parts of long messages waiting to go again go now, so their
+			// answers are among those taken (drainParts).
+			p.drainParts(ctx, v, key, cl, win)
 			p.gracefulUnbind(v, cl, win, &due)
 			return endStopped
 		case <-dead:
@@ -151,44 +155,19 @@ func (p *Process) serveVendor(ctx context.Context, v vendorConn, key sessionKey,
 			}
 		case <-tick.C:
 			now := time.Now()
-			book := p.partsBook(key)
-			for _, exp := range win.Expired(respTimeout, now) {
-				p.log.ForVendor(v.cid).Warnf("submit_timeout", "session %d submit timeout msg=%s (not retransmitted; a late answer is still taken for %s)",
-					key.Idx, exp.Msg.ID, lateKeep(respTimeout))
-				// Counted for monitoring as well as logged: a rising timeout
-				// count is a vendor that has stopped answering, which shows up
-				// here long before it shows up as a delivery complaint.
-				p.countTimeout(key)
-				// No answer in time is an answer of its own (sub_): a part of
-				// a long message counts as answered with it (a part with no
-				// answer and none refused: the message is sent, Saleem 26 Oct
-				// 2026). A late answer is still taken for lateKeep; after
-				// that the message is tried again (DropLate below).
-				ta := timeoutAnswer(v, key, exp, now)
-				if d, loose := book.timedOut(exp, ta); loose {
-					outc <- outcome{loose: []model.SubmitAnswer{ta}}
-				} else if d != nil {
-					p.recordParts(ctx, v, key, exp.Msg, d, outc)
-				}
+			// Waiting parts left by a session or gateway that is gone
+			// (YAKU_SMPP_PART_RESEND_STORE): looked for at the first tick
+			// and every partAdoptEvery.
+			if p.partStore != nil && now.After(adoptAt) {
+				adoptAt = now.Add(partAdoptEvery)
+				p.adoptParts(ctx, v, key, win.Free())
 			}
-			if gone := win.DropLate(lateKeep(respTimeout), now); len(gone) > 0 {
-				p.log.ForVendor(v.cid).Warnf("submit_timeout", "session %d: %d send(s) had no answer %s after their timeout; each is tried again after its gap",
-					key.Idx, len(gone), lateKeep(respTimeout))
-				// A submit that was never answered: a vendor that charges on
-				// submission charges it (billing.Moments.VendorAnswered).
-				for _, g := range gone {
-					if g.IsLead() {
-						m := g.Msg
-						p.bill.VendorAnswered(ctx, &m, v.id, false)
-						// A long message goes again: what its parts answered
-						// this try is kept as rows of their own.
-						if as := book.letGo(m.ID); len(as) > 0 {
-							outc <- outcome{loose: as}
-						}
-						// It left its queue when it was taken (issue 22).
-						p.tryAgain(ctx, v, m)
-					}
-				}
+			p.timedOutSends(ctx, v, key, win, respTimeout, now, outc, "")
+			p.noAnswerSends(ctx, v, key, win, lateKeep(respTimeout), now, outc)
+			if batchDue && !p.answersOut(p.withLive(v), win) {
+				batchDue = false
+				held, _ = p.pump(ctx, v, key, cl, win, held, mt.Every)
+				p.noteHeld(key, held)
 			}
 		}
 	}
@@ -208,7 +187,7 @@ func (p *Process) gracefulUnbind(v vendorConn, cl *session.Client, win *window.W
 		time.Sleep(50 * time.Millisecond)
 	}
 	if left := win.Depth(); left > 0 {
-		p.log.ForVendor(v.cid).Warnf("shutdown", "shutdown with %d sends still outstanding (put back on the queue)", left)
+		p.log.ForVendor(v.cid).Warnf("shutdown", "shutdown with %d sends still outstanding (timed out: each is tried again after its gap, or failed when its tries are used up)", left)
 	}
 	if left := due.Load(); left > 0 {
 		p.log.ForVendor(v.cid).Warnf("shutdown", "shutdown with %d receipt(s)/MO not yet answered: the vendor sends them again", left)

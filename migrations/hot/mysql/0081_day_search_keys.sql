@@ -1,0 +1,40 @@
+-- ============================================================================
+-- 0081_day_search_keys.sql — the outgoing log's two searches that timed out
+-- on production (Saleem, 10 Nov 2026: "fix these two")
+--
+-- A company's day of outgoing messages is three tables: mt_ (taken in), sub_
+-- (each vendor answer) and dlr_ (receipts; final_of = the message a receipt
+-- closed). On a day of 5.8 million messages two searches ran past the Admin
+-- API's 30 s:
+--
+--   status Failed (any final word)  the count read the whole dlr_ table: no
+--                                   key starts with status
+--   one vendor                      each message's vendor is in sub_; no key
+--                                   gives a vendor's message ids in order
+--
+--   idx_status_final  dlr_: one status's closing receipts, in message order:
+--                     the count reads only those, the page the newest 50
+--   idx_vendor_msgid  sub_: one vendor's message ids, in order: the count
+--                     reads the key, not the day
+--
+-- On the templates only: a day table made from now on has them (CREATE TABLE
+-- LIKE). The days made before keep their keys; their searches are as slow as
+-- they were until they leave the hot store. They are not added at start: on a
+-- day of millions each key is minutes of disk work on a store that is taking
+-- traffic. To give one day the keys by hand, in a quiet hour, one table at a
+-- time (writes go on while it runs):
+--
+--   ALTER TABLE dlr_<company>_<YYYYMMDD> ADD KEY idx_status_final (status, final_of),
+--     ALGORITHM=INPLACE, LOCK=NONE;
+--   ALTER TABLE sub_<company>_<YYYYMMDD> ADD KEY idx_vendor_msgid (vendor_id, msg_id),
+--     ALGORITHM=INPLACE, LOCK=NONE;
+--
+-- Set lock_wait_timeout low first (SET SESSION lock_wait_timeout = 10): the
+-- ALTER waits for any long read of that table to end, and writes queue
+-- behind it while it waits.
+--
+-- One key per statement: the bootstrap treats "that key is already there" as
+-- done and skips the statement, so a second run changes nothing.
+-- ============================================================================
+ALTER TABLE tpl_day_dlr ADD KEY idx_status_final (status, final_of);
+ALTER TABLE tpl_day_sub ADD KEY idx_vendor_msgid (vendor_id, msg_id);

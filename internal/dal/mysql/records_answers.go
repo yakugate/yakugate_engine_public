@@ -147,6 +147,11 @@ func pricedAnswers(group []TerminalRecord) []model.SubmitAnswer {
 				if a.RouteID == 0 {
 					a.RouteID, a.RouteLevel, a.SendRound = m.RouteID, m.RouteLevel, m.SendRound
 				}
+				// The bundles of a message charged on submit go on its
+				// accepted answer, its first part's (hot/0087).
+				if a.Bundle == nil && a.Result == model.AnswerAccepted && a.Part <= 1 {
+					a.Bundle = m.BundleOn(model.BundleAtSubmit)
+				}
 			}
 			out = append(out, a)
 		}
@@ -191,12 +196,14 @@ func withAcceptedAnswer(r TerminalRecord) []model.SubmitAnswer {
 const subCols = `msg_id,account_id,part,parts,attempt,vendor_id,vendor_msg_id,vendor_protocol,command_status,http_status,
 	result,code,words,deployment_id,session,buy_rate_id,buy_fx_rate,buy_base_rate,route_id,route_level,send_round,
 	method,url,req_headers,req_body,req_cut,resp_headers,resp_body,resp_cut,sealed,took_ms,
-	sent_at,answered_at`
+	bundle_id,bundle_units,bundle_left,sent_at,answered_at`
 
 var subValue = valuesFor(subCols, 2)
 
 // writeAnswers files vendor answers in table (sub_), the ones there already
-// left out by its key (a message, a part, a try, a result).
+// left out by its key (a message, a part, a try, a result; and the send time
+// on a day table made after hot/0092: a part refused again is a row of its
+// own).
 func (s *Store) writeAnswers(ctx context.Context, x dbtx, table string, as []model.SubmitAnswer) error {
 	if len(as) == 0 || table == "" {
 		return nil
@@ -242,12 +249,26 @@ func answerArgs(a model.SubmitAnswer) []any {
 	if result == "" {
 		result = model.AnswerAccepted
 	}
+	// What SMS bundles paid for the message on submit (hot/0087).
+	bid, bunits, bleft := model.BundleArgs(a.Bundle)
 	return []any{a.MsgID, nz(a.AccountID), part, parts, attempt, nz(a.VendorID), nsStr(trunc(a.VendorMsgID, 64)),
 		vendorProtocol(model.Transport(a.VendorProtocol)), cs, nzInt(a.HTTPStatus), result, nsStr(trunc(a.Code, 32)),
 		nsStr(trunc(a.Words, 255)), nsStr(orStr(a.Deployment, deployment.ID())), nsStr(trunc(a.Session, 64)),
 		nz(a.BuyRateID), nsFx(a.BuyFX), nsFx(a.BuyBase), nz(a.RouteID), nzInt(a.RouteLevel), nzInt(a.SendRound),
 		c.method, c.url, c.reqHeaders, c.reqBody, c.reqCut, c.respHeaders, c.respBody, c.respCut, c.sealed, c.took,
-		ackAtArg(a.SentAt), ackAtArg(a.AnsweredAt)}
+		bid, bunits, bleft, ackAtArg(sentAtOf(a)), ackAtArg(a.AnsweredAt)}
+}
+
+// sentAtOf is an answer's send time, or its answer's time when it has none:
+// the send time is in sub_'s key on a day table made after hot/0092
+// (NEWC-F2, 24 Nov 2026: every repeat refusal of a part sent again is its own
+// row), and a NULL there would never be a copy, so a write of the same answer
+// again would make a second row.
+func sentAtOf(a model.SubmitAnswer) time.Time {
+	if a.SentAt.IsZero() {
+		return a.AnsweredAt
+	}
+	return a.SentAt
 }
 
 // callArgs are an answer's call columns (hot/0077): NULLs and zeros for an

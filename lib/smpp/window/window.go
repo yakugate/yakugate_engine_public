@@ -43,10 +43,16 @@ func (p *Pending[M]) IsLead() bool { return p.WireParts <= 1 || p.WirePart == 1 
 // cannot fill with sends nobody will answer in time. A window no larger than
 // StartLimit is simply its size, as it always was.
 type Window[M any] struct {
-	mu      sync.Mutex
-	size    int
-	limit   int
-	seq     uint32
+	mu    sync.Mutex
+	size  int
+	limit int
+	seq   uint32
+	// lo and hi bound the sequence numbers this window hands out: lo up to,
+	// not including, hi (New: 1 to 0x7FFFFFFF). Several windows of one
+	// vendor given ranges of their own never use the same number, so an
+	// answer the vendor sends on another of its binds finds its own send
+	// (NewRange, 16 Nov 2026).
+	lo, hi  uint32
 	pending map[uint32]*Pending[M]
 	// late holds the sends that timed out, for a while, so that an answer
 	// that comes after the timeout still finds its message (2026-10-18).
@@ -63,14 +69,42 @@ const StartLimit = 64
 
 // New builds a window of the given size (min 1).
 func New[M any](size int) *Window[M] {
+	return NewRange[M](size, 1, seqCap)
+}
+
+// seqCap is one past the highest sequence number a window hands out.
+const seqCap = 0x7FFFFFFF
+
+// NewRange builds a window that hands out sequence numbers from lo up to,
+// not including, hi, wrapping back to lo. A range outside 1..0x7FFFFFFF, or
+// an empty one, is the whole of it.
+func NewRange[M any](size int, lo, hi uint32) *Window[M] {
 	if size <= 0 {
 		size = 1
+	}
+	if lo < 1 || hi > seqCap || lo >= hi {
+		lo, hi = 1, seqCap
 	}
 	limit := size
 	if limit > StartLimit {
 		limit = StartLimit
 	}
-	return &Window[M]{size: size, limit: limit, pending: map[uint32]*Pending[M]{}, late: map[uint32]*Pending[M]{}}
+	return &Window[M]{size: size, limit: limit, lo: lo, hi: hi, seq: lo - 1,
+		pending: map[uint32]*Pending[M]{}, late: map[uint32]*Pending[M]{}}
+}
+
+// Reconnected is a new connection on a window kept from the last one: the
+// limit starts again as on a new window. What is pending or late stays, and
+// so do the sequence numbers, so an answer to a send of the last connection
+// that comes on this one is still matched to it, never to a new send.
+func (w *Window[M]) Reconnected() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.limit = w.size
+	if w.limit > StartLimit {
+		w.limit = StartLimit
+	}
+	w.peak = 0
 }
 
 // Limit reports how many sends may be outstanding now.
@@ -143,7 +177,8 @@ func (w *Window[M]) Reserve(m M, now time.Time) (seq uint32, ok bool) {
 }
 
 // ReservePart allocates a sequence number for PDU `part` of `parts` for one
-// message, or ok=false if the window is full. Wraps to 1 at 0x7FFFFFFF.
+// message, or ok=false if the window is full. Wraps to the range's start (1
+// for New) at its end (0x7FFFFFFF for New).
 func (w *Window[M]) ReservePart(m M, now time.Time, part, parts int) (seq uint32, ok bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -154,8 +189,8 @@ func (w *Window[M]) ReservePart(m M, now time.Time, part, parts int) (seq uint32
 		return 0, false
 	}
 	w.seq++
-	if w.seq >= 0x7FFFFFFF {
-		w.seq = 1
+	if w.seq >= w.hi || w.seq < w.lo {
+		w.seq = w.lo
 	}
 	w.pending[w.seq] = &Pending[M]{Seq: w.seq, Msg: m, WirePart: part, WireParts: parts, SentAt: now}
 	if n := len(w.pending); n > w.peak {

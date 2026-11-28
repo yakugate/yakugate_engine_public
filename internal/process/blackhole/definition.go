@@ -11,6 +11,7 @@ package blackhole
 import (
 	"context"
 	"github.com/yakugate/yakugate/internal/billing"
+	"github.com/yakugate/yakugate/internal/giveup"
 	"github.com/yakugate/yakugate/internal/queuecheck"
 	"github.com/yakugate/yakugate/internal/recordq"
 	"math/rand"
@@ -52,8 +53,12 @@ type simQueue interface {
 type Process struct {
 	cfg   config.Config
 	log   *logging.Logger
-	queue simQueue        // per-vendor pending queue (Claim/Ack)
-	hot   dal.RecordStore // MDR records (Write/UpdateStatus)
+	queue simQueue // per-vendor pending queue (Claim/Ack)
+	// retries is every routing rule's retries, read with the vendors: how
+	// many times a message is sent and how long it waits between, by its
+	// rule (giveup.Retries; Saleem 16 Nov 2026: "rule always").
+	retries giveup.Retries
+	hot     dal.RecordStore // MDR records (Write/UpdateStatus)
 	// recs is where this role's records go: the record store itself, or —
 	// with YAKU_RECORDS_VIA=worker — the queue the DB worker writes out
 	// (recordq). recQ is that queue's client, nil when the role writes its own.
@@ -74,6 +79,7 @@ type Process struct {
 	// vendor roles use — shared through Redis when Redis is set, so every
 	// blackhole process of a deployment draws from one bucket.
 	rate     ratelimit.Granter
+	owed     ratelimit.Owed // packets past a grant, paid by the next (settle)
 	saidTPS  map[string]int // the rate last said in the log, per vendor
 	rng      *rand.Rand
 	vendors  []simVendor

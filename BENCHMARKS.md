@@ -117,18 +117,6 @@ Batching lifts HTTP message throughput a further \~27% over the single-recipient
 
 ## Reproducing
 
-Run it yourself. `migrate --seed` creates the `loadtest` account (dedupe and spam checks off, no throughput cap), and both tools default to it:
-
-```sh
-go run ./cmd/yakugate migrate --seed     # stores + the seed accounts
-go run ./cmd/yakugate                    # the whole gateway (HTTP :8080, SMPP :2775)
-
-go run ./sqa/load/httpbench -conns 100 -dur 15s    # POST /sms/v4/send
-go run ./sqa/load/smppbench -conns 200 -dur 15s    # submit_sm over N binds
-```
-
-Each prints throughput (submit/s, segment/s) and latency p50/p90/p95/p99/max; `-json FILE` also writes them to a file, and `-h` lists every flag (address, destination, segments per message, warmup).
-
 Method: a compiled (Go) HTTP generator with keep-alive connections and N worker goroutines, each POSTing unique single-recipient messages with a pre-minted token; and a raw-socket SMPP generator holding N transmitter binds, each submitting sequentially (SMPP serializes per bind, so concurrency = bind count). Unique bodies and destinations per message keep the deduplication stage honest. Sweep concurrency, find the knee, and quote throughput **at the latency budget** — not at maximum saturation.
 
 The gateway measures itself: live counters (totals, 60 s / 300 s rates, single-second peaks, per-account activity) are served at `GET /status`, and fleet-wide at `GET /status/cluster` — enable with `YAKU_STATUS_KEY`. Those counters are what the tables above quote for server-side peaks.

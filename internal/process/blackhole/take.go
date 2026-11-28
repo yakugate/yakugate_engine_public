@@ -21,10 +21,6 @@ type returner interface {
 	Return(ctx context.Context, ms ...model.Message) error
 }
 
-type capReader interface {
-	MaxAttempts(vendor string) int
-}
-
 // take takes up to n of a vendor's messages and refuses at once those past
 // their validity or out of tries: the rest are the pretend network's.
 func (p *Process) take(ctx context.Context, cid string, n int) ([]model.Message, error) {
@@ -32,13 +28,9 @@ func (p *Process) take(ctx context.Context, cid string, n int) ([]model.Message,
 	if len(msgs) == 0 {
 		return nil, err
 	}
-	max := 0
-	if c, ok := p.queue.(capReader); ok {
-		max = c.MaxAttempts(cid)
-	}
-	send, expired, exhausted := giveup.Sort(msgs, time.Now(), max)
+	send, expired, exhausted := giveup.Sort(msgs, time.Now(), &p.retries)
 	if len(expired)+len(exhausted) > 0 {
-		d := giveup.Deps{Rec: p.rec(), Push: p.pusher, Bill: p.bill, Logf: p.log.Printf}
+		d := giveup.Deps{Rec: p.rec(), Push: p.pusher, Bill: p.bill, Retries: &p.retries, Logf: p.log.Printf}
 		if q, ok := p.queue.(enqueuer); ok {
 			d.Requeue = q.Enqueue
 		}

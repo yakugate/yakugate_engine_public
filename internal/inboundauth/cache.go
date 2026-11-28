@@ -139,28 +139,35 @@ func (c *Cache) Reload(ctx context.Context) error {
 			dialectURL = ""
 		}
 		e.Dialect = dialectName
-		// A dialect is one model for every kind since 2026-10-08: the request
-		// is a list of fields with its request_format and request_wrapper, the
-		// reply a response with its keep_unmapped — and a row still stored in
-		// the older shape is read as it always was (callbackmap/legacy.go).
-		q, qerr := callbackmap.ParseRequestWith(reqRaw, kind,
-			callbackmap.Options{Format: dialectFormat, Wrapper: dialectWrapper})
-		if qerr != nil {
-			e.MappingErr = qerr.Error()
+		if kind == KindPull {
+			// A pull door's dialect is read by the pull-vendor role
+			// (internal/pulldialect, the DLR / MO model since 23 Nov 2026):
+			// it is kept as stored.
+			e.Pull = PullDialect{Format: dialectFormat, Wrapper: dialectWrapper, RequestMap: reqRaw, ResponseMap: replyRaw}
 		} else {
-			e.Request = q
-		}
-		rp, rerr := callbackmap.ParseReplyWith(replyRaw, dialectKeep != 0)
-		if rerr != nil {
-			e.MappingErr = strings.TrimPrefix(e.MappingErr+"; "+rerr.Error(), "; ")
-		} else {
-			e.Reply = rp
-		}
-		if qerr == nil && rerr == nil {
-			if err := callbackmap.CheckSize(q, rp); err != nil {
-				// Too large to be a dialect: the door keeps the default
-				// reading rather than half of one.
-				e.MappingErr, e.Request, e.Reply = err.Error(), nil, nil
+			// A dialect is one model for every kind since 2026-10-08: the request
+			// is a list of fields with its request_format and request_wrapper, the
+			// reply a response with its keep_unmapped — and a row still stored in
+			// the older shape is read as it always was (callbackmap/legacy.go).
+			q, qerr := callbackmap.ParseRequestWith(reqRaw, kind,
+				callbackmap.Options{Format: dialectFormat, Wrapper: dialectWrapper})
+			if qerr != nil {
+				e.MappingErr = qerr.Error()
+			} else {
+				e.Request = q
+			}
+			rp, rerr := callbackmap.ParseReplyWith(replyRaw, dialectKeep != 0)
+			if rerr != nil {
+				e.MappingErr = strings.TrimPrefix(e.MappingErr+"; "+rerr.Error(), "; ")
+			} else {
+				e.Reply = rp
+			}
+			if qerr == nil && rerr == nil {
+				if err := callbackmap.CheckSize(q, rp); err != nil {
+					// Too large to be a dialect: the door keeps the default
+					// reading rather than half of one.
+					e.MappingErr, e.Request, e.Reply = err.Error(), nil, nil
+				}
 			}
 		}
 		if placesRaw != "" {

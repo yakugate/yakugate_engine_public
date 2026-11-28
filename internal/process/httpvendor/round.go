@@ -80,6 +80,11 @@ func (p *Process) roundOn(ctx context.Context, v vendorAdapter, ln *sendLane) (m
 	if per := p.mt.PerInterval; per > 0 && claim > per {
 		claim = per
 	}
+	// A throttle row held this vendor (codeactions.go, 14 Nov 2026): its
+	// messages stay queued, unclaimed, until the hold ends.
+	if d := heldFor(v.cid, time.Now()); d > 0 {
+		return false, d
+	}
 	// The send row's circuit breaker (QA EP-018): too many failed calls
 	// pause new sends for its open time; the messages stay queued.
 	if p.breakers.open(v.id, time.Now()) {
@@ -109,27 +114,18 @@ func (p *Process) roundOn(ctx context.Context, v vendorAdapter, ln *sendLane) (m
 	// and every skipped message has its attempts counter inflated for a send
 	// that never happened. Proven on P3 by running it.
 	//
-	// A bulk vendor spends ONE unit for the whole chunk (that is the call the
-	// vendor meters), so its budget is counted in calls and its claim is the
-	// chunk size per allowed call. TPS Count Mode "Total messages": every
-	// message of a chunk is one unit, so the budget is counted in messages.
-	//
-	// The budget is asked for what this round can USE — calls for a bulk
-	// vendor that counts calls — and what it did not use goes back
-	// (2026-10-12, sendBudget).
+	// The budget is in PACKETS (Saleem, 11 Nov 2026): every SMS part of every
+	// message, in a call of its own or a bulk call. It is asked for one
+	// packet a message; what the messages taken really cost is settled after
+	// the take (giveBack: the rest goes back, more is owed to the next round).
 	var took budget
 	if v.submitTPS > 0 {
-		per := 1
-		if n := v.ad.BulkChunkSize(); n > 1 && !v.ad.BulkCountsMessages() && gate != vendorhealth.Trial {
-			per = n
-		}
-		took = p.sendBudget(v.cid, v.submitTPS, (claim+per-1)/per)
+		took = p.sendBudget(v.cid, v.rateNow(), claim)
 		if took.n <= 0 {
 			return false, untilBudget(time.Now()) // at the cap this second; rows stay queued and unclaimed
 		}
-		took.per = per
-		if c := took.n * per; c < claim {
-			claim = c
+		if took.n < claim {
+			claim = took.n
 		}
 	}
 	msgs, err := p.take(ctx, v, claim)
@@ -141,7 +137,7 @@ func (p *Process) roundOn(ctx context.Context, v vendorAdapter, ln *sendLane) (m
 	if gate != vendorhealth.Trial {
 		msgs = p.gatherBulk(ctx, v, msgs, claim)
 	}
-	p.giveBack(took, len(msgs))
+	p.giveBack(took, packetsOf(msgs))
 	// Each vendor call of the batch is one unit; up to v.concurrency of them
 	// run at once (D-088 submit_concurrency). Units are built in the order
 	// the old loop sent them, so a concurrency of 1 behaves exactly as before.

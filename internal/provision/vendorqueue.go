@@ -172,6 +172,11 @@ func (s Store) setVendorQueueSetting(ctx context.Context, id int64, key, value s
 		if err := s.DB.SetVendorShortCodes(ctx, id, stored); err != nil {
 			return fmt.Errorf("update vendor %d: %w", id, err)
 		}
+		// A short code taken from the vendor loses its buying cards
+		// (config/0194).
+		if _, err := s.dropVendorSenderCards(ctx, id, codes); err != nil {
+			return err
+		}
 	}
 	return nil
 }

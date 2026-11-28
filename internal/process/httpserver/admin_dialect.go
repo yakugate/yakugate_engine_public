@@ -110,7 +110,7 @@ func previewStatus(reason string) int {
 	switch reason {
 	case "AUTH_FAILED":
 		return 401
-	case "INSUFFICIENT_BALANCE":
+	case "INSUFFICIENT_BALANCE", "NO_BUNDLE_UNITS", "CREDIT_LIMIT":
 		return 402
 	case "ACCOUNT_DISABLED", "ACCOUNT_SUSPENDED":
 		return 403

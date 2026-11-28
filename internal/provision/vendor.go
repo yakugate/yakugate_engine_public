@@ -48,13 +48,20 @@ type Vendor struct {
 }
 
 // Transports lets a caller offer the real choices.
-func Transports() []string { return []string{"smpp", "http", "soap", "blackhole"} }
+func Transports() []string { return []string{"smpp", "http", "soap", "blackhole", "pull"} }
 
 // cidRE is deliberately strict: the cid becomes a TABLE NAME (queue_<cid>) and
 // a URL path segment (the vendor's inbound webhook). A character that is legal
 // in one and not the other would produce a vendor that looks saved and cannot
 // be reached, or a table name that has to be quoted everywhere.
-var cidRE = regexp.MustCompile(`^[a-z0-9_]{2,48}$`)
+//
+// Capitals are allowed and kept as typed (Saleem, 25 Nov 2026: "accept
+// capitals in cid in create"; production already had pm_fuel_mobilink_MT_9771
+// from before the rule). The queue table is always the lower-case name
+// (dal.QueueTableName), and the database compares cids without regard to
+// capitals, so Jazz and jazz cannot both exist. The Admin API's twin is
+// routes/resources.js VENDOR_CID; shared cases sqa/e2e/shared/vendor-cid-vectors.json.
+var cidRE = regexp.MustCompile(`^[A-Za-z0-9_]{2,48}$`)
 
 // ValidateVendor applies every rule that needs nothing but the values. The
 // store-level checks (is the cid taken, does the company exist) are in Create.
@@ -64,8 +71,8 @@ func ValidateVendor(v Vendor) error {
 		return refusef("a cid is required: it names the vendor's queue table and its webhook path")
 	}
 	if !cidRE.MatchString(cid) {
-		return refusef("cid %q cannot be used: it becomes the table name queue_%s and a web address, so it may hold only lower-case letters, digits and underscores, and must be 2 to 48 characters",
-			cid, cid)
+		return refusef("cid %q cannot be used: it names the vendor's queue table and its web address, so it may hold only letters, digits and underscores, and must be 2 to 48 characters",
+			cid)
 	}
 	if v.CompanyID <= 0 {
 		return refusef("every vendor must belong to a company, the same rule accounts and rate cards follow")
@@ -103,6 +110,17 @@ func ValidateVendor(v Vendor) error {
 		// ones. Same rule as the Admin API's vendorSmpp.js.
 		if v.Sessions < 0 {
 			return refusef("sessions cannot be negative")
+		}
+		if err := CleanVendorDeployments(v.Deployments); err != nil {
+			return err
+		}
+
+	case "pull":
+		// A pull vendor (23 Nov 2026) comes to us for its messages: no host,
+		// no calls, no binds. Its settings are pull_store and pull_max
+		// (pullvendor.go); where it fetches is its door of kind pull.
+		if err := CleanVendorDeployments(v.Deployments); err != nil {
+			return err
 		}
 
 	case "http", "soap":
@@ -233,7 +251,7 @@ func (s Store) CreateVendor(ctx context.Context, v Vendor) (int64, error) {
 		return 0, fmt.Errorf("look up cid %q: %w", v.CID, err)
 	}
 	if ok {
-		return 0, refusef("a vendor with cid %q already exists, and a cid cannot be reused: it names that vendor's queue table", v.CID)
+		return 0, refusef("a vendor with cid %q already exists (capitals do not make a cid different), and a cid cannot be reused: it names that vendor's queue table", v.CID)
 	}
 
 	queueCfg := "{}"
@@ -578,6 +596,10 @@ func VendorFields(transport string) []Field {
 		{Key: "queue_split", Label: "How its rate is shared between its queues", Kind: "choice",
 			Choices: QueueSplits(),
 			Hint:    "fair = each of its queues with work gets an equal share (default); priority = priority 1 from all its queues first, then 2, and so on"},
+		// The wire log (config/0177, 12 Nov 2026): the Admin API's rule
+		// (services/vendorWireLog.js, operators only), change together.
+		{Key: "wire_log", Label: "Keep wire log", Kind: "choice", Choices: []string{"no", "yes"},
+			Hint: "yes = every SMPP PDU and HTTP request and answer between us and this vendor is kept (submits, answers, receipts, MO), shown on each message. Heavy: on only while needed"},
 		{Key: "short_codes", Label: "Short codes with a queue of their own", Kind: "text",
 			Hint: "a message whose sender is one of these waits in that short code's queue, every other one in the common queue. " +
 				"Separate them with commas (e.g. 8585, 3344, AcmeBank); each 1 to 16 of A-Z a-z 0-9 + _ -, at most 50; none removes them all"},
@@ -590,19 +612,63 @@ func VendorFields(transport string) []Field {
 			Field{Key: "system_id", Label: "System id", Kind: "text"},
 			Field{Key: "password", Label: "Password or reference", Kind: "text",
 				Hint: "env://NAME or file:///path keeps the value out of the database"},
-			Field{Key: "sessions", Label: "Concurrent binds", Kind: "int"},
+			// What its TPS counts (12 Nov 2026): vendortps.go, the Admin API's
+			// routes/resources.js; change together.
+			Field{Key: "tps_counts", Label: "What its TPS counts", Kind: "choice", Choices: TPSCounts(),
+				Hint: "mt = our submits only (default); mt_dlr, mt_mo, all = the receipts and/or MO it sends us use the same TPS, and we send that much less"},
+			// What its TPS is for (14 Nov 2026): vendortps.go, the Admin API's
+			// routes/resources.js; change together.
+			Field{Key: "tps_per", Label: "What its TPS is for", Kind: "choice", Choices: TPSPer(),
+				Hint: "deployment = the TPS of each deployment is shared by its sessions (default); session = each session may send the whole TPS"},
 			// How each encoding goes to this SMSC (PO 2026-09-21).
 			Field{Key: "enc_gsm7", Label: "GSM-7 sent as", Kind: "text", Hint: wireHint},
 			Field{Key: "enc_latin1", Label: "Latin-1 sent as", Kind: "text", Hint: wireHint},
 			Field{Key: "enc_ucs2", Label: "UCS-2 sent as", Kind: "text", Hint: wireHint},
 		)
+		f = append(f, throttleFields()...)
+		// Whether the next batch waits for the last one's answers (28 Nov
+		// 2026): vendorwait.go, the Admin API's routes/resources.js; change
+		// together. Last, so the numbers of the settings above stay.
+		f = append(f, Field{Key: "wait_answers", Label: "Next batch waits for the last one's answers", Kind: "choice", Choices: WaitAnswers(),
+			Hint: "gateway = YAKU_SMPP_WAIT_ANSWERS decides (off unless set; default); yes = a session sends again only once every submit_sm it sent is answered or timed out; no = it sends whatever its window has free"})
+		// Sending evenly in packets (28 Nov 2026): vendorwait.go, the Admin
+		// API's routes/resources.js; change together. Last, as above.
+		f = append(f, Field{Key: "send_evenly", Label: "Send evenly, counted in packets", Kind: "choice", Choices: SendEvenly(),
+			Hint: "yes = each session sends one packet at a time, spread over the second, and in any second its MT packets plus the receipts/MO its TPS counts stay within its TPS (a long message goes whole, when all its packets fit); needs a TPS. no = the usual way (default)"})
+	case "pull":
+		// A pull vendor (23 Nov 2026): pullvendor.go, the Admin API's
+		// services/pullVendor.js; change together.
+		f = append(f,
+			Field{Key: "pull_store", Label: "Where its waiting messages are kept", Kind: "choice", Choices: []string{"gateway", "database", "redis"},
+				Hint: "gateway = where this gateway's queues are (default); database or redis = that store, whatever the queues use"},
+			Field{Key: "pull_max", Label: "Most messages one fetch gives", Kind: "int",
+				Hint: "1 to 1000 (default 100); never more than its TPS allows that second"})
 	case "http", "soap":
 		f = append(f, Field{Key: "send_call", Label: "Which call it sends with", Kind: "int",
 			Hint: "the id of a send call from HTTP calls → List calls"},
 			Field{Key: "poll_call", Label: "Which call asks for status", Kind: "int",
 				Hint: "a poll call's id, or 0 for none"})
+		f = append(f, throttleFields()...)
 	}
 	return f
+}
+
+// throttleFields are what a vendor's sending does when it throttles us (25
+// Nov 2026): vendortps.go, the Admin API's routes/resources.js; change
+// together.
+func throttleFields() []Field {
+	return []Field{
+		{Key: "throttle_mode", Label: "When it throttles us", Kind: "choice", Choices: ThrottleModes(),
+			Hint: "pause = its sending stops for the throttle pause (default); reduce = its TPS is lowered by the step, watched for the window, lowered again while throttles come and raised by the step once they stop"},
+		{Key: "throttle_pause_sec", Label: "Throttle pause (seconds)", Kind: "int",
+			Hint: "pause mode: 0 to 3600; 0 = it does not stop"},
+		{Key: "throttle_step_pct", Label: "Throttle step (%)", Kind: "int",
+			Hint: "reduce mode: 1 to 90 (10 when not set)"},
+		{Key: "throttle_observe_sec", Label: "Throttle window (seconds)", Kind: "int",
+			Hint: "reduce mode: 1 to 3600 (10 when not set)"},
+		{Key: "throttle_min_tps", Label: "Lowest TPS", Kind: "int",
+			Hint: "reduce mode: at least 1 and at most its TPS on every deployment (1 when not set)"},
+	}
 }
 
 // MaxReceiptWaitHours is the longest a vendor's sent message may wait for
@@ -639,6 +705,9 @@ func (s Store) UpdateVendor(ctx context.Context, id int64, key, value string) er
 		// Columns of their own, judged by the shared rule (vendorqueue.go);
 		// nothing else about the vendor is read for them.
 		return s.setVendorQueueSetting(ctx, id, key, value)
+	case "throttle_mode", "throttle_pause_sec", "throttle_step_pct", "throttle_observe_sec", "throttle_min_tps":
+		// What a throttle does (25 Nov 2026): vendortps.go, throttle.go.
+		return s.setVendorThrottle(ctx, id, key, value)
 	case "name":
 		want.Name = value
 	case "company":
@@ -665,6 +734,73 @@ func (s Store) UpdateVendor(ctx context.Context, id int64, key, value string) er
 			return refusef("%q is not a number", value)
 		}
 		want.Sessions = n
+	case "pull_store":
+		if cur.Transport != "pull" {
+			return refusef("where waiting messages are kept is for pull vendors")
+		}
+		if strings.EqualFold(strings.TrimSpace(value), "gateway") {
+			value = ""
+		}
+		w, err := CleanPullStore(value)
+		if err != nil {
+			return err
+		}
+		return s.DB.SetVendorProtocolPath(ctx, id, "$.pull_store", w)
+	case "pull_max":
+		if cur.Transport != "pull" {
+			return refusef("the most messages one fetch gives is for pull vendors")
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(value))
+		if err != nil {
+			return refusef("%q is not a number", value)
+		}
+		m, err := CleanPullMax(n)
+		if err != nil {
+			return err
+		}
+		return s.DB.SetVendorProtocolPath(ctx, id, "$.pull_max", m)
+	case "tps_counts":
+		if cur.Transport != "smpp" {
+			return refusef("what the TPS counts is for SMPP vendors")
+		}
+		w, err := CleanTPSCounts(value)
+		if err != nil {
+			return err
+		}
+		return s.DB.SetVendorProtocolPath(ctx, id, "$.tps_counts", w)
+	case "tps_per":
+		if cur.Transport != "smpp" {
+			return refusef("what the TPS is for is for SMPP vendors")
+		}
+		w, err := CleanTPSPer(value)
+		if err != nil {
+			return err
+		}
+		return s.DB.SetVendorProtocolPath(ctx, id, "$.tps_per", w)
+	case "wait_answers":
+		if cur.Transport != "smpp" {
+			return refusef("waiting for answers before the next batch is for SMPP vendors")
+		}
+		w, err := CleanWaitAnswers(value)
+		if err != nil {
+			return err
+		}
+		if w == "" {
+			return s.DB.RemoveVendorProtocolPath(ctx, id, "$.wait_answers")
+		}
+		return s.DB.SetVendorProtocolPath(ctx, id, "$.wait_answers", w)
+	case "send_evenly":
+		if cur.Transport != "smpp" {
+			return refusef("sending evenly in packets is for SMPP vendors")
+		}
+		w, err := CleanSendEvenly(value)
+		if err != nil {
+			return err
+		}
+		if w == "" {
+			return s.DB.RemoveVendorProtocolPath(ctx, id, "$.send_evenly")
+		}
+		return s.DB.SetVendorProtocolPath(ctx, id, "$.send_evenly", w)
 	case "send_call", "poll_call", "enc_gsm7", "enc_latin1", "enc_ucs2":
 		// Handled below: calls point the vendor at existing rows, and the
 		// encoding rules live in protocol_config, which nothing above checks.
@@ -690,6 +826,11 @@ func (s Store) UpdateVendor(ctx context.Context, id int64, key, value string) er
 			return refusef("%q: a vendor charges on submission, acceptance or delivery", value)
 		}
 		value = p
+	case "wire_log":
+		if v := strings.ToLower(strings.TrimSpace(value)); v != "yes" && v != "no" {
+			return refusef("%q: yes keeps this vendor's PDUs and HTTP calls in the wire log, no keeps none", value)
+		}
+		value = strings.ToLower(strings.TrimSpace(value))
 	case "cid":
 		return refusef("%s", VendorFixed()[0].Why)
 	default:
@@ -708,6 +849,8 @@ func (s Store) UpdateVendor(ctx context.Context, id int64, key, value string) er
 	switch key {
 	case "charge_point":
 		err = s.DB.SetVendorChargePoint(ctx, id, value)
+	case "wire_log":
+		err = s.DB.SetVendorWireLog(ctx, id, boolInt(value == "yes"))
 	case "receipts", "receipt_wait_hours", "first_receipt_closes":
 		// Into dlr_config, every other key of it kept (D-136).
 		path, v := "$.receipts", any(value)

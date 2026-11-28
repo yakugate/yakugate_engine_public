@@ -92,11 +92,27 @@ type vendorStats struct {
 	// vendor paused or removed drops off the dashboard instead of lingering
 	// with frozen counters; its counters are kept in case it comes back.
 	active map[string]*httpadapter.Adapter
+	// logins is each active vendor's login, for Monitoring's "System ID /
+	// Login" column (httpadapter.LoginOf; 23 Nov 2026).
+	logins map[string]vendorLogin
+}
+
+// vendorLogin is a vendor's login and where it was read.
+type vendorLogin struct {
+	value string
+	from  httpadapter.LoginFrom
 }
 
 func newVendorStats() *vendorStats {
 	return &vendorStats{m: map[string]*httpVendorState{}, skipped: map[string]skipped{},
 		active: map[string]*httpadapter.Adapter{}}
+}
+
+// setLogins records the logins a reload read.
+func (v *vendorStats) setLogins(m map[string]vendorLogin) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.logins = m
 }
 
 // setActive records the vendor set a reload produced.
@@ -191,7 +207,8 @@ func hostOf(raw string) string {
 	return raw
 }
 
-// noteSubmit records one call carrying n messages (1 unless the vendor is bulk).
+// noteSubmit records one call carrying n packets (SMS parts; 11 Nov 2026 —
+// they were messages, 1 unless the vendor is bulk).
 func (v *vendorStats) noteSubmit(cid, url, encoding string, n int64) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -211,9 +228,10 @@ func (v *vendorStats) noteSubmit(cid, url, encoding string, n int64) {
 	s.tpsBuckets[idx] += n
 }
 
-// noteResult records the outcome of one call carrying n messages.
+// noteResult records the outcome of one call carrying n packets.
 //
-// The outcome is counted per MESSAGE, because submitted is: a bulk call that
+// The outcome is counted per PACKET (SMS part, 11 Nov 2026; it was per
+// message), because submitted is: a bulk call that
 // succeeds accepted its whole chunk, and counting it as one would put a 25-
 // message chunk at 25 submitted / 1 accepted — a 4% success rate on a vendor
 // that is perfectly healthy. Latency stays per CALL: it is the vendor's round
@@ -328,6 +346,16 @@ func (p *Process) MonitorSections() map[string]any {
 				underStress = true
 			}
 		}
+		// The rate it is set to and the one it sends at now: lower while a
+		// throttle has it lowered (throttle_mode reduce, 25 Nov 2026).
+		tps := p.tpsNow(cid, now)
+		status := httpVendorStatus(s, now, waiting[cid])
+		if tps.reduced {
+			underStress = true
+			if status == "READY" || status == "IDLE" || status == "ERRORS" {
+				status = "REDUCED"
+			}
+		}
 		if underStress {
 			degraded++
 		}
@@ -335,7 +363,12 @@ func (p *Process) MonitorSections() map[string]any {
 			"cid":              s.cid,
 			"type":             "HTTP",
 			"host":             s.host,
-			"status":           httpVendorStatus(s, now, waiting[cid]),
+			"status":           status,
+			"throttle_mode":    tps.mode,
+			"tps_set":          tps.set,
+			"tps_active":       tps.active,
+			"tps_reduced":      tps.reduced,
+			"tps_state":        tps.state,
 			"state":            string(state),
 			"calls":            s.calls,
 			"submitted":        s.submitted,
@@ -352,6 +385,10 @@ func (p *Process) MonitorSections() map[string]any {
 			"encodings":        copyCounts(s.encodingCounts),
 			"http_statuses":    respCodeNames(s.respCodes),
 		}
+		if login := p.stats.logins[cid]; login.value != "" {
+			row["system_id"] = login.value
+			row["system_id_from"] = login.from
+		}
 		// Session-auth vendors only (Hadal's sessionDetails): is the login
 		// alive, when does it lapse, how often has it had to log in again.
 		if ad := p.stats.active[cid]; ad != nil {
@@ -365,6 +402,9 @@ func (p *Process) MonitorSections() map[string]any {
 		if s.lastError != "" {
 			row["last_error"] = s.lastError
 			row["last_error_at"] = s.lastErrorAt.UTC().Format(time.RFC3339)
+		}
+		if !tps.changedAt.IsZero() {
+			row["tps_changed_at"] = tps.changedAt.UTC().Format(time.RFC3339)
 		}
 		rows = append(rows, row)
 	}

@@ -37,7 +37,7 @@ var (
 	stReceiptCloseRows = RecordStmts.Add("record.receipt.close_many",
 		"INSERT INTO `dlr_<company>_<day>` ("+receiptRowCols+") VALUES "+receiptRowValue, true)
 	stReceiptCloseRefused = RecordStmts.Add("record.receipt.close_many.refused",
-		"SELECT COALESCE(account_id,0), COALESCE(vendor_id,0) FROM `rejects_<company>_<day>` WHERE msg_id=?", true)
+		"SELECT COALESCE(account_id,0), COALESCE(vendor_id,0), LEFT(COALESCE(sender_id,''),20), COALESCE(msg_type,''), COALESCE(bulk_id,0) FROM `rejects_<company>_<day>` WHERE msg_id=?", true)
 )
 
 // RecordStatements is the registry of this file's statements.
@@ -148,15 +148,13 @@ func (s *Store) closeReceiptTable(ctx context.Context, table string, rs []model.
 		msgs := make(map[string]messageOf, len(ids))
 		for _, id := range ids {
 			if r, ok := mts[id]; ok {
-				msgs[id] = messageOf{found: true, account: r.key.account, vendor: r.key.vendor, row: r}
+				msgs[id] = messageOfRow(r)
 				continue
 			}
 			// No MT row: a refusal at submission (a refused duplicate's
 			// receipt hangs on it), else no record at all.
-			var m messageOf
 			start := time.Now()
-			err := tx.QueryRowContext(ctx, "SELECT COALESCE(account_id,0), COALESCE(vendor_id,0) FROM "+rejTable+" WHERE msg_id=?", id).
-				Scan(&m.account, &m.vendor)
+			m, err := readRefusal(ctx, tx, rejTable, id)
 			stReceiptCloseRefused.Observe(time.Since(start), 1)
 			if err == sql.ErrNoRows || isNoSuchTable(err) {
 				continue
@@ -215,18 +213,19 @@ func (s *Store) closeReceiptTable(ctx context.Context, table string, rs []model.
 				done = t.UTC()
 			}
 			vals = append(vals, receiptRowValue)
+			bid, bunits, bleft := bundleArgs(mine, e.BundleID, e.BundleUnits, e.BundleLeft)
 			args = append(args, r.Ref.MsgID, msg.account, receiptSource(e.Source, e.Raw), nz(msg.vendor), nsStr(e.VendorMsgID), nzInt(e.Part), nil,
 				nsStr(status), nsStr(e.Stat),
 				nsStr(trunc(e.ErrorCode, 32)), nsStr(trunc(e.Raw, 512)), final, nsStr(deployment.ID()), done,
-				nz(sell), nz(buy), nsFx(fx), ackAtArg(arrivedAt(e)))
-			d.addReceipt(arrivedAt(e), msg.account, msg.vendor, e.Stat, e.ErrorCode)
+				nz(sell), nz(buy), nsFx(fx), bid, bunits, bleft, ackAtArg(arrivedAt(e)))
+			d.addReceipt(arrivedAt(e), msg.account, msg.vendor, msg.mcc, msg.mnc, msg.sender, msg.msgType, msg.bulk, e.Stat, e.ErrorCode)
 			if mine && msg.row.msgID != "" {
 				row := msg.row
 				row.status = e.Status
 				if fs := e.FinalStatus; fs != "" {
 					row.status = fs
 				}
-				d.addMT(row.key, row.outcome(), 1)
+				d.addMT(row.key, row.closeCounts(closeUnits(e.BundleID, e.BundleUnits)), 1)
 				opened = append(opened, r.Ref.MsgID)
 			}
 		}
@@ -258,7 +257,7 @@ func (s *Store) closeReceiptTable(ctx context.Context, table string, rs []model.
 }
 
 // receiptRowArgs is how many values one receipt row takes (receiptRowCols).
-const receiptRowArgs = 18
+const receiptRowArgs = 21
 
 // MarkOrphansPlaced notes every orphan a re-match pass placed, in ONE
 // transaction (MarkOrphansMatched, the DB worker's: the same statements,

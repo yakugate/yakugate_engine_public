@@ -6,6 +6,7 @@ var _ = settings("Listeners", []setting{
 	{"YAKU_SMPP_ADDR", "SMPP port for clients (default :2775); off = no plain port, TLS only"},
 	{"YAKU_DLR_ADDR", "Port where vendors post delivery receipts (default :8090)"},
 	{"YAKU_MO_ADDR", "Port where vendors post incoming messages (default :8091)"},
+	{"YAKU_PULL_ADDR", "Port where pull vendors fetch their messages (default :8092)"},
 	{"YAKU_ADMIN_ADDR", "Health/admin port of a role: /healthz, /readyz, /status; unset = none"},
 	// One admin port per role (cmd/yakugate useRoleAdminAddr); Describe
 	// says what each is from its name.
@@ -13,12 +14,15 @@ var _ = settings("Listeners", []setting{
 	{"YAKU_ADMIN_ADDR_BACKUP", ""},
 	{"YAKU_ADMIN_ADDR_BILLING", ""},
 	{"YAKU_ADMIN_ADDR_BLACKHOLE", ""},
+	{"YAKU_ADMIN_ADDR_BULK_PREP", ""},
+	{"YAKU_ADMIN_ADDR_BULK_RUN", ""},
 	{"YAKU_ADMIN_ADDR_DB_WORKER", ""},
 	{"YAKU_ADMIN_ADDR_DLR", ""},
 	{"YAKU_ADMIN_ADDR_EXPIRY", ""},
 	{"YAKU_ADMIN_ADDR_HTTP_SERVER", ""},
 	{"YAKU_ADMIN_ADDR_HTTP_VENDOR", ""},
 	{"YAKU_ADMIN_ADDR_MO", ""},
+	{"YAKU_ADMIN_ADDR_PULL_VENDOR", ""},
 	{"YAKU_ADMIN_ADDR_RETENTION", ""},
 	{"YAKU_ADMIN_ADDR_RETRY", ""},
 	{"YAKU_ADMIN_ADDR_SMPP_SERVER", ""},

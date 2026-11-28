@@ -269,6 +269,24 @@ func (p *Process) Run(ctx context.Context) error {
 	mux.HandleFunc("/admin/cache/refresh", p.audited("config.cache_refresh", "cache", adminGate(admin, p.handleCacheRefresh)))         // hook: refresh ALL caches now
 	mux.HandleFunc("/admin/balance/credit", p.audited("config.balance_credit", "balance", adminGate(admin, p.handleBalanceCredit)))    // a manual top-up applied to the live Redis counter, under the caller's row lock
 	mux.HandleFunc("/admin/balance/refresh", p.audited("config.balance_refresh", "balance", adminGate(admin, p.handleBalanceRefresh))) // redis gate: re-seed live balance after a top-up
+	// SMS bundles (18 Nov 2026): the Admin API activates and cancels them here
+	// (one transaction with the live counters), and reads their live units.
+	mux.HandleFunc("/admin/bundles/activate", p.audited("config.bundle_activate", "bundle", adminGate(admin, p.handleBundleActivate)))
+	mux.HandleFunc("/admin/bundles/cancel", p.audited("config.bundle_cancel", "bundle", adminGate(admin, p.handleBundleCancel)))
+	// Renewing (19 Nov 2026): a renewal bought before the bundle ends, and
+	// auto renew on or off.
+	mux.HandleFunc("/admin/bundles/renew", p.audited("config.bundle_renew", "bundle", adminGate(admin, p.handleBundleRenew)))
+	mux.HandleFunc("/admin/bundles/auto-renew", p.audited("config.bundle_auto_renew", "bundle", adminGate(admin, p.handleBundleAutoRenew)))
+	mux.HandleFunc("/admin/bundles/state", adminGate(admin, p.handleBundleState))
+	// Postpaid credit limits (19 Nov 2026, config/0196): an operator's reset
+	// of the count (audited), and the count as it stands (a read, not audited
+	// — as /admin/bundles/state).
+	mux.HandleFunc("/admin/credit/reset", p.audited("config.credit_reset", "credit", adminGate(admin, p.handleCreditReset)))
+	mux.HandleFunc("/admin/credit/state", adminGate(admin, p.handleCreditState))
+	// A bulk campaign's money (19 Nov 2026): held at approval, given back
+	// when it is cancelled or its approval is released (admin_bulk.go).
+	mux.HandleFunc("/admin/bulk/hold", p.audited("campaigns.hold", "campaign", adminGate(admin, p.handleBulkHold)))
+	mux.HandleFunc("/admin/bulk/release", p.audited("campaigns.release", "campaign", adminGate(admin, p.handleBulkRelease)))
 	// Catch-all so a per-account custom send path (e.g. /api/v1/send,
 	// PO 2026-07-22) actually reaches handleSend instead of Go's bare-text
 	// default 404. The exact registrations above still win — ServeMux always
@@ -346,6 +364,10 @@ func (p *Process) Run(ctx context.Context) error {
 	// row per page view or per export batch is exactly the per-read trail the
 	// ruling removed. The single-value /admin/decrypt above keeps its row.
 	mux.HandleFunc("/admin/decrypt/batch", adminGate(admin, p.handleDecryptBatch))
+	// Its twin for sealing (19 Nov 2026, bulk campaigns): the Admin API seals
+	// the rows of an uploaded file of a company whose text is sealed. Same
+	// gate, not audited per call (encrypt_batch.go).
+	mux.HandleFunc("/admin/encrypt/batch", adminGate(admin, p.handleEncryptBatch))
 	// The live campaign window for one text signature (read-only, Redis).
 	mux.HandleFunc("/admin/campaign", adminGate(admin, p.handleCampaign))
 	// Every vendor's state as routing sees it (read-only, memory).

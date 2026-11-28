@@ -25,7 +25,7 @@ const cdlrClaimHead = `SELECT /*+ INDEX(client_dlr idx_cdlr_claim) */ id,account
 // (queue/0048): a record written by its delivery has it.
 const moClaimHead = `SELECT /*+ INDEX(mo_queue idx_mo_claim) */ msg_id,vendor_id,account_id,COALESCE(route_id,0),sender,destination,body,
 		encoding,segments,COALESCE(mcc,''),COALESCE(mnc,''),attempts,received_at,COALESCE(queue_owner,''),
-		COALESCE(company_id,0),COALESCE(priced,'') FROM mo_queue`
+		COALESCE(company_id,0),COALESCE(priced,''),COALESCE(msg_type,'') FROM mo_queue`
 
 // The short codes (and owners) of a vendor's table that hold rows: read by
 // idx_pick's first two columns only, one index dive per pair ("Using index

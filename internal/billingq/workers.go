@@ -73,6 +73,14 @@ func (ws *Workers) SetPace(idle time.Duration, perCheck int) {
 	}
 }
 
+// SetKeepUsed says the booking moves bundles.units_used too (SMS bundles:
+// with Redis, where the live counters are the truth).
+func (ws *Workers) SetKeepUsed(on bool) {
+	for _, w := range ws.all() {
+		w.KeepUsed = on
+	}
+}
+
 func (ws *Workers) all() []*Worker { return append(append([]*Worker{}, ws.sides...), ws.old...) }
 
 // Queue is the queue the live sides are in (the deployment's queue Redis).

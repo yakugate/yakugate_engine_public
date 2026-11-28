@@ -123,6 +123,12 @@ type VendorHealth interface {
 type StatusCodeRow struct {
 	VendorID                    int64
 	Scope, Code, Action, Target string
+	// RetryOn is where a "retry" sends the message (config/0180, 14 Nov
+	// 2026): "next", "same", or "" = as before.
+	RetryOn string
+	// MuteAlert: the row raises no vendor_code event (config/0207, 26 Nov
+	// 2026); its action and its count in Monitoring stay.
+	MuteAlert bool
 }
 
 // VendorReceiptSwitch is a vendor's dlr_code_overrides switch and its cid.
@@ -175,6 +181,10 @@ type MORouteRow struct {
 	CompanyID                           int64
 	Privacy                             string
 	Deployments                         string
+	// OptOutCompany is the account's opt_out_company (config/0195, bulk
+	// campaigns): a STOP blocks the number for the whole company. Read
+	// apart; false on a store without the column.
+	OptOutCompany bool
 }
 
 // MORules is the MO rules and the opt-outs they file.
@@ -187,6 +197,18 @@ type MORules interface {
 	// an unsubscribe the gateway filed.
 	OptOut(ctx context.Context, accountID int64, msisdn, sender string) error
 	OptIn(ctx context.Context, accountID int64, msisdn string) error
+	// OptOutCompany blocks msisdn for the whole company as an unsubscribe
+	// (a company row: company_id set, account_id and sender NULL; one row
+	// per number, made again when lifted); OptInCompany lifts it
+	// (is_disabled = 1). Bulk campaigns, opt_out_company (config/0195).
+	OptOutCompany(ctx context.Context, companyID int64, msisdn, sender string) error
+	OptInCompany(ctx context.Context, companyID int64, msisdn string) error
+	// PromotionalSenders is every sender stored as promotional
+	// (sender_msg_types, config/0183): an incoming message takes the type of
+	// the short code it came in on, for its account. A store without the
+	// table answers its error (the caller then stamps every MO
+	// transactional).
+	PromotionalSenders(ctx context.Context) ([]ApprovedSender, error)
 }
 
 // TrafficConfig is what OpenTrafficConfig built, every part on the config

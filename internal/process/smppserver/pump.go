@@ -39,6 +39,8 @@ type delivery struct {
 	build   func(s *session, next func() uint32) [][]byte
 	done    func(s *session, a answer)
 	dropped func()
+	// wire, when set, is told each PDU sent (the wire log, 12 Nov 2026).
+	wire func(s *session, b []byte)
 }
 
 // answer is what the client said to one delivery (a try, D-140): ok when
@@ -175,6 +177,9 @@ func (u *pump) send(ctx context.Context, q queued) {
 	u.mu.Unlock()
 	sent := time.Now()
 	for _, b := range pdus {
+		if q.d.wire != nil {
+			q.d.wire(u.s, b) // before the send: its answer may come back at once
+		}
 		u.s.send(b)
 	}
 	go func() {

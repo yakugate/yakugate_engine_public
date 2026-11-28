@@ -38,6 +38,15 @@ type auditEntry struct {
 // cannot be accounted for is reported to the operator, who then knows the
 // trail has a gap (the change itself has already been made).
 func (s Store) audit(ctx context.Context, e auditEntry) error {
+	err := s.DB.WriteAudit(ctx, e.row())
+	if err != nil {
+		return fmt.Errorf("saved, but the audit row could not be written: %w", err)
+	}
+	return nil
+}
+
+// row is the entry as the audit trail stores it.
+func (e auditEntry) row() dal.AuditRow {
 	d, err := json.Marshal(e.Detail)
 	if err != nil || e.Detail == nil {
 		d = []byte("{}")
@@ -46,16 +55,12 @@ func (s Store) audit(ctx context.Context, e auditEntry) error {
 	if e.EntityKey != "" {
 		entityID = e.EntityKey
 	}
-	err = s.DB.WriteAudit(ctx, dal.AuditRow{
+	return dal.AuditRow{
 		AccountID: e.AccountID, CompanyID: e.CompanyID, CompanyName: e.CompanyName,
 		Action: e.Action, Summary: e.Summary, Entity: e.Entity, EntityID: entityID,
 		Label: e.Label, Feature: e.Feature, Detail: string(d),
 		Before: jsonText(e.Before), After: jsonText(e.After),
-	})
-	if err != nil {
-		return fmt.Errorf("saved, but the audit row could not be written: %w", err)
 	}
-	return nil
 }
 
 // jsonText is "" (written NULL) for nothing, else the map as JSON text.

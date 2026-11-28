@@ -76,7 +76,14 @@ var (
 		healthDropHead+"?)", false)
 
 	stStatusCodes = TrafficStmts.Add("vendor_status.codes",
-		`SELECT vendor_id, scope, code, action, COALESCE(target_status,'') FROM vendor_status_codes`, false)
+		`SELECT vendor_id, scope, code, action, COALESCE(target_status,''), COALESCE(retry_on,''), COALESCE(mute_alert,0) FROM vendor_status_codes`, false)
+	// A store without config/0207 yet: no row is muted.
+	stStatusCodesNoMute = TrafficStmts.Add("vendor_status.codes_before_0207",
+		`SELECT vendor_id, scope, code, action, COALESCE(target_status,''), COALESCE(retry_on,''), 0 FROM vendor_status_codes`, false)
+	// A store without config/0180 yet: the rows without retry_on, so the
+	// rules still load (losing them would turn every override off).
+	stStatusCodesOld = TrafficStmts.Add("vendor_status.codes_before_0180",
+		`SELECT vendor_id, scope, code, action, COALESCE(target_status,''), '', 0 FROM vendor_status_codes`, false)
 	stStatusSwitches = TrafficStmts.Add("vendor_status.switches",
 		`SELECT id, dlr_code_overrides, COALESCE(cid,'') FROM vendors`, false)
 	stVendorCompanies = TrafficStmts.Add("vendor_group.companies",
@@ -116,6 +123,23 @@ var (
 	stMOOptIn = TrafficStmts.Add("mo.opt_in", `
 		UPDATE blocklist SET is_disabled = 1
 		 WHERE msisdn = ? AND account_id = ? AND source = 'unsub'`, false)
+	// A company's opt-outs (opt_out_company, config/0195): the key
+	// (msisdn, account_id, sender) never meets a row whose account and
+	// sender are NULL, so the row is looked for first.
+	stMOOptOutCompanies = TrafficStmts.Add("mo.opt_out_companies",
+		"SELECT id FROM sms_service_config WHERE opt_out_company <> 0", false)
+	stMOCompanyUnsub = TrafficStmts.Add("mo.company_unsub", `
+		SELECT id FROM blocklist
+		 WHERE msisdn = ? AND company_id = ? AND account_id IS NULL AND sender IS NULL AND source = 'unsub'
+		 ORDER BY id LIMIT 1`, false)
+	stMOCompanyUnsubOn = TrafficStmts.Add("mo.company_unsub_on", `
+		UPDATE blocklist SET is_disabled = 0, reason = ?, expires_at = NULL WHERE id = ?`, false)
+	stMOCompanyOptOut = TrafficStmts.Add("mo.company_opt_out", `
+		INSERT INTO blocklist (msisdn, account_id, company_id, sender, source, reason, is_disabled)
+		VALUES (?, NULL, ?, NULL, 'unsub', ?, 0)`, false)
+	stMOCompanyOptIn = TrafficStmts.Add("mo.company_opt_in", `
+		UPDATE blocklist SET is_disabled = 1
+		 WHERE msisdn = ? AND company_id = ? AND account_id IS NULL AND source = 'unsub'`, false)
 )
 
 // TrafficStatements is the registry of these statements (the lint test).
@@ -311,16 +335,24 @@ func (c *configParts) Prune(ctx context.Context, before time.Time) error {
 // StatusCodes reads every vendor_status_codes row.
 func (c *configParts) StatusCodes(ctx context.Context) ([]dal.StatusCodeRow, error) {
 	rows, err := c.db.QueryContext(ctx, stStatusCodes.SQL)
+	if isUnknownColumn(err, "mute_alert") {
+		rows, err = c.db.QueryContext(ctx, stStatusCodesNoMute.SQL)
+	}
+	if isUnknownColumn(err, "retry_on") {
+		rows, err = c.db.QueryContext(ctx, stStatusCodesOld.SQL)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("vendor_status_codes: %w", err)
 	}
 	var out []dal.StatusCodeRow
 	for rows.Next() {
 		var r dal.StatusCodeRow
-		if err := rows.Scan(&r.VendorID, &r.Scope, &r.Code, &r.Action, &r.Target); err != nil {
+		var mute int64
+		if err := rows.Scan(&r.VendorID, &r.Scope, &r.Code, &r.Action, &r.Target, &r.RetryOn, &mute); err != nil {
 			rows.Close()
 			return nil, err
 		}
+		r.MuteAlert = mute != 0
 		out = append(out, r)
 	}
 	rows.Close()
@@ -413,6 +445,14 @@ func (c *configParts) MORoutes(ctx context.Context) ([]dal.MORouteRow, error) {
 		}
 		return out, err
 	}
+	// Which accounts block a STOP for the whole company (config/0195),
+	// read apart: the rules stand without it.
+	if err := markOptOutCompanies(ctx, c.db, out); err != nil {
+		if out == nil {
+			out = []dal.MORouteRow{}
+		}
+		return out, err
+	}
 	return out, nil
 }
 
@@ -435,4 +475,74 @@ func (c *configParts) OptOut(ctx context.Context, accountID int64, msisdn, sende
 func (c *configParts) OptIn(ctx context.Context, accountID int64, msisdn string) error {
 	_, err := c.db.ExecContext(ctx, stMOOptIn.SQL, msisdn, accountID)
 	return err
+}
+
+// OptOutCompany blocks msisdn for the whole company as an unsubscribe: the
+// company's unsubscribe row for the number made live again, else a new one.
+func (c *configParts) OptOutCompany(ctx context.Context, companyID int64, msisdn, sender string) error {
+	reason := "opted out by SMS to " + sender
+	var id int64
+	err := c.db.QueryRowContext(ctx, stMOCompanyUnsub.SQL, msisdn, companyID).Scan(&id)
+	switch {
+	case err == nil:
+		_, err = c.db.ExecContext(ctx, stMOCompanyUnsubOn.SQL, reason, id)
+	case err == sql.ErrNoRows:
+		_, err = c.db.ExecContext(ctx, stMOCompanyOptOut.SQL, msisdn, companyID, reason)
+	}
+	return err
+}
+
+// OptInCompany disables the company's unsubscribe row for msisdn.
+func (c *configParts) OptInCompany(ctx context.Context, companyID int64, msisdn string) error {
+	_, err := c.db.ExecContext(ctx, stMOCompanyOptIn.SQL, msisdn, companyID)
+	return err
+}
+
+// markOptOutCompanies sets OptOutCompany on the rows of the accounts that
+// set it (config/0195); a store without the column leaves every row off.
+func markOptOutCompanies(ctx context.Context, db *sql.DB, out []dal.MORouteRow) error {
+	rows, err := db.QueryContext(ctx, stMOOptOutCompanies.SQL)
+	if isUnknownColumn(err, "opt_out_company") {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	on := map[int64]bool{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+		on[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for i := range out {
+		out[i].OptOutCompany = on[out[i].AccountID]
+	}
+	return nil
+}
+
+// PromotionalSenders is every sender stored as promotional (config/0183).
+func (c *configParts) PromotionalSenders(ctx context.Context) ([]dal.ApprovedSender, error) {
+	rows, err := c.db.QueryContext(ctx, stRefPromoSenders.SQL)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []dal.ApprovedSender
+	for rows.Next() {
+		var s dal.ApprovedSender
+		if err := rows.Scan(&s.AccountID, &s.Sender); err != nil {
+			return nil, dal.RowsError{Err: err}
+		}
+		out = append(out, s)
+	}
+	if err := rows.Err(); err != nil {
+		return out, dal.RowsError{Err: err}
+	}
+	return out, nil
 }

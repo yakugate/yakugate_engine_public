@@ -17,7 +17,7 @@ import (
 
 // rejectCols are the columns of a refusal, both stages; the last is a time
 // given as Unix seconds with milliseconds.
-const rejectCols = `msg_id,rejected_stage,status,account_id,client_protocol,client_msg_id,request_id,sender_id,msisdn,parts,sent_parts,label,
+const rejectCols = `msg_id,rejected_stage,status,account_id,client_protocol,client_msg_id,request_id,sender_id,msg_type,bulk_id,msisdn,parts,sent_parts,label,
 	reason_code,reason_text,reason_detail,reason_audit,ip_address,vendor_id,vendor_protocol,route_id,attempts,mcc,mnc,queue_owner,
 	deployment_id,body,body_enc,sell_rate_id,buy_rate_id,dlr_sell_rate_id,hlr_sell_rate_id,fx_rate,
 	base_rate,buy_fx_rate,buy_base_rate,hlr_source,no_receipt,failure_receipt_only,rejected_at`
@@ -158,14 +158,19 @@ func (s *Store) writeRejected(ctx context.Context, ms []model.Message, once bool
 						proto = "http"
 					}
 					args = append(args, m.ID, StageAcceptance, string(model.StatusRejected), nz(m.AccountID), proto,
-						nsStr(m.IdempotencyKey), nsStr(m.RequestID), nsStr(m.Sender), nsStr(m.Destination), parts, nil,
+						nsStr(m.IdempotencyKey), nsStr(m.RequestID), nsStr(m.Sender),
+						// The sender's transaction type (hot/0086): '' before login.
+						recMsgType(m),
+						// Its bulk campaign, 0 = live traffic (hot/0088).
+						m.BulkID,
+						nsStr(m.Destination), parts, nil,
 						nsStr(m.Channel), code, nsStr(trunc(text, reasonTextMax)), nil,
 						// Operator-only (hot/0031), kept out of reason_code.
 						nsStr(trunc(m.RejectAudit, 190)), nsStr(m.IPAddress), nil, nil, nil, nil, nsStr(m.MCC), nsStr(m.MNC),
 						nil, dep, nsStr(rejectBody(m)), "plain_text", nil, nil, nil, nil, nil, // the rate ids and fx_rate
 						nil, nil, nil, // base_rate, buy_fx_rate, buy_base_rate: refused before any price
 						m.HLRSource, boolInt(m.NoReceipt), boolInt(m.FailureReceiptOnly), ackAtArg(at))
-					d.addReject(at, m.AccountID, proto.(string), code, int64(parts))
+					d.addReject(at, m.AccountID, m.MCC, m.MNC, m.Sender, recMsgType(m), m.BulkID, proto.(string), code, int64(parts))
 				}
 				if n == 0 {
 					return nil
@@ -222,8 +227,8 @@ func refusalReceipts(ctx context.Context, x dbtx, table string, ms []model.Messa
 		vals = append(vals, receiptRowValue)
 		args = append(args, m.ID, nz(m.AccountID), SourceSystem, nil, nil, nil, nil,
 			string(model.StatusFailed), nsStr(stat), nsStr(trunc(code, 32)),
-			nsStr("told the client stat:"+stat+" err:"+errCode), m.ID, dep, nil, nil, nil, nil, ackAtArg(at))
-		d.addReceipt(at, m.AccountID, 0, stat, code)
+			nsStr("told the client stat:"+stat+" err:"+errCode), m.ID, dep, nil, nil, nil, nil, nil, nil, nil, ackAtArg(at))
+		d.addReceipt(at, m.AccountID, 0, m.MCC, m.MNC, m.Sender, recMsgType(m), m.BulkID, stat, code)
 	}
 	_, err := x.ExecContext(ctx, "INSERT INTO "+table+" ("+receiptRowCols+") VALUES "+strings.Join(vals, ","), args...)
 	return err

@@ -73,6 +73,15 @@ type hadalParam struct {
 	// ValueMapping (the whole value) they are this parameter's own mapping
 	// and change nothing else in the call (ParamMap).
 	VarMappings map[string]map[string]string `json:"varMappings"`
+	// ValueElse / VarElse (25 Nov 2026): "Any other value" — what is sent
+	// when the value is not one ValueMapping (or a variable's list) names;
+	// empty = as it is (parammap.go).
+	ValueElse string            `json:"valueElse"`
+	VarElse   map[string]string `json:"varElse"`
+	// IsLogin (23 Nov 2026): this parameter's value is our login at the
+	// vendor, shown in Monitoring ("System ID / Login"). Read only by
+	// LoginOf; it changes nothing in the call.
+	IsLogin bool `json:"isLogin"`
 }
 
 type hadalIdent struct {
@@ -119,6 +128,8 @@ type hadalConfig struct {
 	// (A call-wide "translate" tried the same morning changed a value in
 	// every parameter at once; it is gone.)
 	BodyVarMappings map[string]map[string]string `json:"bodyVarMappings"`
+	// BodyVarElse (25 Nov 2026): a body variable's "Any other value".
+	BodyVarElse map[string]string `json:"bodyVarElse"`
 }
 
 // hadalBulk mirrors Hadal's bulkSubmission block (GW-15 slice 1).
@@ -214,6 +225,11 @@ var sourceTemplates = map[string]string{
 	// "false", "" not known), the vendor's cid and name
 	"hlr.operator": "operator", "hlr.ported": "ported",
 	"vendor.cid": "vendor", "vendor.name": "vendor_name",
+	// and (2026-11-24) a receipt's message: its account, its transaction
+	// type and how the client sent it (with hlr.*, vendor.*, segments,
+	// encoding and priority above, read from the message's record)
+	"account.id": "account_id", "account.username": "account_username",
+	"msg_type": "msg_type", "channel": "channel",
 }
 
 // tmplFor renders one request param's value template. A missing/unknown source
@@ -454,8 +470,10 @@ func callFromRow(row EndpointRow, role string, wantAliases map[string]string) (C
 		// The parameter's OWN mapping (6 Nov 2026): it changes this
 		// parameter only. It used to be laid over the whole call.
 		pm := ParamMap{Vars: adapterVars(p.VarMappings, role)}
+		pm.VarElse = adapterVarElse(p.VarElse, role, pm.Vars)
 		if len(p.ValueMapping) > 0 {
 			pm.Whole = p.ValueMapping
+			pm.Else = p.ValueElse
 		}
 		if len(pm.Whole) > 0 || len(pm.Vars) > 0 {
 			if call.ParamMaps == nil {
@@ -465,6 +483,7 @@ func callFromRow(row EndpointRow, role string, wantAliases map[string]string) (C
 		}
 	}
 	call.BodyVars = adapterVars(h.BodyVarMappings, role)
+	call.BodyVarElse = adapterVarElse(h.BodyVarElse, role, call.BodyVars)
 	// response extraction: fixed alias vocabulary -> adapter names
 	for _, rp := range h.Response.Params {
 		name := rp.Alias

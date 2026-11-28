@@ -119,6 +119,7 @@ func (p *Process) systemMenu(ctx context.Context, sc *bufio.Scanner) bool {
 			item("4", "Console password   change it, or set the three security questions"),
 			item("5", "Deployments where clients connect: the HTTP address and SMPP host and ports customers are told"),
 			item("6", "Receipts    the default receipt policy: what a client is told where its account has no rule"),
+			item("7", "Search keys for past days   give the day tables made before 25 Nov 2026 the new search keys"),
 			item("0", "Back"),
 		})
 		if !ok || choice == "0" {
@@ -145,6 +146,8 @@ func (p *Process) systemMenu(ctx context.Context, sc *bufio.Scanner) bool {
 			p.deploymentsMenu(ctx, sc)
 		case "6":
 			p.receiptDefaultMenu(ctx, sc)
+		case "7":
+			p.dayKeysMenu(ctx, sc)
 		case "":
 		default:
 			p.errf("  %q is not one of the choices.\n\n", choice)

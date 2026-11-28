@@ -139,7 +139,7 @@ func (p *Process) moRuleMenu(ctx context.Context, sc *bufio.Scanner, id int64) {
 		} else {
 			opts = append(opts, item("2", "Turn it off — matching messages fall through to the next rule"))
 		}
-		opts = append(opts, item("3", "Delete it"), item("0", "Back"))
+		opts = append(opts, item("3", "Delete it"), item("4", "Cards per short code"), item("0", "Back"))
 		choice, ok := p.choose(sc, "Choose", "", opts)
 		if !ok {
 			return
@@ -197,6 +197,8 @@ func (p *Process) moRuleMenu(ctx context.Context, sc *bufio.Scanner, id int64) {
 			default:
 				p.printf("  Left alone.\n")
 			}
+		case "4":
+			p.ruleSenderCards(ctx, sc, r.ID)
 		case "0", "":
 			return
 		default:

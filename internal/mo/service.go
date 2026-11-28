@@ -23,6 +23,7 @@ import (
 	"github.com/yakugate/yakugate/internal/msisdn"
 	"github.com/yakugate/yakugate/internal/netcode"
 	"github.com/yakugate/yakugate/internal/platform/logging"
+	"github.com/yakugate/yakugate/internal/wire"
 	"github.com/yakugate/yakugate/lib/encoding"
 )
 
@@ -84,7 +85,10 @@ type route struct {
 	// Opt-out handling for the owning account (config/0095). Cached with the
 	// route because an MO already resolves to a route, so honouring STOP costs
 	// no extra lookup on the inbound path.
-	optOutMode     string // "customer" (default, deliver only) or "gateway"
+	optOutMode string // "customer" (default, deliver only) or "gateway"
+	// optOutCompany (opt_out_company, config/0195): a STOP blocks the number
+	// for the whole company, not the account alone.
+	optOutCompany  bool
 	optOutKeywords string
 	optInKeywords  string
 	// The owning company and its message-privacy setting (companies.
@@ -127,6 +131,21 @@ type Inbound struct {
 	// Transport is how the vendor gave it to us: smpp (a deliver_sm) or http
 	// (its MO door) — the record's vendor_protocol (issue 17).
 	Transport model.Transport
+	// WireTokens name the wire log rows its role holds for it — each part's
+	// deliver_sm, or the door's HTTP call (wire.Hold) — released with the
+	// MO once it is filed. Empty = none.
+	WireTokens []string
+}
+
+// privacyOf is a route's company privacy as the wire log reads it.
+func privacyOf(p string) model.Privacy {
+	switch p {
+	case "all_encrypted":
+		return model.PrivacyEncrypted
+	case "pii_masked":
+		return model.PrivacyMasked
+	}
+	return model.PrivacyPlain
 }
 
 // Service resolves + stages MO. Routes are cached and refreshed by Reload.
@@ -137,6 +156,10 @@ type Service struct {
 	log   Logger
 	mu    sync.RWMutex
 	rts   []route
+	// promo are the senders stored as promotional, by account
+	// (sender_msg_types, config/0183), read with the rules: an incoming
+	// message takes its short code's type for its account.
+	promo map[int64]map[string]bool
 	// emptied remembers the rule changes already said to leave an address
 	// empty (warnEmpty), so each is logged once.
 	emptied sync.Map
@@ -202,7 +225,8 @@ func (s *Service) Reload(ctx context.Context) error {
 	for _, row := range rows {
 		r := route{id: row.ID, accountID: row.AccountID, username: row.Username, priority: row.Priority,
 			vendorID: row.VendorID, optOutMode: row.OptOutMode, optOutKeywords: row.OptOutWords,
-			optInKeywords: row.OptInWords, companyID: row.CompanyID, privacy: row.Privacy}
+			optInKeywords: row.OptInWords, companyID: row.CompanyID, privacy: row.Privacy,
+			optOutCompany: row.OptOutCompany}
 		recv, kw, snd := row.Receiver, row.Keyword, row.Sender
 		mccmncs, deps := row.MCCMNCs, row.Deployments
 		// Forgiving, as everywhere the engine reads placement: an unreadable
@@ -230,10 +254,41 @@ func (s *Service) Reload(ctx context.Context) error {
 		out = append(out, r)
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].priority < out[j].priority })
+	promo := s.readPromoSenders(ctx)
 	s.mu.Lock()
 	s.rts = out
+	s.promo = promo
 	s.mu.Unlock()
 	return readErr
+}
+
+// readPromoSenders reads the promotional senders. A store without
+// config/0183, or a read that failed, gives none: every MO is then stamped
+// transactional, as an older engine records it.
+func (s *Service) readPromoSenders(ctx context.Context) map[int64]map[string]bool {
+	rows, err := s.rules.PromotionalSenders(ctx)
+	if err != nil && rows == nil {
+		return nil
+	}
+	out := map[int64]map[string]bool{}
+	for _, r := range rows {
+		if out[r.AccountID] == nil {
+			out[r.AccountID] = map[string]bool{}
+		}
+		out[r.AccountID][r.Sender] = true
+	}
+	return out
+}
+
+// msgTypeOf is the transaction type of an incoming message: its short code's
+// for its account (model.MsgPromotional or model.MsgTransactional).
+func (s *Service) msgTypeOf(accountID int64, shortCode string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.promo[accountID][shortCode] {
+		return model.MsgPromotional
+	}
+	return model.MsgTransactional
 }
 
 // Ingest resolves the owning client for an MO and stages it. Returns the assigned
@@ -270,12 +325,15 @@ func (s *Service) Ingest(ctx context.Context, in Inbound) (msgID string, staged 
 		RouteID:     r.id,
 		Sender:      out.Source,
 		Destination: out.Dest,
-		Body:        out.Text,
-		Encoding:    orEnc(out.Encoding),
-		Segments:    max(in.Segments, 1),
-		MCC:         in.MCC,
-		MNC:         in.MNC,
-		Transport:   in.Transport, // how it reached us (the record's vendor_protocol)
+		// The type of the short code it came in on, for its account
+		// (config/0183).
+		MsgType:   s.msgTypeOf(r.accountID, out.Dest),
+		Body:      out.Text,
+		Encoding:  orEnc(out.Encoding),
+		Segments:  max(in.Segments, 1),
+		MCC:       in.MCC,
+		MNC:       in.MNC,
+		Transport: in.Transport, // how it reached us (the record's vendor_protocol)
 		// The deployment that delivers it to the client (D-121).
 		QueueOwner: r.deliverer(),
 	}
@@ -288,15 +346,38 @@ func (s *Service) Ingest(ctx context.Context, in Inbound) (msgID string, staged 
 	// opt-out we could not record is a compliance problem to chase, but
 	// dropping the customer's inbound message on the floor because of it would
 	// be a second, larger one.
-	if r.optOutMode == "gateway" {
+	// The company switch (opt_out_company) turns STOP handling on by itself:
+	// no screen sets optout_mode, so an account that ticks "a STOP blocks the
+	// number for the whole company" means the gateway acts on STOP (Saleem's
+	// ruling, 24 Nov 2026, NEWA-F4).
+	if r.optOutMode == "gateway" || (r.optOutCompany && r.companyID != 0) {
 		switch ReadIntent(in.Text, r.optOutKeywords, r.optInKeywords) {
 		case IntentOptOut:
+			// The account set its STOP to block the whole company (bulk
+			// campaigns, config/0195): one company row instead.
+			if r.optOutCompany && r.companyID != 0 {
+				if err := RecordCompanyOptOut(ctx, s.rules, r.companyID, in.Source, in.Dest); err != nil && s.log != nil {
+					s.log.Printf("opt-out for company %d (account %d) not recorded: %v", r.companyID, r.accountID, err)
+				} else if s.log != nil {
+					s.log.Printf("opt-out recorded: no account of company %d will send to this subscriber", r.companyID)
+				}
+				break
+			}
 			if err := RecordOptOut(ctx, s.rules, r.accountID, in.Source, in.Dest); err != nil && s.log != nil {
 				s.log.Printf("opt-out for account %d not recorded: %v", r.accountID, err)
 			} else if s.log != nil {
 				s.log.Printf("opt-out recorded: account %d will no longer send to this subscriber", r.accountID)
 			}
 		case IntentOptIn:
+			if r.optOutCompany && r.companyID != 0 {
+				if err := RecordCompanyOptIn(ctx, s.rules, r.companyID, in.Source); err != nil && s.log != nil {
+					s.log.Printf("opt-in for company %d (account %d) not recorded: %v", r.companyID, r.accountID, err)
+				} else if s.log != nil {
+					s.log.Printf("opt-in recorded: company %d may send to this subscriber again", r.companyID)
+				}
+				// An opt-out the account filed before the switch is lifted
+				// too: the subscriber asked to hear from it again.
+			}
 			if err := RecordOptIn(ctx, s.rules, r.accountID, in.Source); err != nil && s.log != nil {
 				s.log.Printf("opt-in for account %d not recorded: %v", r.accountID, err)
 			} else if s.log != nil {
@@ -326,9 +407,17 @@ func (s *Service) Ingest(ctx context.Context, in Inbound) (msgID string, staged 
 	// delivery when the client takes it first); booked once it is taken in.
 	billCo, bill := s.bill.PriceMO(ctx, &queued)
 	if err := s.stage.StageMO(ctx, queued); err != nil {
+		// Not taken in: the bundle units its price took go back.
+		s.bill.GiveBackUnbooked(ctx, bill)
 		return "", false, err
 	}
 	s.bill.Book(ctx, billCo, bill)
+	// The wire log's rows for it (each part's deliver_sm, or the door's
+	// call) go under the MO.
+	if len(in.WireTokens) > 0 {
+		wire.Release(in.WireTokens, wire.Matched{MsgID: m.ID, CompanyID: m.CompanyID, AccountID: m.AccountID,
+			Kind: dal.WireMO, Privacy: privacyOf(r.privacy)})
+	}
 	// On the incoming log from the moment we take it in (2026-09-16), in the
 	// form it was staged in — sealed for an encrypted company, as the record
 	// has always been. Delivery then settles its status instead of creating
@@ -461,7 +550,8 @@ func (s *Service) RecordIncomplete(ctx context.Context, hot HotWriter, in Inboun
 		AccountID: r.accountID, CompanyID: r.companyID, Username: r.username, RouteID: r.id,
 		Sender: out.Source, Destination: out.Dest, Body: out.Text, Encoding: orEnc(out.Encoding),
 		Segments: max(got, 1), MCC: in.MCC, MNC: in.MNC, Transport: in.Transport,
-		Status: model.StatusExpired, ErrorCode: "INCOMPLETE_PARTS",
+		MsgType: s.msgTypeOf(r.accountID, out.Dest), // its short code's (config/0183)
+		Status:  model.StatusExpired, ErrorCode: "INCOMPLETE_PARTS",
 	}
 	if r.privacy == "all_encrypted" && m.Body != "" {
 		if s.seal == nil {
@@ -474,6 +564,10 @@ func (s *Service) RecordIncomplete(ctx context.Context, hot HotWriter, in Inboun
 	}
 	if s.log != nil {
 		s.log.Printf("mo from %s to %s for account %d: %s — recorded expired, not delivered", in.Source, in.Dest, r.accountID, why)
+	}
+	if len(in.WireTokens) > 0 {
+		wire.Release(in.WireTokens, wire.Matched{MsgID: m.ID, CompanyID: m.CompanyID, AccountID: m.AccountID,
+			Kind: dal.WireMO, Privacy: privacyOf(r.privacy)})
 	}
 	return hot.Write(ctx, m)
 }

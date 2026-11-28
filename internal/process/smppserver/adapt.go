@@ -176,7 +176,11 @@ func priorityFromFlag(f byte) int {
 	case 2, 3:
 		return 1 // OTP/highest
 	default:
-		return 9 // default/bulk
+		// 0 (what most clients send) and anything else: none of its own —
+		// the enqueue stage's default (5) applies, so live SMPP traffic goes
+		// before bulk campaigns (9), as live HTTP does (review, 19 Nov 2026;
+		// it was 9 here).
+		return 0
 	}
 }
 

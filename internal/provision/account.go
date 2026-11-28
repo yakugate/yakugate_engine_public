@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/yakugate/yakugate/internal/billing"
 	"github.com/yakugate/yakugate/internal/dal"
 	"github.com/yakugate/yakugate/internal/deployment"
 	"github.com/yakugate/yakugate/internal/senderid"
@@ -27,6 +28,9 @@ type Account struct {
 	// Optional, with the column's own default when left empty.
 	ChargePoint   string // acceptance | submit | delivery
 	MultipartMode string // udh | tlv (sar, payload, message_payload mean tlv)
+	// BundleUse is how it pays (config/0192, CleanBundleUse): bundle_first
+	// (empty), bundle_only or balance_only.
+	BundleUse string
 
 	// Deployments is which gateways serve this account and its rate on each
 	// (config/0122 + config/0123). Choosing is MANDATORY, exactly as it is in
@@ -109,6 +113,10 @@ func (s Store) CreateAccount(ctx context.Context, a Account) (int64, error) {
 	if err := ValidateAccount(a); err != nil {
 		return 0, err
 	}
+	use, err := CleanBundleUse(a.BundleUse)
+	if err != nil {
+		return 0, err
+	}
 	// Mandatory once a deployment exists, and refusing an id nobody
 	// registered — the same two rules the Admin API applies. A provision rule
 	// must never be looser than the door that manages the same table.
@@ -177,6 +185,12 @@ func (s Store) CreateAccount(ctx context.Context, a Account) (int64, error) {
 	id, err := s.DB.InsertAccount(ctx, row)
 	if err != nil {
 		return 0, fmt.Errorf("create the account: %w", err)
+	}
+	// How it pays, when not the column's default (config/0192).
+	if use != "" && use != billing.BundleFirst {
+		if err := s.DB.SetAccountBundleUse(ctx, id, use); err != nil {
+			return id, fmt.Errorf("account #%d was made, but how it pays (%s) was not written: %w", id, use, err)
+		}
 	}
 	// The dialect row is created by a trigger (config/0021), so there is no
 	// implicit "no row = native" state to get wrong here.
@@ -252,14 +266,23 @@ func (s Store) assertSellingCompany(ctx context.Context, companyID int64) error 
 // answer to "stop this customer now"; deleting is not, and the console offers
 // this first for that reason.
 //
-// A switch that really moved is written to the audit trail as the Admin API
-// writes it: action accounts.update, after_data naming is_disabled. That row
-// is how "Clear abuse" knows a PERSON switched the account off and leaves it
-// off. The console wrote none, so an account the abuse monitor had suspended
-// and a person then switched on and off again here was switched back on by
-// the next "Clear abuse" (QA 2026-10-08, B-07). A switch to what the account
-// already is is written too: it is still a person's own decision.
-func (s Store) SetAccountDisabled(ctx context.Context, id int64, disabled bool) error {
+// The switch says why (customer scope PF-04, 18 Nov 2026): CleanStatusReason —
+// a reason to switch off, an optional note either way.
+//
+// It is written to the audit trail as the Admin API writes it: action
+// accounts.disabled / accounts.enabled (accounts.update before 18 Nov),
+// after_data naming is_disabled, detail {fields, reason, note, from, to,
+// source}. That row is how "Clear abuse" knows a PERSON switched the account
+// off and leaves it off (QA 2026-10-08, B-07), and since 18 Nov it is the
+// account's status history and the active / suspended report — so it is
+// written in the switch's own transaction: a switch whose row cannot be
+// written does not happen. A switch to what the account already is is
+// written too: it is still a person's own decision.
+func (s Store) SetAccountDisabled(ctx context.Context, id int64, disabled bool, reason, note string) error {
+	reason, note, err := CleanStatusReason(disabled, reason, note)
+	if err != nil {
+		return err
+	}
 	row, err := s.DB.AccountForSwitch(ctx, id)
 	if errors.Is(err, dal.ErrNoRows) {
 		return refusef("there is no account #%d", id)
@@ -268,24 +291,62 @@ func (s Store) SetAccountDisabled(ctx context.Context, id int64, disabled bool) 
 		return fmt.Errorf("read account %d: %w", id, err)
 	}
 	username, companyID, company, was := row.Username, row.CompanyID, row.Company, row.Disabled
-	if err := s.DB.SetAccountDisabled(ctx, id, boolInt(disabled)); err != nil {
-		return fmt.Errorf("update account %d: %w", id, err)
+	action, verb := "accounts.enabled", "Switched on"
+	if disabled {
+		action, verb = "accounts.disabled", "Switched off"
 	}
-	// Written whether or not the switch moved, as the Admin API writes a
-	// save that names is_disabled (go-live test 18 Oct 2026, P10 D7; its
-	// http/crud.js auditSent): a person who switches off an account the
-	// abuse monitor has already suspended changes no value, and without this
-	// row "Clear abuse" would take the suspension as the only reason it is
-	// off and switch it back on.
-	return s.audit(ctx, auditEntry{
-		Action: "accounts.update", Entity: "account", Feature: "accounts", EntityID: id,
+	summary := verb + " account " + username + " from the console"
+	if reason != "" {
+		summary += " — " + StatusReasonWords(reason)
+	}
+	if note != "" {
+		summary += ": " + note
+	}
+	e := auditEntry{
+		Action: action, Entity: "account", Feature: "accounts", EntityID: id,
 		AccountID: id, CompanyID: companyID, CompanyName: company,
 		Label:   username,
-		Summary: "Updated account " + username + " from the console",
-		Detail:  map[string]any{"fields": []string{"is_disabled"}},
-		Before:  map[string]any{"is_disabled": was},
-		After:   map[string]any{"is_disabled": boolInt(disabled)},
+		Summary: summary,
+		Detail: map[string]any{"fields": []string{"is_disabled"}, "reason": nullIfEmpty(reason), "note": nullIfEmpty(note),
+			"from": statusWord(was != 0), "to": statusWord(disabled), "source": "console"},
+		Before: map[string]any{"is_disabled": was},
+		After:  map[string]any{"is_disabled": boolInt(disabled)},
+	}
+	err = dal.WithTx(ctx, s.DB, func(tx dal.ConfigTx) error {
+		if err := tx.SetAccountDisabled(ctx, id, boolInt(disabled)); err != nil {
+			return fmt.Errorf("update account %d: %w", id, err)
+		}
+		if err := tx.WriteAudit(ctx, e.row()); err != nil {
+			return fmt.Errorf("account %d left as it was: its audit row could not be written: %w", id, err)
+		}
+		return nil
 	})
+	return err
+}
+
+// StatusReasonWords is a stored reason in words ("non_payment" -> "non-payment").
+func StatusReasonWords(reason string) string {
+	switch reason {
+	case "customer_request":
+		return "customer request"
+	case "non_payment":
+		return "non-payment"
+	}
+	return reason
+}
+
+func statusWord(disabled bool) string {
+	if disabled {
+		return "disabled"
+	}
+	return "enabled"
+}
+
+func nullIfEmpty(v string) any {
+	if v == "" {
+		return nil
+	}
+	return v
 }
 
 // CompanyRow is one company, for the picker an account needs.
@@ -373,6 +434,10 @@ type AccountDetail struct {
 	// The account's SMPP windows (smppwindow.go): smpp_config.window_size and
 	// .deliver_window; 0 = the gateway's own.
 	AcceptWindow, DeliverWindow int
+	// BundleUse is how it pays (config/0192; billing.NormalBundleUse);
+	// HasBundleUse false on a store without the column (bundle first).
+	BundleUse    string
+	HasBundleUse bool
 }
 
 // GetAccount reads one account in full. Credential material is reported as
@@ -409,6 +474,11 @@ func (s Store) GetAccount(ctx context.Context, id int64) (AccountDetail, error) 
 	_ = json.Unmarshal([]byte(smppCfg), &sc)
 	d.SystemID, d.MultipartMode = sc.SystemID, sc.Multipart
 	d.AcceptWindow, d.DeliverWindow = smppWindowsOf(smppCfg)
+	use, have, err := s.DB.AccountBundleUse(ctx, id)
+	if err != nil && !errors.Is(err, dal.ErrNoRows) {
+		return d, fmt.Errorf("read account %d's bundle use: %w", id, err)
+	}
+	d.BundleUse, d.HasBundleUse = billing.NormalBundleUse(use), have
 	if dedupe.Valid {
 		d.DedupeTTL = strconv.FormatInt(dedupe.Int64, 10) + "s"
 	} else {
@@ -437,7 +507,7 @@ func AccountFields() []Field {
 		{Key: "spam_strict", Label: "Strict spam check", Kind: "bool",
 			Hint: "also catch spellings like l0an or c.a.s.i.n.o"},
 		{Key: "allowed_senders", Label: "Allowed senders", Kind: "text",
-			Hint: `the senders this account may send with, separated by commas: "BRAND, 8123". "*" allows any sender, and so does an EMPTY list. Its approved sender IDs count too`},
+			Hint: `the senders this account may send with, separated by commas: "BRAND, 8123". "*" allows any sender, and so does an EMPTY list. Its approved sender IDs count too. A NEW sender needs its transaction type: "PROMO:promotional, 8123:transactional"`},
 		{Key: "default_sender", Label: "Default sender", Kind: "text",
 			Hint: "sent with when a message has no sender, a badly formed one, or one not allotted to this account. Must be one of the account's senders; empty clears it"},
 		// Last (D-137), so the numbers of the settings above stay.
@@ -454,6 +524,15 @@ func AccountFields() []Field {
 			Hint: "submits one SMPP bind may have unanswered. Any whole number above 0; none = the gateway's own (YAKU_SMPP_WINDOW, 16)"},
 		{Key: "deliver_window", Label: "Delivery window", Kind: "text",
 			Hint: "receipts and incoming messages one SMPP bind may have unanswered, one setting for both. Any whole number above 0; none = the gateway's own (YAKU_SMPP_DELIVER_WINDOW, 64)"},
+		// Last (12 Nov 2026), so the numbers above stay. The Admin API's
+		// rule (accountRoutes.js wire_log, operators only): change together.
+		{Key: "wire_log", Label: "Keep wire log", Kind: "bool",
+			Hint: "yes = every SMPP PDU and HTTP request and answer between this client and us is kept (its submits, refusals, receipts and MO), shown on each message. Heavy: on only while needed"},
+		// Last (19 Nov 2026), so the numbers above stay; a billing setting
+		// beside the charge point in meaning (bundleuse.go; the Admin API's
+		// services/bundleUse.js — change together).
+		{Key: "bundle_use", Label: bundleUseLabel, Kind: "choice", Choices: BundleUseChoices(),
+			Hint: "bundle first = an active bundle that covers the message pays first, then the balance; bundle only = bundle units only, taken when the message is accepted whatever the charge point, and a message no bundle covers in full is refused; balance only = bundles are never used for this account"},
 	}
 }
 
@@ -476,6 +555,10 @@ func (s Store) UpdateAccount(ctx context.Context, id int64, key, value string) e
 	// An SMPP window: judged on its own (smppwindow.go).
 	if _, ok := smppWindowKeys[key]; ok {
 		return s.setSMPPWindow(ctx, cur, key, value)
+	}
+	// How it pays: judged on its own (bundleuse.go).
+	if key == "bundle_use" {
+		return s.setBundleUse(ctx, cur, value)
 	}
 	// Build the account as it WOULD be and run the same rules, so an edit can
 	// never reach a state creation would have refused.
@@ -512,7 +595,7 @@ func (s Store) UpdateAccount(ctx context.Context, id int64, key, value string) e
 		want.HTTP = truthy(value)
 	case "smpp":
 		want.SMPP = truthy(value)
-	case "spam_check", "spam_strict", "default_sender":
+	case "spam_check", "spam_strict", "default_sender", "wire_log":
 		// Not part of Account: nothing in ValidateAccount depends on them.
 	default:
 		return refusef("%q is not a setting on an account", key)
@@ -578,6 +661,8 @@ func (s Store) UpdateAccount(ctx context.Context, id int64, key, value string) e
 		err = s.DB.SetAccountHTTP(ctx, id, boolInt(want.HTTP))
 	case "smpp":
 		err = s.DB.SetAccountSMPP(ctx, id, boolInt(want.SMPP))
+	case "wire_log":
+		err = s.DB.SetAccountWireLog(ctx, id, boolInt(truthy(value)))
 	case "spam_check":
 		err = s.DB.SetAccountSpamCheck(ctx, id, boolInt(truthy(value)))
 	case "spam_strict":

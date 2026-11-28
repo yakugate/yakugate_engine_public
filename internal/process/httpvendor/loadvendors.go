@@ -7,11 +7,11 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/yakugate/yakugate/internal/attemptcap"
 	"github.com/yakugate/yakugate/internal/dal"
 	"github.com/yakugate/yakugate/internal/deployment"
 	dlrsvc "github.com/yakugate/yakugate/internal/dlr"
 	"github.com/yakugate/yakugate/internal/queues"
+	"github.com/yakugate/yakugate/internal/throttlectl"
 	"github.com/yakugate/yakugate/internal/vendors/httpadapter"
 )
 
@@ -61,9 +61,12 @@ func (p *Process) settingsChanged(ctx context.Context) bool {
 // survives this 30s rebuild and is reused by every instance; a vendor that
 // LEFT the active set (deactivated/removed) has its session revoked.
 func (p *Process) loadVendors(ctx context.Context) {
-	// The most times a message may be sent, for the claim (attemptcap): read
-	// with the vendors, so a changed max_attempts applies at the next reload.
-	attemptcap.Apply(ctx, p.engine().VendorSends, p.queue, p.log.Printf)
+	// Every routing rule's retries, read with the vendors, so a changed rule
+	// applies at the next reload (they replaced the vendors' max_attempts,
+	// 16 Nov 2026). A read that fails keeps the last ones.
+	if err := p.retries.Load(ctx, p.engine().VendorSends, p.log.Printf); err != nil {
+		p.log.Printf("routing rules' retries not read: %v — the ones read last apply", err)
+	}
 	// The vendors' companies, for matching receipts (vendorgroup).
 	if err := p.groups.Load(ctx, p.traffic.VendorCompanies()); err != nil {
 		p.log.Printf("vendor companies for receipts: %v", err)
@@ -94,6 +97,11 @@ func (p *Process) loadVendors(ctx context.Context) {
 		// retired — and a vendor with no rate here is uncapped on this box.
 		deps, _ := deployment.Parse(deployJSON)
 		va.submitTPS = deps.Rate(deployment.ID(), deployment.MT)
+		// What a throttle row does (25 Nov 2026): hold its sends for its
+		// throttle_pause_sec (0 = no hold; it was a fixed second), or lower
+		// its rate (protocol_config.throttle_mode reduce).
+		va.throttle = throttlectl.Parse(r.ProtocolConfig, r.ThrottlePauseSec)
+		va.ctl = p.throttleCtl(va.cid, va.throttle, va.submitTPS)
 		// This vendor sends its own ACCEPTD, so the gateway does not add one
 		// of its own at submit (PO 2026-09-23: the vendor's wins).
 		va.ownIntermediateDLR = ownIntermediate != 0
@@ -110,7 +118,7 @@ func (p *Process) loadVendors(ctx context.Context) {
 			Endpoints map[string]int64 `json:"endpoints"`
 		}
 		if err := json.Unmarshal([]byte(cfgJSON), &refs); err == nil && refs.Endpoints["send"] != 0 {
-			hp, err := p.profileFromEndpointRefs(ctx, refs.Endpoints)
+			hp, login, loginFrom, err := p.profileFromEndpointRefs(ctx, refs.Endpoints)
 			if err != nil {
 				// The vendor named in the text too: on the console only the
 				// text is printed (P4-3).
@@ -119,6 +127,7 @@ func (p *Process) loadVendors(ctx context.Context) {
 				return
 			}
 			prof = hp
+			va.login, va.loginFrom = login, loginFrom
 			va.batch, va.concurrency = p.sendKnobs(ctx, refs.Endpoints["send"])
 			va.breaker = p.sendBreaker(ctx, refs.Endpoints["send"])
 		} else if err := json.Unmarshal([]byte(cfgJSON), &prof); err != nil || prof.Send.URL == "" {
@@ -205,10 +214,15 @@ func (p *Process) loadVendors(ctx context.Context) {
 		}
 	}
 	active := make(map[string]*httpadapter.Adapter, len(out))
+	logins := make(map[string]vendorLogin, len(out))
 	for _, va := range out {
 		active[va.cid] = va.ad
+		if va.login != "" {
+			logins[va.cid] = vendorLogin{value: va.login, from: va.loginFrom}
+		}
 	}
 	p.stats.setActive(active)
+	p.stats.setLogins(logins)
 	p.loadedAt = time.Now()
 	// A vendor that sends under a session gets it now, not at its first
 	// message (sessions.go).
@@ -272,16 +286,16 @@ func (p *Process) loadEndpointRow(ctx context.Context, id int64) (httpadapter.En
 // profileFromEndpointRefs hydrates a vendor Profile from its referenced rows
 // (GW-15). send is required; poll optional; the login row comes from the send
 // row's config.session_endpoint_id.
-func (p *Process) profileFromEndpointRefs(ctx context.Context, refs map[string]int64) (httpadapter.Profile, error) {
+func (p *Process) profileFromEndpointRefs(ctx context.Context, refs map[string]int64) (httpadapter.Profile, string, httpadapter.LoginFrom, error) {
 	send, err := p.loadEndpointRow(ctx, refs["send"])
 	if err != nil {
-		return httpadapter.Profile{}, err
+		return httpadapter.Profile{}, "", httpadapter.LoginFrom{}, err
 	}
 	var login *httpadapter.EndpointRow
 	if sid, ok := send.Config["session_endpoint_id"].(float64); ok && sid != 0 {
 		l, err := p.loadEndpointRow(ctx, int64(sid))
 		if err != nil {
-			return httpadapter.Profile{}, fmt.Errorf("login row: %w", err)
+			return httpadapter.Profile{}, "", httpadapter.LoginFrom{}, fmt.Errorf("login row: %w", err)
 		}
 		login = &l
 	}
@@ -289,12 +303,17 @@ func (p *Process) profileFromEndpointRefs(ctx context.Context, refs map[string]i
 	if pid := refs["poll"]; pid != 0 {
 		pl, err := p.loadEndpointRow(ctx, pid)
 		if err != nil {
-			return httpadapter.Profile{}, fmt.Errorf("poll row: %w", err)
+			return httpadapter.Profile{}, "", httpadapter.LoginFrom{}, fmt.Errorf("poll row: %w", err)
 		}
 		poll = &pl
 	}
 	// Poll raw-status mapping stays passthrough-lowercase until a per-vendor
 	// status vocabulary table is wired here (vendor_status_codes models SMPP
 	// command_status, not HTTP poll strings) — recorded in the GW-15 entry.
-	return httpadapter.ProfileFromEndpoints(send, login, poll, nil)
+	prof, err := httpadapter.ProfileFromEndpoints(send, login, poll, nil)
+	// Our login at the vendor, for Monitoring (23 Nov 2026): the parameter
+	// ticked on the send call or its login call, else Basic auth. Shown as
+	// sent: a call's values are not resolved as references.
+	value, from := httpadapter.LoginOf(send, login)
+	return prof, value, from, err
 }

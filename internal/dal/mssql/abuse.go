@@ -758,16 +758,27 @@ func (w *AbuseWindows) read() *sql.DB { return abuseHotReader(w.hot, w.rd) }
 
 // abuseMTWhere is the family-correct "this row is a countable MT accept"
 // predicate: the legacy records_* tables mix directions and statuses; an mt_
-// table is the MT family.
+// table is the MT family. Of an mt_ table only live traffic counts: a bulk
+// campaign's messages are left out (abuseLiveOnly).
 func abuseMTWhere(table string) string {
 	if billingstore.TableFamily(table) == billingstore.KindMT {
-		return "1=1"
+		return abuseLiveOnly
 	}
 	return "direction = 'MT' AND status <> 'rejected'"
 }
 
+// abuseLiveOnly keeps a window to live traffic (bulk campaigns, Saleem 19
+// Nov 2026: "the abuse monitor skips campaigns"; MySQL's liveOnly): a
+// campaign's messages (bulk_id, hot/0088) are never judged as an account's
+// abuse. A day table made before hot/0088 has no bulk_id and holds no
+// campaign message: query reads it with 1 = 1.
+const abuseLiveOnly = "bulk_id = 0"
+
 func (w *AbuseWindows) query(ctx context.Context, q string, args ...any) (*sql.Rows, error) {
 	rows, err := w.read().QueryContext(ctx, q, args...)
+	if err != nil && strings.Contains(q, abuseLiveOnly) && recNoBulkColumn(err) {
+		rows, err = w.read().QueryContext(ctx, strings.ReplaceAll(q, abuseLiveOnly, "1 = 1"), args...)
+	}
 	return rows, mysqlCoded(err)
 }
 

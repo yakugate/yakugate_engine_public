@@ -146,6 +146,12 @@ func (s *Service) closedBy(ctx context.Context, j *closeJob, mine bool) bool {
 		j.booked = true
 		s.book(ctx, j.company, j.bs)
 	}
+	if !mine && !j.booked {
+		// Another receipt closed it: what this one worked out is not
+		// booked, and the bundle units it took go back.
+		j.booked = true
+		s.giveBackUnbooked(ctx, j.bs)
+	}
 	if !mine {
 		// Final already: another receipt closed it a moment ago. This
 		// one is kept (its row) and changes nothing — no second verdict,

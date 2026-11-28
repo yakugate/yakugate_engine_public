@@ -30,8 +30,8 @@ func (s *Store) Enqueue(ctx context.Context, m model.Message) error {
          udh_ref,udh_total,udh_seq,gsm7,
          template_id,channel,ap1,ap2,apg1,apg2,transport,ingress,mcc,mnc,status,priority,idempotency_key,valid_until,attempts,
          no_receipt,failure_receipt_only,want_intermediate_receipt,bind_slot,mask_body,spam_flag,
-         orig_sender,orig_destination,orig_body,campaign_id,campaign_hash,code_reroute,deployment_id,sender_by,client_sender,send_round,route_level,tried_vendors,billing_model,queue_owner,quote,company_id,hlr_source,hlr_ported,error_text,ip_address,shortcode,pick_at,next_attempt_at,created_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,DATE_ADD(NOW(3), INTERVAL ? MICROSECOND),IF(? IS NULL, NULL, DATE_ADD(NOW(), INTERVAL ? SECOND)),NOW())`, t)
+         orig_sender,orig_destination,orig_body,campaign_id,campaign_hash,code_reroute,deployment_id,sender_by,client_sender,send_round,route_level,tried_vendors,billing_model,queue_owner,quote,company_id,hlr_source,hlr_ported,error_text,ip_address,shortcode,msg_type,bulk_id,pick_at,next_attempt_at,created_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,DATE_ADD(NOW(3), INTERVAL ? MICROSECOND),IF(? IS NULL, NULL, DATE_ADD(NOW(), INTERVAL ? SECOND)),NOW())`, t)
 	// next_attempt_at: NULL claims immediately; a future value (from a
 	// client-requested sendAt, [SCOPE P1-SCHEDULE]) delays visibility to
 	// Claim's own "next_attempt_at IS NULL OR <=NOW()" gate — no separate
@@ -104,9 +104,24 @@ func enqueueArgs(m model.Message, delaySecs any) []any {
 		nsStr(m.IPAddress),
 		// Its short code's queue ('' = the common one) and when it may be
 		// taken (queue/0044, issue 22).
-		m.ShortCode, pickDelayMicros(m),
+		m.ShortCode,
+		// Its transaction type, stamped at acceptance (queue/0053).
+		queueMsgType(m),
+		// Its bulk campaign, 0 = none (queue/0054).
+		m.BulkID,
+		pickDelayMicros(m),
 		delaySecs, delaySecs,
 	}
+}
+
+// queueMsgType is a message's transaction type as a queue row keeps it
+// (queue/0053): its stamp, "T" or "P"; "" when it has none (accepted by an
+// older engine), so it comes back out exactly as it went in.
+func queueMsgType(m model.Message) string {
+	if m.MsgType == model.MsgTransactional || m.MsgType == model.MsgPromotional {
+		return m.MsgType
+	}
+	return ""
 }
 
 // pickDelayMicros is how long from now a queued message waits before it may
@@ -157,7 +172,7 @@ const queueSelectCols = `id,msg_id,request_id,trace_id,account_id,username,COALE
         COALESCE(send_round,0),COALESCE(route_level,0),COALESCE(tried_vendors,''),
         COALESCE(billing_model,''),COALESCE(queue_owner,''),COALESCE(quote,''),COALESCE(company_id,0),
         COALESCE(hlr_source,''),COALESCE(hlr_ported,0),COALESCE(error_text,''),COALESCE(ip_address,''),
-        COALESCE(shortcode,'')`
+        COALESCE(shortcode,''),COALESCE(msg_type,''),COALESCE(bulk_id,0)`
 
 // scanQueueRow reads one row shaped like queueSelectCols into a model.Message,
 // returning its internal auto-increment id (for the lease UPDATE) alongside it.
@@ -228,6 +243,10 @@ func scanQueueRow(rows *sql.Rows, vendor string, extra ...any) (model.Message, i
 		&m.IPAddress,
 		// Its short code's queue (queue/0044).
 		&m.ShortCode,
+		// Its transaction type (queue/0053).
+		&m.MsgType,
+		// Its bulk campaign (queue/0054).
+		&m.BulkID,
 	}
 	targets = append(targets, extra...)
 	if err := rows.Scan(targets...); err != nil {

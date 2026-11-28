@@ -1,0 +1,27 @@
+-- ============================================================================
+-- 0082_sender_search_keys.sql — search the outgoing and rejected logs by
+-- sender (Saleem, 11 Nov 2026: "in outgoing and rejected make sender also
+-- searchable")
+--
+-- Neither day table had a key on its sender, so a sender search read the
+-- whole day (a day of 5.8 million messages on production). One column each:
+-- InnoDB puts the table's own id after it in the key, so "this sender's
+-- messages, newest first" (ORDER BY id DESC, as the lists read) comes off
+-- the key in order, with no sort, and the count reads the key alone.
+--
+--   idx_sender  mt_ (sender)
+--   idx_sender  rejects_ (sender_id)
+--
+-- On the templates only, as hot/0081: day tables made from now on have them;
+-- the days made before keep their keys (a sender search there reads the day,
+-- as before). By hand, one day at a time, in a quiet hour (writes go on while
+-- it runs; SET SESSION lock_wait_timeout = 10 first):
+--
+--   ALTER TABLE mt_<company>_<YYYYMMDD> ADD KEY idx_sender (sender), ALGORITHM=INPLACE, LOCK=NONE;
+--   ALTER TABLE rejects_<company>_<YYYYMMDD> ADD KEY idx_sender (sender_id), ALGORITHM=INPLACE, LOCK=NONE;
+--
+-- One key per statement: "already there" skips the statement, so a second
+-- run changes nothing.
+-- ============================================================================
+ALTER TABLE tpl_day_mt ADD KEY idx_sender (sender);
+ALTER TABLE tpl_day_rejects ADD KEY idx_sender (sender_id);

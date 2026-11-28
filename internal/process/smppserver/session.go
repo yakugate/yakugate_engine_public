@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/yakugate/yakugate/internal/dal"
 	"github.com/yakugate/yakugate/internal/platform/logging"
 	"github.com/yakugate/yakugate/internal/refdata"
 	"github.com/yakugate/yakugate/lib/smpp/pdu"
@@ -83,12 +84,18 @@ type session struct {
 	// onSubmitResp, set at bind, reports each submit_sm answer to the
 	// account's monitoring counters (by SMPP status).
 	onSubmitResp func(status uint32)
-	submitsOK    atomic.Int64 // submit_sm answered ESME_ROK
-	submitsErr   atomic.Int64 // submit_sm answered anything else (Hadal's `errors`)
-	pushedDLR    atomic.Int64 // receipts this client confirmed on this bind
-	pushedMO     atomic.Int64 // MO this client confirmed on this bind
-	lastActive   atomic.Int64 // unix nanos of the last PDU from the client
-	lastEnq      atomic.Int64 // unix nanos of the last enquire_link either way
+	// The wire log (12 Nov 2026): wireID names the bind in its submits'
+	// tokens, onSent sees every PDU sent (set at bind), wireWait holds the
+	// deliver_sm rows waiting for their answers (under respMu).
+	wireID     string
+	onSent     func(b []byte)
+	wireWait   map[uint32]dal.WireRow
+	submitsOK  atomic.Int64 // submit_sm answered ESME_ROK
+	submitsErr atomic.Int64 // submit_sm answered anything else (Hadal's `errors`)
+	pushedDLR  atomic.Int64 // receipts this client confirmed on this bind
+	pushedMO   atomic.Int64 // MO this client confirmed on this bind
+	lastActive atomic.Int64 // unix nanos of the last PDU from the client
+	lastEnq    atomic.Int64 // unix nanos of the last enquire_link either way
 
 	// ending is set once the gateway has decided to end this bind (endBind),
 	// so it is told to unbind once. unknown counts the checks in a row that
@@ -158,9 +165,12 @@ func (s *session) release() {
 func (s *session) send(b []byte) {
 	s.countOutgoing(b)
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	_, _ = s.w.Write(b)
 	_ = s.w.Flush()
+	s.mu.Unlock()
+	if s.onSent != nil {
+		s.onSent(b)
+	}
 }
 
 // countOutgoing tallies this bind's submit_sm_resp outcomes from the PDU
@@ -213,6 +223,7 @@ func (s *session) resolve(seq, status uint32) {
 func (s *session) forget(seq uint32) {
 	s.respMu.Lock()
 	delete(s.waiters, seq)
+	delete(s.wireWait, seq)
 	s.respMu.Unlock()
 }
 
@@ -298,6 +309,7 @@ func (p *Process) serve(ctx context.Context, conn net.Conn) {
 		case pdu.BindTransmitter, pdu.BindReceiver, pdu.BindTransceiver:
 			p.handleBind(s, pd, log)
 		case pdu.SubmitSM:
+			p.wireSubmitIn(s, pd) // the wire log (12 Nov 2026)
 			// [SCOPE P2-WINDOW] Concurrent, bounded by this bind's window.
 			// Responses may now come back out of order, which is what SMPP
 			// 3.4 specifies (a resp is matched by sequence_number, not by
@@ -313,7 +325,7 @@ func (p *Process) serve(ctx context.Context, conn net.Conn) {
 				// A refusal like any other: in the Rejected log and summary
 				// (Saleem 2026-10-14). Decoded only for its addresses.
 				body, _ := pdu.DecodeSubmitSM(pd.Body)
-				p.recordSubmitRefusal(s, body, "WINDOW_FULL", "the bind already had its whole window of submits waiting for answers")
+				p.recordSubmitRefusal(s, pd.Header.SequenceNumber, body, "WINDOW_FULL", "the bind already had its whole window of submits waiting for answers")
 				break
 			}
 			// The process's limit on submits worked on at once (inflight.go).
@@ -323,6 +335,7 @@ func (p *Process) serve(ctx context.Context, conn net.Conn) {
 			}
 			p.startSubmit(ctx, s, pd, false)
 		case pdu.DeliverSMResp: // client confirming a pushed receipt/MO [SCOPE P2-RESP]
+			p.wireDeliverResp(s, pd) // the wire log (12 Nov 2026)
 			s.resolve(pd.Header.SequenceNumber, pd.Header.CommandStatus)
 		case pdu.EnquireLink:
 			s.lastEnq.Store(time.Now().UnixNano())
@@ -340,7 +353,7 @@ func (p *Process) serve(ctx context.Context, conn net.Conn) {
 			return
 		case pdu.SubmitMulti:
 			s.send(pdu.GenericNackPDU(pdu.ESME_RINVCMDID, pd.Header.SequenceNumber))
-			p.recordSubmitRefusal(s, nil, "UNSUPPORTED_COMMAND", "submit_multi is not supported: send one submit_sm per number")
+			p.recordSubmitRefusal(s, pd.Header.SequenceNumber, nil, "UNSUPPORTED_COMMAND", "submit_multi is not supported: send one submit_sm per number")
 		default:
 			s.send(pdu.GenericNackPDU(pdu.ESME_RINVCMDID, pd.Header.SequenceNumber))
 		}

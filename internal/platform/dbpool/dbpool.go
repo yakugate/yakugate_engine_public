@@ -69,6 +69,8 @@ var (
 var trafficRoles = map[string]bool{
 	"http-server": true, "smpp-server": true, "http-vendor": true, "smpp-vendor": true,
 	"dlr": true, "mo": true, "billing": true, "db-worker": true,
+	"bulk-prep": true, "bulk-run": true, // bulk campaigns (19 Nov 2026)
+	"pull-vendor": true, // pull vendors (23 Nov 2026)
 }
 
 // LimitsFor is a role's limits: its default, with any of the three settings

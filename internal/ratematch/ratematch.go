@@ -28,11 +28,19 @@ type Key struct {
 	// prices a message by the rates as they stood when the message was
 	// accepted and so holds older versions too. Left zero they change nothing.
 	Since, Until time.Time
+	// Sender is the short code the row was made for (rate_card_rates.
+	// match_sender, config/0186). Retired on 19 Nov 2026 (Saleem: a price for
+	// one short code is chosen on the account or the rule — a card per short
+	// code, config/0194 — not on the rate card): a row that names one prices
+	// nothing. It was made for that sender alone, so read as an any-sender
+	// row it would compete with the card's real any-sender row.
+	Sender string
 }
 
 // Best returns the index of the row that prices a number, and false when no
 // row applies:
 //
+//   - a row naming a short code (Key.Sender, retired) never applies;
 //   - every non-empty match field must match (the MCC; the MNC, "01" = "001";
 //     the prefix of the number) — a row naming something else is skipped;
 //   - a row whose effective_from is still ahead of now is skipped, and so is
@@ -47,6 +55,9 @@ func Best[T any](rows []T, key func(*T) Key, mcc, mnc, dest string, now time.Tim
 	at, bestScore := -1, -1
 	for i := range rows {
 		k := key(&rows[i])
+		if k.Sender != "" {
+			continue // a row for one short code (retired 19 Nov 2026)
+		}
 		if !k.From.IsZero() && k.From.After(now) {
 			continue
 		}

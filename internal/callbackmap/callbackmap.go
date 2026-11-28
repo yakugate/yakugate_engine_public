@@ -85,10 +85,13 @@ import (
 	"github.com/yakugate/yakugate/internal/dialect"
 )
 
-// The two kinds of door.
+// The kinds of door. A pull vendor's fetch (KindPull, 23 Nov 2026) is read
+// with the same request list; its one field is how many messages it wants
+// (internal/pulldialect).
 const (
-	KindDLR = "dlr"
-	KindMO  = "mo"
+	KindDLR  = "dlr"
+	KindMO   = "mo"
+	KindPull = "pull"
 )
 
 // Fields each kind reads, and which of them a callback cannot do without.
@@ -97,15 +100,19 @@ var (
 	// tells apart the messages of a bulk call the vendor gave ONE id (dlr
 	// groups.go, rule 1). Only the vendor's "DLR webhook" call could say it
 	// before.
-	dlrFields = []string{"message_id", "status", "error_code", "done_at", "to"}
-	moFields  = []string{"from", "to", "text", "message_id", "operator", "coding"}
-	required  = map[string][]string{KindDLR: {"message_id", "status"}, KindMO: {"from", "to"}}
+	dlrFields  = []string{"message_id", "status", "error_code", "done_at", "to"}
+	moFields   = []string{"from", "to", "text", "message_id", "operator", "coding"}
+	pullFields = []string{"limit"}
+	required   = map[string][]string{KindDLR: {"message_id", "status"}, KindMO: {"from", "to"}}
 )
 
 // FieldsFor lists the fields a dialect of this kind can map, in screen order.
 func FieldsFor(kind string) []string {
 	if kind == KindMO {
 		return append([]string(nil), moFields...)
+	}
+	if kind == KindPull {
+		return append([]string(nil), pullFields...)
 	}
 	return append([]string(nil), dlrFields...)
 }
@@ -172,6 +179,9 @@ type Request struct {
 	// one of the eight states (DLR only). Words it does not list still go
 	// through the common spellings.
 	StatusMap map[string]string
+	// statusField is the receipt status field when it has regex patterns
+	// (17 Nov 2026): StatusMapFor reads a word through them.
+	statusField *dialect.Field
 	// TextFormat is the format of the incoming text field (MO only).
 	TextFormat string
 	// TimeFormat and TimeZone are the done_at field's format and zone (DLR
@@ -213,8 +223,8 @@ func ParseRequestWith(raw, kind string, opt Options) (*Request, error) {
 		}
 		return nil, nil
 	}
-	if kind != KindDLR && kind != KindMO {
-		return nil, fmt.Errorf("kind must be %s or %s", KindDLR, KindMO)
+	if kind != KindDLR && kind != KindMO && kind != KindPull {
+		return nil, fmt.Errorf("kind must be %s, %s or %s", KindDLR, KindMO, KindPull)
 	}
 	var (
 		q   *Request
@@ -269,11 +279,11 @@ func build(kind string, fields []Field, legacy bool) (*Request, error) {
 		if !legacy && strings.Count(f.Source, ".")+1 > maxSourceDepth && !strings.HasPrefix(f.Source, "regex:") {
 			return nil, fmt.Errorf("request mapping: %s: the path %q is deeper than %d levels", f.Alias, f.Source, maxSourceDepth)
 		}
-		if f.Alias == AliasList {
+		if f.Alias == AliasList && kind != KindPull {
 			if f.Source == "" {
 				return nil, errors.New(`request mapping: "list" needs the path of the list in the body (source)`)
 			}
-			if f.Default != "" || len(f.Map) > 0 || f.Format != "" || f.Zone != "" ||
+			if f.Default != "" || len(f.Map) > 0 || len(f.Patterns) > 0 || f.Format != "" || f.Zone != "" ||
 				(f.SentIn != "" && f.SentIn != dialect.TokenSourceBody) || strings.HasPrefix(f.Source, "regex:") {
 				return nil, errors.New(`request mapping: "list" takes only the path of the list in the body`)
 			}
@@ -326,6 +336,21 @@ func build(kind string, fields []Field, legacy bool) (*Request, error) {
 				return nil, fmt.Errorf("request mapping: %s takes no format or zone (they are for a receipt's done_at and an incoming message's text)", f.Alias)
 			}
 		}
+		// Regex value patterns (17 Nov 2026): compiled once, here. A
+		// receipt's status patterns give one of the eight words, as its
+		// value map does.
+		var value func(string) error
+		if kind == KindDLR && f.Alias == "status" {
+			value = func(v string) error {
+				if !validState(v) {
+					return fmt.Errorf("%q is not one of %s", v, strings.Join(states, ", "))
+				}
+				return nil
+			}
+		}
+		if err := f.Field.CompilePatterns(value); err != nil {
+			return nil, fmt.Errorf("request mapping: %w", err)
+		}
 		if kind == KindDLR && f.Alias == "status" {
 			for word, st := range f.Map {
 				if !validState(st) {
@@ -335,6 +360,10 @@ func build(kind string, fields []Field, legacy bool) (*Request, error) {
 			}
 			if len(f.Map) > 0 {
 				q.StatusMap = f.Map
+			}
+			if len(f.Patterns) > 0 {
+				sf := f.Field
+				q.statusField = &sf
 			}
 		}
 		q.Mapping = append(q.Mapping, f)
@@ -348,6 +377,39 @@ func build(kind string, fields []Field, legacy bool) (*Request, error) {
 		return nil, errors.New("request mapping: text format by_coding needs the coding field mapped")
 	}
 	return q, nil
+}
+
+// StatusMapFor is the status words a receipt's raw status is read through
+// (dlr.ParseStat): the door's value map, or — when the map does not list the
+// word and one of the status field's regex patterns finds it — that one word
+// and the state its pattern gives. The vendor's own word stays the receipt's.
+func (q *Request) StatusMapFor(raw string) map[string]string {
+	if q == nil {
+		return nil
+	}
+	if q.statusField == nil {
+		return q.StatusMap
+	}
+	w := strings.TrimSpace(raw)
+	if w == "" {
+		return q.StatusMap
+	}
+	if _, ok := q.StatusMap[w]; ok {
+		return q.StatusMap
+	}
+	if _, ok := q.StatusMap[strings.ToUpper(w)]; ok {
+		return q.StatusMap
+	}
+	st, how := q.statusField.MapValue(w)
+	if !strings.HasPrefix(how, "pattern ") {
+		return q.StatusMap
+	}
+	out := make(map[string]string, len(q.StatusMap)+1)
+	for k, v := range q.StatusMap {
+		out[k] = v
+	}
+	out[w] = st
+	return out
 }
 
 func validState(s string) bool {
@@ -381,6 +443,9 @@ type FieldRead struct {
 	From   string `json:"from,omitempty"`  // where it was found: body, query, header, regex, default; "" = nowhere
 	Raw    string `json:"raw,omitempty"`   // as the vendor sent it
 	Value  string `json:"value,omitempty"` // as the gateway takes it: after the default, the value map and the text format
+	// Matched is what translated the value: "map <key>" or "pattern
+	// <regex>" (17 Nov 2026); "" = nothing did.
+	Matched string `json:"matched,omitempty"`
 }
 
 // Item is one callback: its values, and its own text to keep as the raw
@@ -449,19 +514,26 @@ func (q *Request) read(r *http.Request, body []byte, trace bool) ([]Item, error)
 			if v == "" && f.Default != "" {
 				v, from = f.Default, FromDefault
 			}
-			// A receipt's status keeps the vendor's own word: its value map is
-			// the status words dlr.ParseStat reads it through (StatusMap), and
-			// the word itself is what the record and the receipt rules see.
-			if v != "" && len(f.Map) > 0 && !(q.kind == KindDLR && f.Alias == "status") {
-				if mapped, ok := f.Map[v]; ok {
-					v = mapped
+			// A receipt's status keeps the vendor's own word: its value map and
+			// patterns are the status words dlr.ParseStat reads it through
+			// (StatusMapFor), and the word itself is what the record and the
+			// receipt rules see. Any other field: the exact map, then the
+			// regex patterns (17 Nov 2026).
+			matched := ""
+			if v != "" && f.HasValueRules() {
+				mapped, how := f.MapValue(v)
+				if how != "none" {
+					matched = how
+					if !(q.kind == KindDLR && f.Alias == "status") {
+						v = mapped
+					}
 				}
 			}
 			if v != "" {
 				vals[f.Alias] = v
 			}
 			if trace {
-				reads = append(reads, FieldRead{Field: f.Alias, Source: sourceOf(f), In: f.SentIn, From: from, Raw: sent, Value: v})
+				reads = append(reads, FieldRead{Field: f.Alias, Source: sourceOf(f), In: f.SentIn, From: from, Raw: sent, Value: v, Matched: matched})
 			}
 		}
 		if q.kind == KindMO {

@@ -23,13 +23,25 @@ import (
 // VendorSendSettings is what the vendor roles read of every vendor beside
 // their queues.
 type VendorSendSettings interface {
-	// MaxAttempts is each vendor's own max_attempts above 0, by cid. A row
-	// that would not scan is left out; the error is the statement's.
-	MaxAttempts(ctx context.Context) (map[string]int, error)
+	// RouteRetries is every routing rule's retries as stored
+	// (routes.retry_*). A message tried again on the same vendor takes its
+	// rule's (Saleem, 16 Nov 2026: "rule always"); it replaced the vendors'
+	// max_attempts read, which no longer caps a message. A row that would
+	// not scan is left out; the error is the statement's.
+	RouteRetries(ctx context.Context) ([]RouteRetryRow, error)
 	// SplitModes is each vendor's vendors.queue_split as stored ('fair'
 	// when NULL), by cid. A store without the column, or one that cannot be
 	// read, answers none.
 	SplitModes(ctx context.Context) map[string]string
+}
+
+// RouteRetryRow is one routing rule's retries as stored: routes.id and its
+// retry_rounds, retry_first_sec, retry_backoff, retry_max_wait_sec (NULL =
+// the gateway's default; model.RuleRetry reads them).
+type RouteRetryRow struct {
+	RouteID                      int64
+	Rounds, FirstSec, MaxWaitSec NullInt64
+	Backoff                      NullString
 }
 
 // ---- receipt policies ----
@@ -209,6 +221,8 @@ type EngineConfig struct {
 	HLR         HLRLookupConfig
 	Audit       AuditLog
 	Logs        LogSettings
+	// Blocks is the login block history (config/0178).
+	Blocks BlockHistory
 }
 
 // OpenEngineConfig opens the parts on the install's SQL database (the config

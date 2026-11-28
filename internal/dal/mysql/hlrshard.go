@@ -3,6 +3,7 @@ package mysql
 import (
 	"context"
 	"database/sql"
+	"fmt"
 
 	"github.com/yakugate/yakugate/internal/dal"
 	"github.com/yakugate/yakugate/internal/platform/dbpool"
@@ -49,7 +50,25 @@ func hlrShardPutSQL(table string) string {
 // PutShard upserts the entry into hlr_<shard>. The table name is derived from
 // a validated (digit) shard, never user input, so string-building it is
 // safe; values are always parameterized.
+//
+// A shard no number has used yet is made from hlr_template and the write is
+// made again (13–14 Nov 2026: a live lookup's answer for a number of a new
+// range was never kept — it failed with 1146 — so every message to it paid
+// for a new lookup); only a shard of digits (dal.ShardMayBeMade). The SQL
+// Server writer does the same.
 func (w *HLRShardWriter) PutShard(ctx context.Context, shard string, r dal.HLRRow) error {
+	err := w.put(ctx, shard, r)
+	if isMissingTable(err) && dal.ShardMayBeMade(shard) {
+		table := "hlr_" + shard
+		if _, cerr := w.db.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS `"+table+"` LIKE hlr_template"); cerr != nil {
+			return fmt.Errorf("%w (and making %s: %v)", err, table, cerr)
+		}
+		err = w.put(ctx, shard, r)
+	}
+	return err
+}
+
+func (w *HLRShardWriter) put(ctx context.Context, shard string, r dal.HLRRow) error {
 	_, err := w.db.ExecContext(ctx, hlrShardPutSQL("hlr_"+shard), r.MSISDN, r.MCC, r.MNC, boolInt(r.Ported),
 		nullStr(r.OperatorName), nullStr(r.CCC)) // "" = not given: NULL keeps the stored one
 	return err

@@ -79,6 +79,9 @@ func (s *Service) PushSubmitDLR(ctx context.Context, m model.Message) {
 // hold-back. A progress receipt is an intermediate: it changes nothing on the
 // message and is not billed.
 func (s *Service) PushNotice(ctx context.Context, m model.Message, st Stat, delay time.Duration) {
+	if CampaignSilent(m) {
+		return
+	}
 	if st == StatAccptd && delay == 0 {
 		s.PushSubmitDLR(ctx, m)
 		return

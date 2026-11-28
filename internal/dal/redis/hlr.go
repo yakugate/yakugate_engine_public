@@ -44,3 +44,41 @@ func (h *HLRCopies) GetHLR(ctx context.Context, msisdn string) ([]byte, bool, er
 func (h *HLRCopies) SetHLR(ctx context.Context, msisdn string, raw []byte) {
 	h.c.Set(ctx, "hlr:"+msisdn, raw, 0)
 }
+
+var _ dal.HLRCopiesMany = (*HLRCopies)(nil)
+
+// GetHLRMany reads many numbers' copies in one round trip (MGET; a bulk
+// prepare's batch, 20 Nov 2026): the numbers that have one.
+func (h *HLRCopies) GetHLRMany(ctx context.Context, msisdns []string) (map[string][]byte, error) {
+	out := map[string][]byte{}
+	if len(msisdns) == 0 {
+		return out, nil
+	}
+	keys := make([]string, len(msisdns))
+	for i, n := range msisdns {
+		keys[i] = "hlr:" + n
+	}
+	vals, err := h.c.MGet(ctx, keys...).Result()
+	if err != nil {
+		return nil, err
+	}
+	for i, v := range vals {
+		if s, ok := v.(string); ok {
+			out[msisdns[i]] = []byte(s)
+		}
+	}
+	return out, nil
+}
+
+// SetHLRMany writes many numbers' copies with no TTL in one round trip (a
+// pipeline of SETs). Best effort, as SetHLR.
+func (h *HLRCopies) SetHLRMany(ctx context.Context, copies map[string][]byte) {
+	if len(copies) == 0 {
+		return
+	}
+	pipe := h.c.Pipeline()
+	for n, raw := range copies {
+		pipe.Set(ctx, "hlr:"+n, raw, 0)
+	}
+	pipe.Exec(ctx)
+}

@@ -151,6 +151,18 @@ var (
 	stRefApprovedSenders = ConfigStmts.Add("reference.approved_senders",
 		`SELECT account_id, sender FROM sender_ids
 		 WHERE status = 'approved' AND account_id IS NOT NULL`, false)
+	// The promotional senders (config/0183); every other sender is transactional.
+	stRefPromoSenders = ConfigStmts.Add("reference.promotional_senders",
+		`SELECT account_id, sender FROM sender_msg_types WHERE msg_type = 'promotional'`, false)
+	// The Promotional cards and the rates per short code (config/0186).
+	// How each account pays (config/0192), read apart.
+	stRefBundleUses = ConfigStmts.Add("reference.bundle_uses", `SELECT id, bundle_use FROM sms_service_config WHERE bundle_use <> 'bundle_first'`, false)
+	stRefPromoCards = ConfigStmts.Add("reference.promo_cards", `SELECT id, COALESCE(default_mt_promo_rate_card_id,0), COALESCE(default_mo_promo_rate_card_id,0)
+		  FROM sms_service_config
+		 WHERE default_mt_promo_rate_card_id IS NOT NULL OR default_mo_promo_rate_card_id IS NOT NULL`, false)
+	stRefRulePromoCards = ConfigStmts.Add("reference.rule_promo_cards", `SELECT id, promo_selling_rate_card_id FROM routes WHERE promo_selling_rate_card_id IS NOT NULL`, false)
+	stRefRateSenders    = ConfigStmts.Add("reference.rate_senders", `SELECT id, match_sender FROM rate_card_rates
+		 WHERE valid_to IS NULL AND match_sender IS NOT NULL AND match_sender <> ''`, false)
 	stRefHLRDefaults = ConfigStmts.Add("reference.hlr_defaults",
 		`SELECT name, CAST(value AS CHAR) FROM gateway_settings
 		  WHERE name IN ('hlr_default_order','hlr_default_cache_ttl_days')`, false)
@@ -278,6 +290,26 @@ func (r *ReferenceData) Accounts(ctx context.Context) ([]dal.AccountRef, error) 
 
 func (r *ReferenceData) ApprovedSenders(ctx context.Context) ([]dal.ApprovedSender, error) {
 	rows, err := r.cfgRead(ctx).QueryContext(ctx, stRefApprovedSenders.SQL)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []dal.ApprovedSender
+	for rows.Next() {
+		var s dal.ApprovedSender
+		if err := rows.Scan(&s.AccountID, &s.Sender); err != nil {
+			return nil, dal.RowsError{Err: err}
+		}
+		out = append(out, s)
+	}
+	if err := rows.Err(); err != nil {
+		return out, dal.RowsError{Err: err}
+	}
+	return out, nil
+}
+
+func (r *ReferenceData) PromotionalSenders(ctx context.Context) ([]dal.ApprovedSender, error) {
+	rows, err := r.cfgRead(ctx).QueryContext(ctx, stRefPromoSenders.SQL)
 	if err != nil {
 		return nil, err
 	}
@@ -547,7 +579,11 @@ func (h *HLRNumbers) hlrRead() *sql.DB {
 
 var (
 	stHLRLookup = ConfigStmts.Add("reference.hlr_lookup",
-		"SELECT msisdn, mcc, mnc, COALESCE(operator_name, ''), COALESCE(ccc, ''), ported, last_check FROM hlr_<first4> WHERE msisdn = ? AND is_deleted = 0", true)
+		"SELECT msisdn, mcc, mnc, COALESCE(operator_name, ''), COALESCE(ccc, ''), ported, UNIX_TIMESTAMP(last_check) FROM hlr_<first4> WHERE msisdn = ? AND is_deleted = 0", true)
+	// reference.hlr_lookup_many: the IN list is one ? a number, made for
+	// each read (hlrManyChunk at most).
+	stHLRLookupMany = ConfigStmts.Add("reference.hlr_lookup_many",
+		"SELECT msisdn, mcc, mnc, COALESCE(operator_name, ''), COALESCE(ccc, ''), ported, UNIX_TIMESTAMP(last_check) FROM hlr_<first4> WHERE msisdn IN (?) AND is_deleted = 0", true)
 	stHLRShards = ConfigStmts.Add("reference.hlr_shards", `
 		SELECT table_name FROM information_schema.tables
 		WHERE table_schema = DATABASE() AND table_name LIKE 'hlr\_%'
@@ -562,8 +598,8 @@ var (
 			SELECT COUNT(*) > 0 FROM information_schema.statistics
 			WHERE table_schema = DATABASE() AND table_name = ? AND index_name = 'idx_last_check'`, false)
 	stHLRCount     = ConfigStmts.Add("reference.hlr_count", "SELECT COUNT(*) FROM hlr_<first4>", false)
-	stHLRLoadAll   = ConfigStmts.Add("reference.hlr_load_all", "SELECT msisdn, mcc, mnc, COALESCE(operator_name, ''), COALESCE(ccc, ''), ported, is_deleted, last_check FROM hlr_<first4> WHERE is_deleted = 0", false)
-	stHLRLoadSince = ConfigStmts.Add("reference.hlr_load_since", "SELECT msisdn, mcc, mnc, COALESCE(operator_name, ''), COALESCE(ccc, ''), ported, is_deleted, last_check FROM hlr_<first4> WHERE last_check > ? OR (last_check = ? AND ? >= NOW() - INTERVAL 10 SECOND)", false)
+	stHLRLoadAll   = ConfigStmts.Add("reference.hlr_load_all", "SELECT msisdn, mcc, mnc, COALESCE(operator_name, ''), COALESCE(ccc, ''), ported, is_deleted, last_check, UNIX_TIMESTAMP(last_check) FROM hlr_<first4> WHERE is_deleted = 0", false)
+	stHLRLoadSince = ConfigStmts.Add("reference.hlr_load_since", "SELECT msisdn, mcc, mnc, COALESCE(operator_name, ''), COALESCE(ccc, ''), ported, is_deleted, last_check, UNIX_TIMESTAMP(last_check) FROM hlr_<first4> WHERE last_check > ? OR (last_check = ? AND ? >= NOW() - INTERVAL 10 SECOND)", false)
 	stRevocations  = ConfigStmts.Add("reference.revocations",
 		`SELECT jti FROM jwt_revocations WHERE expires_at > NOW()`, false)
 	stQueueTables = ConfigStmts.Add("reference.queue_tables", `SHOW TABLES LIKE 'queue\_%'`, false)
@@ -580,18 +616,79 @@ func (h *HLRNumbers) Lookup(shard, msisdn string) (dal.HLRRow, bool) {
 	table := "hlr_" + shard
 	var e dal.HLRRow
 	var ported int
-	var lc sql.NullTime
+	var lc sql.NullFloat64
 	err := h.hlrRead().QueryRow(
-		"SELECT msisdn, mcc, mnc, COALESCE(operator_name, ''), COALESCE(ccc, ''), ported, last_check FROM "+table+" WHERE msisdn = ? AND is_deleted = 0", msisdn).
+		"SELECT msisdn, mcc, mnc, COALESCE(operator_name, ''), COALESCE(ccc, ''), ported, UNIX_TIMESTAMP(last_check) FROM "+table+" WHERE msisdn = ? AND is_deleted = 0", msisdn).
 		Scan(&e.MSISDN, &e.MCC, &e.MNC, &e.OperatorName, &e.CCC, &ported, &lc)
 	if err != nil {
 		return dal.HLRRow{}, false
 	}
 	e.Ported = ported != 0
-	if lc.Valid {
-		e.CheckedAt = lc.Time
-	}
+	e.CheckedAt = checkedAt(lc)
 	return e, true
+}
+
+// checkedAt is when a number was last confirmed, from UNIX_TIMESTAMP of its
+// shard's last_check. last_check is a TIMESTAMP: kept as an instant, but read
+// as a date and time in the SESSION's zone, and the HLR store's pool (the
+// queue database unless YAKU_HLR_DSN) does not run its sessions in UTC (its
+// queue times are all relative to the SQL clock). On a server in local time
+// every answer was that many hours newer than it was (NEWC-F7, 23 Nov 2026).
+// UNIX_TIMESTAMP gives the instant whatever the session's zone.
+func checkedAt(ts sql.NullFloat64) time.Time {
+	if !ts.Valid || ts.Float64 <= 0 {
+		return time.Time{}
+	}
+	sec := int64(ts.Float64)
+	return time.Unix(sec, int64((ts.Float64-float64(sec))*1e9)).UTC()
+}
+
+// hlrManyChunk is the most numbers one batch read asks for at a time.
+const hlrManyChunk = 1000
+
+// LookupMany reads many numbers of one shard, hlrManyChunk at a time (a bulk
+// prepare's batch, 20 Nov 2026): the numbers found, deleted ones left out,
+// as Lookup reads each. A shard with no table (or one that is not digits)
+// answers none, as Lookup misses there.
+func (h *HLRNumbers) LookupMany(ctx context.Context, shard string, msisdns []string) (map[string]dal.HLRRow, error) {
+	out := map[string]dal.HLRRow{}
+	if len(msisdns) == 0 || !dal.ShardMayBeMade(shard) {
+		return out, nil
+	}
+	q := strings.Replace(stHLRLookupMany.SQL, "hlr_<first4>", "hlr_"+shard, 1)
+	for len(msisdns) > 0 {
+		part := msisdns[:min(len(msisdns), hlrManyChunk)]
+		msisdns = msisdns[len(part):]
+		args := make([]any, len(part))
+		for i, n := range part {
+			args[i] = n
+		}
+		rows, err := h.hlrRead().QueryContext(ctx, strings.Replace(q, "IN (?)", "IN ("+placeholders(len(part))+")", 1), args...)
+		if err != nil {
+			if isMissingTable(err) {
+				return map[string]dal.HLRRow{}, nil
+			}
+			return nil, err
+		}
+		for rows.Next() {
+			var e dal.HLRRow
+			var ported int
+			var lc sql.NullFloat64
+			if err := rows.Scan(&e.MSISDN, &e.MCC, &e.MNC, &e.OperatorName, &e.CCC, &ported, &lc); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			e.Ported = ported != 0
+			e.CheckedAt = checkedAt(lc)
+			out[e.MSISDN] = e
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // last_check is the change-tracking column (self-updating TIMESTAMP, indexed);
@@ -713,7 +810,7 @@ func (h *HLRNumbers) LoadSince(ctx context.Context, since time.Time) ([]dal.HLRR
 	maxTS := since
 	var out []dal.HLRRow
 	for _, t := range shards {
-		q := "SELECT msisdn, mcc, mnc, COALESCE(operator_name, ''), COALESCE(ccc, ''), ported, is_deleted, last_check FROM " + t
+		q := "SELECT msisdn, mcc, mnc, COALESCE(operator_name, ''), COALESCE(ccc, ''), ported, is_deleted, last_check, UNIX_TIMESTAMP(last_check) FROM " + t
 		var rows *sql.Rows
 		if since.IsZero() {
 			rows, err = h.hlrRead().QueryContext(ctx, q+" WHERE is_deleted = 0")
@@ -728,14 +825,16 @@ func (h *HLRNumbers) LoadSince(ctx context.Context, since time.Time) ([]dal.HLRR
 			var e dal.HLRRow
 			var ported, deleted int
 			var lc sql.NullTime
-			if err := rows.Scan(&e.MSISDN, &e.MCC, &e.MNC, &e.OperatorName, &e.CCC, &ported, &deleted, &lc); err != nil {
+			var at sql.NullFloat64
+			if err := rows.Scan(&e.MSISDN, &e.MCC, &e.MNC, &e.OperatorName, &e.CCC, &ported, &deleted, &lc, &at); err != nil {
 				rows.Close()
 				return nil, maxTS, fmt.Errorf("hlr load %s: %w", t, err)
 			}
 			e.Ported, e.Deleted = ported != 0, deleted != 0
-			if lc.Valid {
-				e.CheckedAt = lc.Time
-			}
+			// The high-water mark stays the column as the session reads it
+			// (it goes back into the next pass's WHERE); the answer's time is
+			// the true instant (checkedAt).
+			e.CheckedAt = checkedAt(at)
 			if lc.Valid && lc.Time.After(maxTS) {
 				maxTS = lc.Time
 			}
@@ -815,3 +914,87 @@ func (h *HLRNumbers) QueueDepth(ctx context.Context, t string) (dal.NullInt64, d
 }
 
 var _ dal.HLRNumbers = (*HLRNumbers)(nil)
+
+// The Promotional cards and the rates per short code (config/0186), read
+// apart from the accounts, rules and rates, so a store without the columns
+// loses only these.
+
+func (r *ReferenceData) BundleUses(ctx context.Context) ([]dal.BundleUseRef, error) {
+	rows, err := r.cfgRead(ctx).QueryContext(ctx, stRefBundleUses.SQL)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []dal.BundleUseRef
+	for rows.Next() {
+		var x dal.BundleUseRef
+		if err := rows.Scan(&x.AccountID, &x.Use); err != nil {
+			return nil, dal.RowsError{Err: err}
+		}
+		out = append(out, x)
+	}
+	if err := rows.Err(); err != nil {
+		return out, dal.RowsError{Err: err}
+	}
+	return out, nil
+}
+
+func (r *ReferenceData) PromoCards(ctx context.Context) ([]dal.PromoCardRef, error) {
+	rows, err := r.cfgRead(ctx).QueryContext(ctx, stRefPromoCards.SQL)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []dal.PromoCardRef
+	for rows.Next() {
+		var x dal.PromoCardRef
+		if err := rows.Scan(&x.AccountID, &x.MT, &x.MO); err != nil {
+			return nil, dal.RowsError{Err: err}
+		}
+		out = append(out, x)
+	}
+	if err := rows.Err(); err != nil {
+		return out, dal.RowsError{Err: err}
+	}
+	return out, nil
+}
+
+func (r *ReferenceData) RulePromoCards(ctx context.Context) ([]dal.CardOfRef, error) {
+	rows, err := r.cfgRead(ctx).QueryContext(ctx, stRefRulePromoCards.SQL)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []dal.CardOfRef
+	for rows.Next() {
+		var x dal.CardOfRef
+		if err := rows.Scan(&x.ID, &x.Card); err != nil {
+			return nil, dal.RowsError{Err: err}
+		}
+		out = append(out, x)
+	}
+	if err := rows.Err(); err != nil {
+		return out, dal.RowsError{Err: err}
+	}
+	return out, nil
+}
+
+func (r *ReferenceData) RateSenders(ctx context.Context) ([]dal.RateSenderRef, error) {
+	rows, err := r.cfgRead(ctx).QueryContext(ctx, stRefRateSenders.SQL)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []dal.RateSenderRef
+	for rows.Next() {
+		var x dal.RateSenderRef
+		if err := rows.Scan(&x.ID, &x.Sender); err != nil {
+			return nil, dal.RowsError{Err: err}
+		}
+		out = append(out, x)
+	}
+	if err := rows.Err(); err != nil {
+		return out, dal.RowsError{Err: err}
+	}
+	return out, nil
+}

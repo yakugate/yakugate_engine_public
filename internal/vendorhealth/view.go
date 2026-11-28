@@ -190,6 +190,7 @@ func assessFor(rows []row, now time.Time, own string) (map[int64]string, []Vendo
 	type agg struct {
 		cid, status   string
 		http          bool
+		pull          bool
 		downAfter     time.Duration
 		fresh         int
 		failing       int
@@ -201,7 +202,7 @@ func assessFor(rows []row, now time.Time, own string) (map[int64]string, []Vendo
 	for _, r := range rows {
 		a := by[r.id]
 		if a == nil {
-			a = &agg{cid: r.cid, status: r.status, downAfter: r.downAfter, http: overHTTP(r.transport)}
+			a = &agg{cid: r.cid, status: r.status, downAfter: r.downAfter, http: overHTTP(r.transport), pull: pulls(r.transport)}
 			by[r.id] = a
 			order = append(order, r.id)
 		}
@@ -262,6 +263,32 @@ func assessFor(rows []row, now time.Time, own string) (map[int64]string, []Vendo
 			states = append(states, State{ID: id, CID: a.cid, State: "not_ready", Why: why})
 			continue
 		}
+		// A pull vendor (23 Nov 2026) comes to us for its messages. The
+		// pull-vendor role reports it failing only while messages wait for
+		// it and it has not fetched, from its last fetch; an empty queue is
+		// never failing. Not fetching for its down_after_sec, it is down:
+		// routing skips it and its waiting messages move (D-109). A
+		// down_after_sec of 0 means never down.
+		if a.pull {
+			why := fmt.Sprintf("messages wait and it has not fetched for %s", failingFor.Truncate(time.Second))
+			if a.detail != "" {
+				why += ": " + a.detail
+			}
+			if a.downAfter <= 0 {
+				states = append(states, State{ID: id, CID: a.cid, State: "failing", Routed: true,
+					Why: why + "; its down after is 0: never counted as down"})
+				continue
+			}
+			if failingFor < a.downAfter {
+				states = append(states, State{ID: id, CID: a.cid, State: "failing", Routed: true,
+					Why: fmt.Sprintf("%s; counts as down after %s", why, a.downAfter)})
+				continue
+			}
+			down[id] = why
+			movable = append(movable, Vendor{ID: id, CID: a.cid, Why: why})
+			states = append(states, State{ID: id, CID: a.cid, State: "down", Why: why})
+			continue
+		}
 		// An HTTP vendor has no connection, so it cannot be down. Its calls
 		// are getting no answer: it is FAILING, for as long as that lasts.
 		// Once that has lasted its "down after" time routing uses the next
@@ -306,6 +333,12 @@ func overHTTP(transport string) bool {
 		return true
 	}
 	return false
+}
+
+// pulls reports whether a vendor fetches its messages from us (transport
+// pull, 23 Nov 2026).
+func pulls(transport string) bool {
+	return strings.EqualFold(strings.TrimSpace(transport), "pull")
 }
 
 // States is every vendor's current state, as of the last load.

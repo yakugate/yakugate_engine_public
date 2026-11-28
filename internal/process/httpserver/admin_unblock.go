@@ -16,6 +16,10 @@ package httpserver
 //                reference (2026-10-09). It is the only way to lift a locked
 //                token: the list never shows the token, and a login name does
 //                not reach it.
+//   - by, reason (optional, 12 Nov 2026) → who lifts it and why, for the
+//                login block history (internal/blockhist): the Admin API sends
+//                the person; with neither, the lift was made with the admin key
+//                alone and is filed so.
 //
 // Response: {"cleared": ["identity:...", "ip:...", "token:#1a2b3c4d"]}.
 // Clearing something that was never blocked is a no-op success — the
@@ -28,6 +32,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/yakugate/yakugate/internal/blockhist"
 	"github.com/yakugate/yakugate/internal/seclog"
 )
 
@@ -40,6 +45,8 @@ func (p *Process) handleUnblock(w http.ResponseWriter, r *http.Request) {
 		Identity string `json:"identity"`
 		IP       string `json:"ip"`
 		Ref      string `json:"ref"`
+		By       string `json:"by"`
+		Reason   string `json:"reason"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes)).Decode(&req); err != nil {
 		writeJSON(w, 400, map[string]string{"error": "invalid JSON: " + err.Error()})
@@ -50,6 +57,8 @@ func (p *Process) handleUnblock(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cleared := []string{}
+	// The ladders' keys lifted, for the login block history.
+	var liftKeys []string
 	// What the security log is told. A block lifted by its reference names
 	// itself there the way the list showed it — never by a token.
 	logAccount, logIdentity, logIP := req.Identity, "", req.IP
@@ -64,6 +73,7 @@ func (p *Process) handleUnblock(w http.ResponseWriter, r *http.Request) {
 		}
 		if found {
 			p.clearBlock(id)
+			liftKeys = append(liftKeys, id)
 			cleared = append(cleared, blockLabel(id))
 			switch kind, _, value, _ := describeBlock(id); kind {
 			case "login", "smpp":
@@ -91,6 +101,7 @@ func (p *Process) handleUnblock(w http.ResponseWriter, r *http.Request) {
 		p.idUnblock.Clear("t:" + req.Identity)
 		p.idUnblock.Clear("smpp:" + req.Identity) // P2 bind-auth namespace — shared keys under the Redis gate
 		p.idUnblock.Clear(req.Identity)
+		liftKeys = append(liftKeys, "u:"+req.Identity, "t:"+req.Identity, "smpp:"+req.Identity, req.Identity)
 		cleared = append(cleared, "identity:"+req.Identity)
 	}
 	if req.IP != "" {
@@ -100,7 +111,18 @@ func (p *Process) handleUnblock(w http.ResponseWriter, r *http.Request) {
 		if p.sprayUnblock != nil {
 			p.sprayUnblock.Clear(req.IP) // spray guard keys by raw IP
 		}
+		liftKeys = append(liftKeys, "ip:"+req.IP, req.IP)
 		cleared = append(cleared, "ip:"+req.IP)
+	}
+	// The login block history (12 Nov 2026): every block these keys held on
+	// this deployment is marked lifted — by the person the Admin API names, or
+	// by the admin key alone.
+	if len(liftKeys) > 0 {
+		via, by := "admin_key", ""
+		if strings.TrimSpace(req.By) != "" {
+			via, by = "portal", strings.TrimSpace(req.By)
+		}
+		blockhist.Lifted(liftKeys, via, by, strings.TrimSpace(req.Reason))
 	}
 	// A manual unblock is an operator undoing a security control, so it is
 	// recorded twice on purpose (PO 2026-09-05): here, in the security stream

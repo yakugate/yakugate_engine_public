@@ -8,10 +8,13 @@ import (
 	"encoding/json"
 	"log"
 	"regexp"
+	"sort"
 	"strings"
+	"sync"
 
 	"github.com/yakugate/yakugate/internal/dal"
 	"github.com/yakugate/yakugate/internal/deployment"
+	"github.com/yakugate/yakugate/internal/model"
 	"github.com/yakugate/yakugate/internal/sendplan"
 	"github.com/yakugate/yakugate/lib/encoding"
 )
@@ -24,6 +27,25 @@ func (l *MySQL) LoadRoutes(ctx context.Context) ([]Route, error) {
 	refs, readErr := l.ref.Routes(ctx)
 	if readErr != nil && refs == nil {
 		return nil, bare(readErr)
+	}
+	// The rules' Promotional selling cards (config/0186), read apart: a store
+	// without the column has none.
+	promo := map[int64]int64{}
+	if cards, err := l.ref.RulePromoCards(ctx); err == nil || rowsErr(err) {
+		for _, c := range cards {
+			promo[c.ID] = c.Card
+		}
+	}
+	// The rules' cards per short code (config/0194), read apart: a store
+	// without the table has none.
+	senderCards := map[int64]map[string]int64{}
+	if cards, err := l.ref.RouteSenderRateCards(ctx); err == nil || rowsErr(err) {
+		for _, c := range cards {
+			if senderCards[c.RouteID] == nil {
+				senderCards[c.RouteID] = map[string]int64{}
+			}
+			senderCards[c.RouteID][c.Sender] = c.Card
+		}
 	}
 	var out []Route
 	for _, r := range refs {
@@ -39,6 +61,8 @@ func (l *MySQL) LoadRoutes(ctx context.Context) ([]Route, error) {
 		)
 		rt.Disabled = b(disabled)
 		rt.AcceptUndetectedNetwork = b(acceptUD)
+		rt.PromoSellRateCardID = promo[rt.ID]
+		rt.SenderCards = senderCards[rt.ID]
 		if mccmncsJSON.Valid && mccmncsJSON.String != "" {
 			_ = json.Unmarshal([]byte(mccmncsJSON.String), &rt.MatchMCCMNCs)
 		}
@@ -76,19 +100,13 @@ func (l *MySQL) LoadRoutes(ctx context.Context) ([]Route, error) {
 		if v, ok := vendors[vendorID]; ok {
 			v.applyTo(&rt)
 		}
-		rt.Retry = sendplan.DefaultRetry
-		if rounds.Valid || first.Valid || backoff.Valid || mx.Valid {
-			r := sendplan.Retry{Rounds: int(rounds.Int64), FirstSec: int(first.Int64), Backoff: backoff.String, MaxWaitSec: int(mx.Int64)}
-			if !rounds.Valid {
-				r.Rounds = sendplan.DefaultRetry.Rounds
-			}
-			r = r.WithDefaults(true)
-			if err := r.Validate(); err != nil {
-				log.Printf("[refdata] route %d (%s) %v — using the gateway's default retries", rt.ID, rt.Name, err)
-				r = sendplan.DefaultRetry
-			}
-			rt.Retry = r
+		// The rule's retries, read the one way the vendor roles read them too
+		// (model.RuleRetry, giveup.Retries).
+		r, rerr := model.RuleRetry(rounds.IntPtr(), first.IntPtr(), backoff.Ptr(), mx.IntPtr())
+		if rerr != nil {
+			log.Printf("[refdata] route %d (%s) %v — using the gateway's default retries", rt.ID, rt.Name, rerr)
 		}
+		rt.Retry = r
 		if rt.Direction == "" || rt.Direction == "MT" {
 			var plan *sendplan.Plan
 			if planJSON.Valid && strings.TrimSpace(planJSON.String) != "" {
@@ -143,9 +161,10 @@ type routeVendor struct {
 	cid, status, transp string
 	wire                encoding.WireRules
 	multipart           string
-	defaultBuy          int64           // vendors.default_mt_buying_rate_card_id (config/0111)
-	deployments         deployment.List // where it is placed (config/0122); empty = everywhere
-	shortCodes          []string        // vendors.short_codes (config/0161): senders with a queue of their own
+	defaultBuy          int64               // vendors.default_mt_buying_rate_card_id (config/0111)
+	deployments         deployment.List     // where it is placed (config/0122); empty = everywhere
+	shortCodes          []string            // vendors.short_codes (config/0161): senders with a queue of their own
+	senderCards         map[string][2]int64 // vendor_sender_rate_cards (config/0194): buy cards per short code {MT, MO}
 }
 
 func (v *routeVendor) applyTo(r *Route) {
@@ -153,6 +172,7 @@ func (v *routeVendor) applyTo(r *Route) {
 	r.VendorWire, r.VendorMultipart = v.wire, v.multipart
 	r.VendorDeployments = v.deployments
 	r.VendorShortCodes = v.shortCodes
+	r.VendorSenderCards = v.senderCards
 }
 
 func (l *MySQL) loadRouteVendors(ctx context.Context) (map[int64]*routeVendor, error) {
@@ -174,6 +194,18 @@ func (l *MySQL) loadRouteVendors(ctx context.Context) (map[int64]*routeVendor, e
 		v.wire, _ = encoding.ParseVendorEncodings(json.RawMessage(wireJSON), json.RawMessage(acceptedJSON))
 		v.multipart = encoding.VendorMultipartMode(mpMode)
 		out[v.id] = &v
+	}
+	// The vendors' buying cards per short code (config/0194), read apart:
+	// a store without the table has none.
+	if cards, cerr := l.ref.VendorSenderRateCards(ctx); cerr == nil || rowsErr(cerr) {
+		for _, c := range cards {
+			if v, ok := out[c.AccountID]; ok {
+				if v.senderCards == nil {
+					v.senderCards = map[string][2]int64{}
+				}
+				v.senderCards[c.Sender] = [2]int64{c.MT, c.MO}
+			}
+		}
 	}
 	return out, bare(err)
 }
@@ -220,6 +252,20 @@ func resolveLevels(rule *Route, plan *sendplan.Plan, levels []sendplan.Level, ve
 			// card to the next one, so the route stage must as well.
 			e.BuyCards = cardLadder(pv.BuyRateCardID, rule.BuyRateCardID, v.defaultBuy)
 			e.SellCards = cardLadder(pv.SellRateCardID, rule.SellRateCardID)
+			// A Promotional message's ladder (config/0186): the vendor's
+			// Promotional card for this rule, then the rule's.
+			e.PromoSellCards = cardLadder(pv.PromoSellRateCardID, rule.PromoSellRateCardID)
+			// The vendor's buying cards for this rule per short code
+			// (sender_buy_cards, 19 Nov 2026).
+			e.SenderBuyCards = nil
+			for _, c := range pv.SenderBuyCards {
+				if c.RateCardID > 0 {
+					if e.SenderBuyCards == nil {
+						e.SenderBuyCards = map[string]int64{}
+					}
+					e.SenderBuyCards[c.Sender] = c.RateCardID
+				}
+			}
 			res.Vendors = append(res.Vendors, &e)
 		}
 		if len(res.Vendors) > 0 {
@@ -268,7 +314,65 @@ func (l *MySQL) LoadRates(ctx context.Context) (map[int64][]RateRow, error) {
 		}
 		m[id] = append(m[id], r)
 	}
+	// A row made for one short code (match_sender, config/0186) prices
+	// nothing since 19 Nov 2026 (a price per short code is a card per short
+	// code, config/0194): it is left out, as billing.Rater leaves it out —
+	// read as an any-sender row it would compete with the card's real one,
+	// and a card holding only such rows prices nothing (PricedCard).
+	if senders, serr := l.ref.RateSenders(ctx); serr == nil || rowsErr(serr) {
+		named := map[int64]bool{}
+		for _, x := range senders {
+			if x.Sender != "" {
+				named[x.ID] = true
+			}
+		}
+		if len(named) > 0 {
+			skipped := map[int64]int{}
+			for id, rows := range m {
+				kept := rows[:0]
+				for _, r := range rows {
+					if named[r.ID] {
+						skipped[id]++
+						continue
+					}
+					kept = append(kept, r)
+				}
+				if len(kept) == 0 {
+					delete(m, id)
+				} else {
+					m[id] = kept
+				}
+			}
+			noteShortCodeRows(skipped)
+		} else {
+			noteShortCodeRows(nil)
+		}
+	}
 	return m, bare(err)
+}
+
+// shortCodeRows is, per card, how many rows naming a short code the last
+// load left out: said once in the log per card, again only when it moves.
+var shortCodeRows struct {
+	sync.Mutex
+	by map[int64]int
+}
+
+func noteShortCodeRows(now map[int64]int) {
+	shortCodeRows.Lock()
+	was := shortCodeRows.by
+	shortCodeRows.by = now
+	shortCodeRows.Unlock()
+	ids := make([]int64, 0, len(now))
+	for id := range now {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	for _, id := range ids {
+		if now[id] != was[id] {
+			log.Printf("[refdata] rate card %d: %d rate row(s) name a short code (match_sender) and are ignored: a price for one short code is a card per short code on the account or the rule since 19 Nov 2026", id, now[id])
+		}
+	}
 }
 
 // compileRegex parses a stored {match,replace} JSON column. It reports a

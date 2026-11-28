@@ -104,6 +104,7 @@ func (p *Process) deliverClientDLRs(ctx context.Context, log *logging.Logger) {
 					p.claimFailed(log, &p.dlrClaimSaid, "receipts", acct, err)
 				}
 				budget -= len(jobs)
+				jobs = progressFirst(jobs)
 				var late []int64
 				for _, j := range jobs {
 					// The account's limit of tries (config/0173): this claim
@@ -135,6 +136,13 @@ func (p *Process) deliverClientDLRs(ctx context.Context, log *logging.Logger) {
 						build: func(s *session, next func() uint32) [][]byte {
 							return [][]byte{receiptPDUFor(next(), j, s.packedGSM7())}
 						},
+						wire: func(s *session, b []byte) {
+							id := j.MsgID
+							if id == "" {
+								id = j.ClientMsgID
+							}
+							p.wireDeliverOut(s, dal.WireDLR, id, 0, b)
+						},
 						done: func(s *session, a answer) {
 							// Every try is a row (dlr_sub_, D-140).
 							p.tryLog().Note(p.receiptTry(j, s, a))
@@ -155,6 +163,57 @@ func (p *Process) deliverClientDLRs(ctx context.Context, log *logging.Logger) {
 			}
 		}
 	}
+}
+
+// progressFirst puts a message's progress receipts (ACCEPTD, ENROUTE) ahead of
+// its final when one claim holds both, each just before that final; the rest
+// keeps its order. The queue gives receipts in the order they were queued,
+// and the gateway's own ACCEPTD is queued only after the vendor's answer is
+// recorded, so a fast final can be queued first. Claimed together, both are
+// still unsent: the client is told ACCEPTD, then the final, instead of the
+// final alone (LOAD-F5, 24 Nov 2026). A progress receipt claimed after its
+// final was handed out is still dropped (finalsTold).
+func progressFirst(jobs []model.ClientDLR) []model.ClientDLR {
+	seenFinal := map[string]bool{}
+	var after map[string][]int // a message's progress receipts behind its final
+	for i, j := range jobs {
+		if j.ClientMsgID == "" {
+			continue
+		}
+		if receiptFinal(j) {
+			seenFinal[j.ClientMsgID] = true
+			continue
+		}
+		if seenFinal[j.ClientMsgID] {
+			if after == nil {
+				after = map[string][]int{}
+			}
+			after[j.ClientMsgID] = append(after[j.ClientMsgID], i)
+		}
+	}
+	if after == nil {
+		return jobs
+	}
+	moved := map[int]bool{}
+	for _, idx := range after {
+		for _, i := range idx {
+			moved[i] = true
+		}
+	}
+	out := make([]model.ClientDLR, 0, len(jobs))
+	for i, j := range jobs {
+		if moved[i] {
+			continue
+		}
+		if idx, ok := after[j.ClientMsgID]; ok && receiptFinal(j) {
+			for _, k := range idx {
+				out = append(out, jobs[k])
+			}
+			delete(after, j.ClientMsgID)
+		}
+		out = append(out, j)
+	}
+	return out
 }
 
 // receiptFinal says whether a queued receipt closes its message for the

@@ -21,6 +21,8 @@ import (
 	"errors"
 	"fmt"
 	"github.com/yakugate/yakugate/internal/billing"
+	"github.com/yakugate/yakugate/internal/blockhist"
+	"github.com/yakugate/yakugate/internal/deployment"
 	"github.com/yakugate/yakugate/internal/platform/version"
 	"os"
 	"os/signal"
@@ -45,18 +47,24 @@ import (
 	"github.com/yakugate/yakugate/internal/process/abusemonitor"
 	"github.com/yakugate/yakugate/internal/process/backup"
 	"github.com/yakugate/yakugate/internal/process/blackhole"
+	"github.com/yakugate/yakugate/internal/process/bulkprep"
+	"github.com/yakugate/yakugate/internal/process/bulkrun"
 	"github.com/yakugate/yakugate/internal/process/console"
 	"github.com/yakugate/yakugate/internal/process/dbworker"
 	"github.com/yakugate/yakugate/internal/process/dlr"
 	"github.com/yakugate/yakugate/internal/process/httpserver"
 	"github.com/yakugate/yakugate/internal/process/httpvendor"
 	moproc "github.com/yakugate/yakugate/internal/process/mo"
+	"github.com/yakugate/yakugate/internal/process/pullvendor"
 	"github.com/yakugate/yakugate/internal/process/retention"
 	"github.com/yakugate/yakugate/internal/process/smppserver"
 	"github.com/yakugate/yakugate/internal/process/smppvendor"
 	"github.com/yakugate/yakugate/internal/singleton"
 	"github.com/yakugate/yakugate/internal/storewatch"
 	"github.com/yakugate/yakugate/internal/supervisor"
+	"github.com/yakugate/yakugate/internal/wire"
+	// The wire log's SMPP codec and HTTP masking (without it nothing is kept).
+	_ "github.com/yakugate/yakugate/internal/wire/wirekit"
 )
 
 // registry maps a role name to its process constructor.
@@ -70,6 +78,9 @@ var registry = map[string]func(config.Config) worker.Worker{
 	"blackhole":   blackhole.New,  // vendor simulator: records + DLRs, never transmits
 	"dlr":         dlr.New,        // delivery-receipt receiver: webhook intake + correlate + client push
 	"mo":          moproc.New,     // MO receiver: HTTP vendor MO webhook + mo_url delivery (P6)
+	// pull vendors (Saleem, 23 Nov 2026): a vendor of transport "pull"
+	// fetches its messages from its door here (YAKU_PULL_ADDR).
+	"pull-vendor": pullvendor.New,
 	// pipeline & lifecycle
 	// finalizer dropped (D-030): records move to hot inline at terminal state;
 	// the empty router and importer scaffolds were removed 2026-09-17 (PO) —
@@ -85,6 +96,12 @@ var registry = map[string]func(config.Config) worker.Worker{
 	// P14, the DB worker (Saleem 2026-10-13, D-131): the one writer of the
 	// records when the roles queue them (recordq, YAKU_RECORDS_VIA=worker).
 	"db-worker": dbworker.New,
+
+	// bulk campaigns (Saleem, 19 Nov 2026): prepare a campaign's rows and
+	// send approved campaigns. Off (idle) on a gateway with no campaign
+	// database (YAKU_CAMPAIGN_DSN).
+	"bulk-prep": bulkprep.New,
+	"bulk-run":  bulkrun.New,
 
 	// anti-abuse (async)
 	"abuse-monitor": abusemonitor.New,
@@ -410,6 +427,24 @@ func main() {
 		}
 	}
 
+	// The wire log's switches (Saleem, 12 Nov 2026): which accounts and
+	// vendors keep every PDU and HTTP exchange, read every few seconds, on
+	// either SQL database. Each role makes its log on its own record writer
+	// (wire.Use); what still waits is written at the stop.
+	if cfg.ConfigDSN != "" && role != "console" {
+		if db, err := dal.OpenLogSettings(cfg); err == nil {
+			wire.Start(ctx, db, logging.New(role).Printf)
+		}
+	}
+	defer func() { wire.Log().Close() }()
+	// The login block history (12 Nov 2026): every block a role makes, and
+	// every lift, written to the config store (internal/blockhist).
+	if cfg.ConfigDSN != "" && role != "console" {
+		if e, err := dal.OpenEngineConfig(cfg); err == nil && e.Blocks != nil {
+			blockhist.Start(ctx, e.Blocks, role, deployment.ID(), logging.New(role).Printf)
+		}
+	}
+
 	// Delete log files past their retention, hourly. Each file is judged by
 	// its own account's or vendor's setting, so this has to run after the
 	// config refresher above has had its first read.
@@ -496,7 +531,7 @@ func main() {
 			logging.Close()
 			os.Exit(ex.ExitCode())
 		}
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintf(os.Stderr, "[%s] %s stopped: %v\n", role, time.Now().UTC().Format("2006/01/02 15:04:05"), err) // tagged, so a supervised role's reason is found beside "exited (exit 1)" (REGA-F1)
 		os.Exit(1)
 	}
 }

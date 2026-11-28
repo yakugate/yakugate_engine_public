@@ -13,6 +13,7 @@ import (
 	"github.com/yakugate/yakugate/internal/singleton"
 	"os"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/yakugate/yakugate/internal/platform/config"
 	"github.com/yakugate/yakugate/internal/platform/logging"
 	"github.com/yakugate/yakugate/internal/platform/worker"
+	"github.com/yakugate/yakugate/internal/secrets"
 )
 
 // target is one database to snapshot.
@@ -76,6 +78,15 @@ type Process struct {
 	// backup finish" is the one question about backups that matters, and it
 	// was answerable only from a log line.
 	job monitor.Job
+
+	// The daily backup to the backup server and the restores from the
+	// portal (customer scope NF-05/06/07, 18 Nov 2026; daypush.go,
+	// restorejob.go). day is their settings; push is nil while no server
+	// is set (or its settings cannot be used), restore nil without the hot
+	// and config stores.
+	day     daySetup
+	push    *dayPush
+	restore *restoreJob
 }
 
 // MonitorSections publishes the backup runs: tables and rows per run, tables
@@ -96,7 +107,27 @@ func (p *Process) MonitorSections() map[string]any {
 		sec["next_run_at"] = next.Format(time.RFC3339)
 		sec["overdue"] = time.Since(next) > p.interval
 	}
+	sec["day_backup"] = p.daySection()
+	if p.restore != nil {
+		sec["restore"] = p.restore.section()
+	} else {
+		sec["restore"] = map[string]any{"running_id": nil, "queued": 0}
+	}
 	return map[string]any{"backup": sec}
+}
+
+// daySection is the daily backup to the backup server, for the monitoring.
+func (p *Process) daySection() map[string]any {
+	if p.push != nil {
+		return p.push.section()
+	}
+	why := "no backup server is set (YAKU_FTP_HOST)"
+	if p.day.problem != nil {
+		why = p.day.problem.Error()
+	} else if p.day.ftp.Enabled() {
+		why = "the hot or config store is not set"
+	}
+	return map[string]any{"enabled": false, "reason": why, "last_day_done": nil, "failed_days": 0, "next_try_at": nil}
 }
 
 // dumpOrder is the order the databases are dumped in. Config goes LAST
@@ -144,7 +175,76 @@ func New(cfg config.Config) worker.Worker {
 			p.log.Printf("crypto init: %v — backup bodies will NOT be encrypted", err)
 		}
 	}
+	p.setUpDayWork(cfg)
 	return p
+}
+
+// setUpDayWork builds the daily backup to the backup server and the restore
+// job from the settings, and says once at start what they are.
+func (p *Process) setUpDayWork(cfg config.Config) {
+	p.day = readDaySetup(os.Getenv, func(v string) (string, error) {
+		if !secrets.IsRef(v) {
+			return v, nil
+		}
+		return config.Secrets.ResolveString(context.Background(), v)
+	})
+	var hot *target
+	for i := range p.targets {
+		if p.targets[i].name == "hot" {
+			hot = &p.targets[i]
+		}
+	}
+	switch {
+	case !p.day.ftp.Enabled() && p.day.problem == nil:
+		p.log.Printf("daily backup to a backup server is off: YAKU_FTP_HOST is not set (restores from the portal cannot run)")
+	case p.day.problem != nil:
+		p.log.Printf("daily backup to a backup server is OFF: %v (restores from the portal cannot run)", p.day.problem)
+	}
+	for _, w := range p.day.warnings {
+		p.log.Printf("%s", w)
+	}
+	if hot == nil || cfg.ConfigDSN == "" {
+		if p.day.ftp.Enabled() {
+			p.log.Printf("daily backup to a backup server is off: it needs the hot and config stores (YAKU_HOT_DSN, YAKU_CONFIG_DSN)")
+		}
+		return
+	}
+	rows, err := dal.OpenDayBackups(cfg)
+	if err != nil {
+		p.log.Printf("daily backup and restores are off: %v", err)
+		return
+	}
+	hotDump, hotDSN := hot.dump, hot.dsn
+	if p.day.usable() {
+		p.push = newDayPush(p.log, p.day, rows, func() dal.TableReads { return hotDump.Reads() },
+			p.dumpTable, func() bool { return p.cry.HasDefaultKey() }, p.root)
+		p.log.Printf("daily backup: each company's day goes to %s%s as %s, %s after midnight UTC; missed days are sent up to %d day(s) late",
+			p.day.ftp.Where(), orRoot(p.day.ftp.Base), p.day.format, p.day.grace, p.day.catchup)
+	}
+	p.restore = newRestoreJob(p.log, p.day, rows,
+		func(ctx context.Context) (dal.Restorer, error) { return dal.OpenRestorer(ctx, hotDSN) },
+		func(ctx context.Context) ([]string, error) { return hotDump.Reads().Tables(ctx) },
+		hotDaysSetting(), p.root)
+}
+
+func orRoot(base string) string {
+	if base == "" {
+		return " (the login's own folder)"
+	}
+	return " " + base
+}
+
+// hotDaysSetting is YAKU_HOT_DAYS as retention reads it: the days a company
+// with no number of its own keeps in hot (90; YAKU_HOT_MONTHS × 30 while
+// only that is set).
+func hotDaysSetting() int {
+	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("YAKU_HOT_DAYS"))); err == nil && n >= 1 && n <= 730 {
+		return n
+	}
+	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("YAKU_HOT_MONTHS"))); err == nil && n >= 1 && n*30 <= 730 {
+		return n * 30
+	}
+	return 90
 }
 
 // Name returns the process role name.

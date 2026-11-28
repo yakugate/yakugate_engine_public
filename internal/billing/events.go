@@ -52,10 +52,37 @@ type Event struct {
 	Company int64  `json:"co"` // the customer company (both sides)
 	Account int64  `json:"a"`  // the customer account
 	Vendor  int64  `json:"v"`  // the vendor that carried it, 0 = none (a lookup)
-	Items   int64  `json:"i"`  // messages; 0 on a correction of parts
-	Parts   int64  `json:"p"`  // message parts
+	// Sender is the message's sender, its first 20 characters (SenderOf);
+	// an incoming message's is the short code it came in on. usage_buckets
+	// is booked by it (config/0182, Saleem 17 Nov 2026: the master number is
+	// kept per sender and the money is split by it). "" = not known: an
+	// event queued by an engine older than this, booked under ''.
+	Sender string `json:"sd,omitempty"`
+	// MsgType is the message's transaction type as it was stamped at
+	// acceptance (model.MsgTransactional "T" | model.MsgPromotional "P";
+	// an incoming message's, of the short code it came in on). usage_buckets
+	// is booked by it (config/0184, customer scope DM-01, Saleem 18 Nov 2026).
+	// "" = not known: an event queued by an engine older than this, booked
+	// under ''.
+	MsgType string `json:"ty,omitempty"`
+	Items   int64  `json:"i"` // messages; 0 on a correction of parts
+	Parts   int64  `json:"p"` // message parts
 	Sell    *Side  `json:"s,omitempty"`
 	Buy     *Side  `json:"b,omitempty"`
+	// Bundles is the parts SMS bundles paid for at this moment, one use a
+	// bundle (bundles.go, 18 Nov 2026): part of the sell side, booked under
+	// each bundle with no money (usage_buckets.bundle_id, bundle_units);
+	// Sell is then the price of the other parts only (pay as you go). A
+	// correction's units are negative. nil = none (every event of an engine
+	// older than this; an older DB worker ignores it).
+	Bundles []BundleUse `json:"bd,omitempty"`
+	// Once says the event may be queued more than once and must be booked
+	// once only (RETEST-F1, 24 Nov 2026): a held bulk campaign message's
+	// usage, queued after its queue write and again by the bulk-run that
+	// settles the row after a stop. The DB worker books it only when no
+	// event of the same message, side and kind was booked before
+	// (usage_once, config/0204). An older DB worker ignores it.
+	Once bool `json:"o1,omitempty"`
 }
 
 // Side is one side's amount. Amounts are whole ledger units (ten-thousandths,
@@ -118,6 +145,19 @@ func NewEvent(kind, msgID string, company, account, vendor int64) Event {
 		Company: company, Account: account, Vendor: vendor}
 }
 
+// SenderOf is a sender as an event and the summaries keep it: its first 20
+// characters (summary_mt.sender_id, usage_buckets.sender).
+func SenderOf(s string) string {
+	if len(s) <= 20 {
+		return s
+	}
+	r := []rune(s)
+	if len(r) <= 20 {
+		return s
+	}
+	return string(r[:20])
+}
+
 // SellSide is a sell side of amount (in the company's currency).
 func SellSide(amount float64, currency, model string, rateID int64) *Side {
 	u := toUnits(amount)
@@ -136,8 +176,9 @@ func BuySide(amount float64, currency string, rateID int64) *Side {
 	return &Side{Units: u, Currency: strings.ToUpper(currency), RateID: rateID}
 }
 
-// Empty reports an event with neither side: nothing to book.
-func (e Event) Empty() bool { return e.Sell == nil && e.Buy == nil }
+// Empty reports an event with neither side and no bundle units: nothing to
+// book.
+func (e Event) Empty() bool { return e.Sell == nil && e.Buy == nil && len(e.Bundles) == 0 }
 
 // Prepaid is what the event moves on a prepaid balance: its sell side when
 // that side is prepaid, else 0. In ledger units; positive = taken.
@@ -148,11 +189,23 @@ func (e Event) Prepaid() int64 {
 	return 0
 }
 
+// Postpaid is what e counts on a postpaid company's credit limit (ledger
+// units; bulk campaigns, config/0196): its selling side when the company is
+// postpaid, else nothing. Counted at the same moments a prepaid company's
+// balance moves (Booker; Credit.Count).
+func (e Event) Postpaid() int64 {
+	if e.Sell != nil && e.Sell.Model == ModelPostpaid {
+		return e.Sell.Units
+	}
+	return 0
+}
+
 // Negated is the event that takes e back (a hold given back when the message
 // never reached the queue): a new id, the same moment, every amount negated.
 func (e Event) Negated() Event {
 	n := e
 	n.ID = ulid.Make().String()
+	n.Once = false // a give-back is booked as it comes, never guarded by the event it undoes
 	n.Items, n.Parts = -e.Items, -e.Parts
 	if e.Sell != nil {
 		s := *e.Sell
@@ -163,6 +216,12 @@ func (e Event) Negated() Event {
 		b := *e.Buy
 		b.Units = -b.Units
 		n.Buy = &b
+	}
+	if len(e.Bundles) > 0 {
+		n.Bundles = make([]BundleUse, len(e.Bundles))
+		for i, u := range e.Bundles {
+			n.Bundles[i] = BundleUse{ID: u.ID, Units: -u.Units}
+		}
 	}
 	return n
 }

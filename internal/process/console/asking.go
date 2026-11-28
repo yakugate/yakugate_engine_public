@@ -260,7 +260,10 @@ func (p *Process) askDeployments(sc *bufio.Scanner) (deployment.List, bool) {
 // askDeployments for an account, and the same conditional rule: with no
 // deployment registered there is nothing to choose and the vendor runs
 // everywhere, as it always did.
-func (p *Process) askVendorDeployments(sc *bufio.Scanner) (deployment.List, bool) {
+//
+// An SMPP vendor is also asked how many binds that gateway opens (Saleem, 12
+// Nov 2026: "use sessions defined in deployment, defaults to 1"), at least 1.
+func (p *Process) askVendorDeployments(sc *bufio.Scanner, smpp bool) (deployment.List, bool) {
 	rows, err := p.store.DB.ActiveDeployments(context.Background())
 	if err != nil {
 		p.errf("  Could not read the deployments: %v\n", err)
@@ -295,6 +298,19 @@ func (p *Process) askVendorDeployments(sc *bufio.Scanner) (deployment.List, bool
 	e := deployment.Assignment{ID: choice}
 	if tp > 0 {
 		e.MTThroughput = int(tp)
+	}
+	if smpp {
+		for {
+			n, ok := p.askInt(sc, fmt.Sprintf("Sessions (binds) on %s, 1 to %d", choice, deployment.MaxSessions), 1)
+			if !ok {
+				return nil, false
+			}
+			if n >= 1 && n <= deployment.MaxSessions {
+				e.Sessions = int(n)
+				break
+			}
+			p.errf("  From 1 to %d.\n", deployment.MaxSessions)
+		}
 	}
 	p.printf("  More gateways can be added later from the portal.\n")
 	return deployment.List{e}, true

@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"fmt"
 
+	"github.com/yakugate/yakugate/internal/dal"
 	"github.com/yakugate/yakugate/internal/model"
 	"github.com/yakugate/yakugate/internal/queueflow"
 )
@@ -60,7 +61,7 @@ const moveCols = `msg_id,trace_id,request_id,account_id,username,vendor_id,route
 	idempotency_key,valid_until,attempts,no_receipt,failure_receipt_only,want_intermediate_receipt,bind_slot,mask_body,
 	spam_flag,orig_sender,orig_destination,orig_body,next_attempt_at,created_at,hlr_refreshed,tried_vendors,
 	campaign_id,campaign_hash,code_reroute,sender_by,client_sender,send_round,route_level,deployment_id,billing_model,queue_owner,quote,
-	company_id,hlr_source,hlr_ported,error_text,ip_address,shortcode,pick_at`
+	company_id,hlr_source,hlr_ported,error_text,ip_address,shortcode,pick_at,msg_type,bulk_id`
 
 // MoveQueued moves one waiting message from vendor `from` to m.Vendor's queue
 // in ONE transaction: the row is taken only while it is still waiting and no
@@ -109,7 +110,7 @@ func (s *Store) moveQueued(ctx context.Context, from string, m model.Message) (m
 	spam_flag,?,?,?,next_attempt_at,created_at,hlr_refreshed,
 	JSON_ARRAY_APPEND(COALESCE(tried_vendors, JSON_ARRAY()), '$', ?),
 	campaign_id,campaign_hash,code_reroute,sender_by,client_sender,send_round,?,deployment_id,billing_model,queue_owner,quote,
-	company_id,hlr_source,hlr_ported,error_text,ip_address,'',NOW(3)`
+	company_id,hlr_source,hlr_ported,error_text,ip_address,'',NOW(3),msg_type,bulk_id`
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s (%s) SELECT %s FROM %s WHERE id=?`, dst, moveCols, sel, src),
 			m.VendorID, nz(m.RouteID), m.Sender, m.Destination, m.Body, orStr(m.Encoding, "gsm7"), m.Segments,
 			string(m.Transport),
@@ -131,4 +132,42 @@ func (s *Store) moveQueued(ctx context.Context, from string, m model.Message) (m
 	queueflow.Out(queueflow.MT, from, 1) // it left one vendor's queue for another's (D-127)
 	queueflow.In(queueflow.MT, m.Vendor, 1)
 	return true, nil
+}
+
+var _ dal.QueueDropper = (*Store)(nil)
+
+// DropQueued takes one waiting message off vendor's queue: its row, only
+// while it still waits and no sender holds it, as MoveQueued takes it. The
+// first half of a move to the other store (dal.QueueDropper, pull vendors
+// 23 Nov 2026). false = a sender took it, or it left meanwhile.
+func (s *Store) DropQueued(ctx context.Context, vendor string, m model.Message) (dropped bool, err error) {
+	t := queueTable(vendor)
+	err = s.queueTx(ctx, func(tx *sql.Tx) error {
+		dropped = false
+		var id int64
+		err := tx.QueryRowContext(ctx, fmt.Sprintf(`SELECT id FROM %s
+		WHERE msg_id=? AND %s
+		LIMIT 1 FOR UPDATE SKIP LOCKED`, t, readyCond), m.ID).Scan(&id)
+		if err == sql.ErrNoRows {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s WHERE id=?`, t), id); err != nil {
+			return err
+		}
+		dropped = true
+		return nil
+	})
+	if err != nil {
+		if isNoSuchTable(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if dropped {
+		queueflow.Out(queueflow.MT, vendor, 1) // it left the vendor's queue (D-127)
+	}
+	return dropped, nil
 }

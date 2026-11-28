@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 	"fmt"
 	"math"
 	"strconv"
@@ -142,6 +143,20 @@ var (
 		        COALESCE(dlr_buying_rate_card_id, 0), COALESCE(dlr_selling_rate_card_id, 0),
 		        COALESCE(vendor_id, 0), COALESCE(direction, 'MT'), send_plan
 		 FROM routes WHERE id > @after ORDER BY id`, false)
+	// How each account pays (config/0192): the accounts that do not pay
+	// bundle first.
+	stBundleUses = BillingStmts.Add("billing.bundle_uses",
+		`SELECT id, bundle_use FROM sms_service_config WHERE bundle_use <> 'bundle_first'`, false)
+	stPromoSellCards = BillingStmts.Add("billing.promo_sell_cards",
+		`SELECT id, COALESCE(default_mt_promo_rate_card_id, 0), COALESCE(default_mo_promo_rate_card_id, 0)
+		 FROM sms_service_config
+		 WHERE default_mt_promo_rate_card_id IS NOT NULL OR default_mo_promo_rate_card_id IS NOT NULL`, false)
+	stRateSenders = BillingStmts.Add("billing.rate_senders",
+		`SELECT TOP (@n) id, match_sender FROM rate_card_rates
+		 WHERE match_sender IS NOT NULL AND match_sender <> N'' AND id > @after ORDER BY id`, false)
+	stRulePromo = BillingStmts.Add("billing.rule_promo",
+		`SELECT TOP (@n) id, promo_selling_rate_card_id FROM routes
+		 WHERE promo_selling_rate_card_id IS NOT NULL AND id > @after ORDER BY id`, false)
 	stRateVendors = BillingStmts.Add("billing.rate_vendors",
 		`SELECT TOP (@n) id, COALESCE(default_mt_buying_rate_card_id, 0),
 		        COALESCE(default_mo_buying_rate_card_id, 0),
@@ -202,38 +217,41 @@ const (
 	// by the INSERT (2628), as MySQL refuses it (1406), never cut.
 	usageRowsSQL = `SET NOCOUNT ON; SET XACT_ABORT ON;
 DECLARE @r TABLE (bucket_start DATETIME2(0) NOT NULL, side NVARCHAR(4000) NOT NULL, company_id BIGINT NOT NULL,
-  account_id BIGINT NOT NULL, vendor_id BIGINT NOT NULL, kind NVARCHAR(4000) NOT NULL, model NVARCHAR(4000) NOT NULL,
+  account_id BIGINT NOT NULL, vendor_id BIGINT NOT NULL, sender NVARCHAR(4000) NOT NULL, msg_type NVARCHAR(4000) NOT NULL, kind NVARCHAR(4000) NOT NULL, model NVARCHAR(4000) NOT NULL,
   currency NVARCHAR(4000) NOT NULL, card_currency NVARCHAR(4000) NOT NULL, company_currency NVARCHAR(4000) NOT NULL,
   fx_rate DECIMAL(24,12) NOT NULL, items BIGINT NOT NULL, parts BIGINT NOT NULL, amount DECIMAL(18,4) NOT NULL,
   card_amount DECIMAL(18,4) NULL, company_amount DECIMAL(18,4) NULL, base_amount DECIMAL(18,4) NULL,
-  conv_missing BIGINT NOT NULL, base_missing BIGINT NOT NULL);
+  conv_missing BIGINT NOT NULL, base_missing BIGINT NOT NULL, bundle_id BIGINT NOT NULL, bundle_units BIGINT NOT NULL);
 INSERT INTO @r
-SELECT j.b, j.s, j.c, j.a, j.v, j.k, j.m, j.cur, j.ccur, j.ocur, j.fx,
-       SUM(j.i), SUM(j.p), SUM(j.u), SUM(j.cu), SUM(j.ou), SUM(j.bu), SUM(j.cm), SUM(j.bm)
+SELECT j.b, j.s, j.c, j.a, j.v, COALESCE(j.sd, N''), COALESCE(j.ty, N''), j.k, j.m, j.cur, j.ccur, j.ocur, j.fx,
+       SUM(j.i), SUM(j.p), SUM(j.u), SUM(j.cu), SUM(j.ou), SUM(j.bu), SUM(j.cm), SUM(j.bm),
+       COALESCE(j.bd, 0), SUM(COALESCE(j.bn, 0))
   FROM OPENJSON(@rows) WITH (b DATETIME2(0) '$.b', s NVARCHAR(4000) '$.s', c BIGINT '$.c', a BIGINT '$.a',
-       v BIGINT '$.v', k NVARCHAR(4000) '$.k', m NVARCHAR(4000) '$.m', cur NVARCHAR(4000) '$.cur',
+       v BIGINT '$.v', sd NVARCHAR(4000) '$.sd', ty NVARCHAR(4000) '$.ty', bd BIGINT '$.bd', bn BIGINT '$.bn', k NVARCHAR(4000) '$.k', m NVARCHAR(4000) '$.m', cur NVARCHAR(4000) '$.cur',
        ccur NVARCHAR(4000) '$.ccur', ocur NVARCHAR(4000) '$.ocur', fx DECIMAL(24,12) '$.fx',
        i BIGINT '$.i', p BIGINT '$.p', u DECIMAL(18,4) '$.u', cu DECIMAL(18,4) '$.cu',
        ou DECIMAL(18,4) '$.ou', bu DECIMAL(18,4) '$.bu', cm BIGINT '$.cm', bm BIGINT '$.bm') AS j
- GROUP BY j.b, j.s, j.c, j.a, j.v, j.k, j.m, j.cur, j.ccur, j.ocur, j.fx;
-UPDATE t SET items = t.items + s.items, parts = t.parts + s.parts, amount = t.amount + s.amount,
+ GROUP BY j.b, j.s, j.c, j.a, j.v, COALESCE(j.sd, N''), COALESCE(j.ty, N''), j.k, j.m, j.cur, j.ccur, j.ocur, j.fx, COALESCE(j.bd, 0);
+UPDATE t SET items = t.items + s.items, parts = t.parts + s.parts, bundle_units = t.bundle_units + s.bundle_units,
+  amount = t.amount + s.amount,
   card_amount = CASE WHEN s.card_amount IS NULL THEN t.card_amount ELSE COALESCE(t.card_amount, 0) + s.card_amount END,
   company_amount = CASE WHEN s.company_amount IS NULL THEN t.company_amount ELSE COALESCE(t.company_amount, 0) + s.company_amount END,
   base_amount = CASE WHEN s.base_amount IS NULL THEN t.base_amount ELSE COALESCE(t.base_amount, 0) + s.base_amount END,
   conv_missing = t.conv_missing + s.conv_missing, base_missing = t.base_missing + s.base_missing,
   updated_at = SYSUTCDATETIME()
   FROM usage_buckets AS t WITH (UPDLOCK, SERIALIZABLE) INNER JOIN @r AS s ON ` + usageKeys + `;
-INSERT INTO usage_buckets (bucket_start, side, company_id, account_id, vendor_id, kind, model, currency,
+INSERT INTO usage_buckets (bucket_start, side, company_id, account_id, vendor_id, sender, msg_type, kind, model, currency,
   card_currency, company_currency, fx_rate, items, parts, amount, card_amount, company_amount, base_amount,
-  conv_missing, base_missing)
-SELECT s.bucket_start, s.side, s.company_id, s.account_id, s.vendor_id, s.kind, s.model, s.currency,
+  conv_missing, base_missing, bundle_id, bundle_units)
+SELECT s.bucket_start, s.side, s.company_id, s.account_id, s.vendor_id, s.sender, s.msg_type, s.kind, s.model, s.currency,
   s.card_currency, s.company_currency, s.fx_rate, s.items, s.parts, s.amount, s.card_amount, s.company_amount,
-  s.base_amount, s.conv_missing, s.base_missing
+  s.base_amount, s.conv_missing, s.base_missing, s.bundle_id, s.bundle_units
   FROM @r AS s
  WHERE NOT EXISTS (SELECT 1 FROM usage_buckets AS t WITH (UPDLOCK, SERIALIZABLE) WHERE ` + usageKeys + `);`
 
 	usageKeys = `t.bucket_start = s.bucket_start AND t.side = s.side AND t.company_id = s.company_id
-  AND t.account_id = s.account_id AND t.vendor_id = s.vendor_id AND t.kind = s.kind AND t.model = s.model
+  AND t.account_id = s.account_id AND t.vendor_id = s.vendor_id AND t.sender = s.sender AND t.msg_type = s.msg_type AND t.bundle_id = s.bundle_id
+  AND t.kind = s.kind AND t.model = s.model
   AND t.currency = s.currency AND t.card_currency = s.card_currency AND t.company_currency = s.company_currency
   AND t.fx_rate = s.fx_rate`
 )
@@ -413,6 +431,10 @@ type usageJSON struct {
 	C   int64   `json:"c"`
 	A   int64   `json:"a"`
 	V   int64   `json:"v"`
+	SD  string  `json:"sd"`
+	TY  string  `json:"ty"`
+	BD  int64   `json:"bd,omitempty"`
+	BN  int64   `json:"bn,omitempty"`
 	K   string  `json:"k"`
 	M   string  `json:"m"`
 	Cur string  `json:"cur"`
@@ -438,6 +460,12 @@ func bucketText(t time.Time) string {
 // Book writes a batch in one transaction: the guard row, then one upsert of
 // every row into usage_buckets.
 func (s *BillingStore) Book(ctx context.Context, guard string, rs []dal.UsageRow) (bool, error) {
+	return s.BookUsed(ctx, guard, rs, nil)
+}
+
+// BookUsed is Book that also moves bundles.units_used by used, in the same
+// transaction (dal.BundleUsageBooks).
+func (s *BillingStore) BookUsed(ctx context.Context, guard string, rs []dal.UsageRow, used map[int64]int64) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -449,10 +477,107 @@ func (s *BillingStore) Book(ctx context.Context, guard string, rs []dal.UsageRow
 		}
 		return false, err
 	}
+	if err := mWriteUsageTx(ctx, tx, rs, used); err != nil {
+		return false, err
+	}
+	return false, tx.Commit()
+}
+
+// BookOnce is BookUsed for a batch with events marked once (MySQL's;
+// dal.UsageOnceBooks, usage_once, config/0204; RETEST-F1).
+func (s *BillingStore) BookOnce(ctx context.Context, guard string, keys []dal.OnceKey,
+	build func(seen map[dal.OnceKey]bool) ([]dal.UsageRow, map[int64]int64)) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op after Commit
+	if _, err := tx.ExecContext(ctx, stUsageGuard.SQL, Varchar(guard)); err != nil {
+		if IsDuplicate(err) {
+			return true, nil
+		}
+		return false, err
+	}
+	seen, err := mClaimOnceTx(ctx, tx, keys)
+	if err != nil {
+		return false, err
+	}
+	rs, used := build(seen)
+	if err := mWriteUsageTx(ctx, tx, rs, used); err != nil {
+		return false, err
+	}
+	return false, tx.Commit()
+}
+
+const usageOnceKeys = "OPENJSON(@p1) WITH (m CHAR(26) COLLATE Latin1_General_100_BIN2 '$[0]', s NVARCHAR(16) '$[1]', k NVARCHAR(16) '$[2]') AS j"
+
+var (
+	stUsageOnceSeen = BillingStmts.Add("billing.usage_once_seen",
+		"SELECT TOP (5000) o.msg_id, o.side, o.kind FROM "+usageOnceKeys+
+			" INNER LOOP JOIN usage_once AS o WITH (UPDLOCK, HOLDLOCK) ON o.msg_id = j.m AND o.side = j.s AND o.kind = j.k", false)
+	stUsageOnceAdd = BillingStmts.Add("billing.usage_once_add",
+		"INSERT INTO usage_once (msg_id, side, kind) SELECT j.m, j.s, j.k FROM "+usageOnceKeys, false)
+)
+
+// mClaimOnceTx is MySQL's claimOnceTx: which keys an earlier booking holds
+// (locked), and the others written. A store without usage_once claims
+// nothing.
+func mClaimOnceTx(ctx context.Context, tx *sql.Tx, keys []dal.OnceKey) (map[dal.OnceKey]bool, error) {
+	seen := map[dal.OnceKey]bool{}
+	if len(keys) == 0 {
+		return seen, nil
+	}
+	js := func(ks []dal.OnceKey) string {
+		rows := make([][3]string, len(ks))
+		for i, k := range ks {
+			rows[i] = [3]string{k.Msg, k.Side, k.Kind}
+		}
+		b, _ := json.Marshal(rows)
+		return string(b)
+	}
+	rows, err := tx.QueryContext(ctx, stUsageOnceSeen.SQL, js(keys))
+	if err != nil {
+		if MissingTable(err) {
+			return seen, nil
+		}
+		return nil, err
+	}
+	for rows.Next() {
+		var k dal.OnceKey
+		if err := rows.Scan(&k.Msg, &k.Side, &k.Kind); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		k.Msg = strings.TrimSpace(k.Msg)
+		seen[k] = true
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	var fresh []dal.OnceKey
+	for _, k := range keys {
+		if !seen[k] {
+			fresh = append(fresh, k)
+		}
+	}
+	if len(fresh) > 0 {
+		if _, err := tx.ExecContext(ctx, stUsageOnceAdd.SQL, js(fresh)); err != nil {
+			return nil, err
+		}
+	}
+	return seen, nil
+}
+
+// mWriteUsageTx upserts a batch's usage rows and moves units_used by used,
+// in tx (BookUsed's and BookOnce's writes).
+func mWriteUsageTx(ctx context.Context, tx *sql.Tx, rs []dal.UsageRow, used map[int64]int64) error {
 	if len(rs) > 0 {
 		js := make([]usageJSON, len(rs))
 		for i, r := range rs {
-			j := usageJSON{B: bucketText(r.Bucket), S: r.Side, C: r.Company, A: r.Account, V: r.Vendor, K: r.Kind, M: r.Model,
+			j := usageJSON{B: bucketText(r.Bucket), S: r.Side, C: r.Company, A: r.Account, V: r.Vendor, SD: r.Sender, TY: r.MsgType,
+				BD: r.BundleID, BN: r.BundleUnits, K: r.Kind, M: r.Model,
 				Cur: r.Currency, CC: r.CardCurrency, OC: r.CompanyCurrency, FX: r.FX, I: r.Items, P: r.Parts,
 				U: unitsStr(r.Units), CM: r.ConvMissing, BM: r.BaseMissing}
 			if r.Conv {
@@ -463,13 +588,18 @@ func (s *BillingStore) Book(ctx context.Context, guard string, rs []dal.UsageRow
 		}
 		body, err := json.Marshal(js)
 		if err != nil {
-			return false, err
+			return err
 		}
 		if _, err := tx.ExecContext(ctx, stUsageRows.SQL, sql.Named("rows", string(body))); err != nil {
-			return false, err
+			return err
 		}
 	}
-	return false, tx.Commit()
+	if len(used) > 0 {
+		if err := mAddUsedTx(ctx, tx, used); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Away says a booking failed for a reason that is not the events' own: the
@@ -566,12 +696,16 @@ func (s *BillingStore) VendorPoints(ctx context.Context) (map[int64]string, erro
 // change of each, plus the database clock. One round trip.
 func (s *BillingStore) RateMark(ctx context.Context) (dal.RateMark, error) {
 	var now sql.NullString
-	var n [5]int64
-	var last [5]sql.NullString
+	var n [7]int64
+	var last [7]sql.NullString
 	if err := s.db.QueryRowContext(ctx, stRateMark.SQL).Scan(&now,
 		&n[0], &last[0], &n[1], &last[1], &n[2], &last[2], &n[3], &last[3], &n[4], &last[4]); err != nil {
 		return dal.RateMark{}, err
 	}
+	// The rules' and the vendors' cards per short code (config/0194),
+	// read apart.
+	n[5], last[5] = s.senderMark(ctx, stBillRouteSenderMark.SQL)
+	n[6], last[6] = s.senderMark(ctx, stBillVendorSenderMark.SQL)
 	m := dal.RateMark{Now: now.String, NowOK: now.Valid, Count: n}
 	for i := range last {
 		m.Last[i], m.LastOK[i] = last[i].String, last[i].Valid
@@ -654,7 +788,30 @@ func (s *BillingStore) ReadRates(ctx context.Context, closedSince time.Time) (da
 		}
 		return vc.ID, nil
 	})
-	return out, err
+	if err != nil {
+		return out, err
+	}
+	// The rates per short code and the rules' Promotional cards (config/0186),
+	// read apart: a store without the columns prices as before.
+	out.RateSenders, out.RulePromo = map[int64]string{}, map[int64]int64{}
+	_ = billPaged(ctx, s.db, stRateSenders.SQL, nil, func(rows *sql.Rows) (int64, error) {
+		var id int64
+		var v string
+		if rows.Scan(&id, &v) == nil {
+			out.RateSenders[id] = v
+		}
+		return id, nil
+	})
+	_ = billPaged(ctx, s.db, stRulePromo.SQL, nil, func(rows *sql.Rows) (int64, error) {
+		var id, c int64
+		if rows.Scan(&id, &c) == nil {
+			out.RulePromo[id] = c
+		}
+		return id, nil
+	})
+	out.RouteSenderCards = s.routeSenderCards(ctx)
+	out.VendorSenderCards = s.vendorSenderCards(ctx)
+	return out, nil
 }
 
 // RatePrices reads the price per part and tax of the rate versions named,
@@ -788,4 +945,42 @@ func (s *BillingStore) RecentRates(ctx context.Context, keepSec int64) ([]dal.FX
 		}
 	}
 	return out, nil
+}
+
+// PromoSellCards is each account's Promotional selling cards (config/0186).
+func (s *BillingStore) PromoSellCards(ctx context.Context) (map[int64][2]int64, error) {
+	rows, err := s.db.QueryContext(ctx, stPromoSellCards.SQL)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64][2]int64{}
+	for rows.Next() {
+		var id, mt, mo int64
+		if err := rows.Scan(&id, &mt, &mo); err != nil {
+			return nil, err
+		}
+		out[id] = [2]int64{mt, mo}
+	}
+	return out, rows.Err()
+}
+
+// BundleUses is how each account pays (config/0192), the accounts that do
+// not pay bundle first.
+func (s *BillingStore) BundleUses(ctx context.Context) (map[int64]string, error) {
+	rows, err := s.db.QueryContext(ctx, stBundleUses.SQL)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]string{}
+	for rows.Next() {
+		var id int64
+		var use string
+		if err := rows.Scan(&id, &use); err != nil {
+			return nil, err
+		}
+		out[id] = use
+	}
+	return out, rows.Err()
 }

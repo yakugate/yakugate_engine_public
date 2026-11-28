@@ -20,8 +20,10 @@ func (p RaterPricer) Price(ctx context.Context, e *Envelope) float64 {
 		return 0
 	}
 	rated := p.R.RateFull(ctx, e.Msg.RouteID, e.Msg.Destination, e.Msg.MCC, e.Msg.MNC, e.Msg.Segments,
-		billing.RateOpts{CompanyCurrency: e.Account.CompanyCurrency, CompanyID: e.Account.CompanyID, DefaultSellCard: e.Account.DefaultMTSellCard, FX: p.FX,
-			VendorID: e.Msg.VendorID})
+		billing.RateOpts{CompanyCurrency: e.Account.CompanyCurrency, CompanyID: e.Account.CompanyID,
+			DefaultSellCard: e.Account.MTSellCardFor(e.Msg.MsgType), FX: p.FX, VendorID: e.Msg.VendorID,
+			MsgType: e.Msg.MsgType, Sender: e.Msg.AccountSender(), SenderCard: e.Account.MTSenderCard(e.Msg.AccountSender()),
+			SentSender: e.Msg.Sender})
 	if rated.SellCharge == nil || *rated.SellCharge <= 0 {
 		return 0
 	}
@@ -35,23 +37,39 @@ func (p RaterPricer) Price(ctx context.Context, e *Envelope) float64 {
 // is set later. It rides the queue row onto the record, where the billing
 // role charges by it.
 func (p RaterPricer) Quote(ctx context.Context, e *Envelope) (billing.Quote, bool) {
+	q, ok, _, _ := p.QuoteCards(ctx, e)
+	return q, ok
+}
+
+// QuoteCards is Quote, and the selling and buying cards that priced the
+// message itself (0 = none): a bulk campaign's prepared row keeps them
+// (bulk_rows.sell_card_id, buy_card_id; 19 Nov 2026).
+func (p RaterPricer) QuoteCards(ctx context.Context, e *Envelope) (q billing.Quote, ok bool, sellCard, buyCard int64) {
 	if p.R == nil || e == nil || e.Msg == nil || e.Account == nil {
-		return billing.Quote{}, false
+		return billing.Quote{}, false, 0, 0
 	}
 	parts := e.Msg.Segments
 	if parts < 1 {
 		parts = 1
 	}
-	base := billing.RateOpts{CompanyCurrency: e.Account.CompanyCurrency, CompanyID: e.Account.CompanyID, FX: p.FX, VendorID: e.Msg.VendorID}
-	q := billing.Quote{V: billing.QuoteVersion, Parts: parts}
+	base := billing.RateOpts{CompanyCurrency: e.Account.CompanyCurrency, CompanyID: e.Account.CompanyID, FX: p.FX, VendorID: e.Msg.VendorID,
+		Sender: e.Msg.AccountSender(), SentSender: e.Msg.Sender}
+	q = billing.Quote{V: billing.QuoteVersion, Parts: parts, RV: p.R.Version()}
 	mt := base
-	mt.DefaultSellCard = e.Account.DefaultMTSellCard
-	q.MT = billing.PriceOf(p.R.RateFull(ctx, e.Msg.RouteID, e.Msg.Destination, e.Msg.MCC, e.Msg.MNC, parts, mt))
+	// A Promotional message by the Promotional cards only (config/0186): none
+	// = no price, so no charge, for its receipt and lookup too (below).
+	mt.DefaultSellCard, mt.MsgType = e.Account.MTSellCardFor(e.Msg.MsgType), e.Msg.MsgType
+	// The short code's own cards first (config/0194): the rule's (the rater
+	// holds it), then the account's.
+	mt.SenderCard = e.Account.MTSenderCard(e.Msg.AccountSender())
+	rated := p.R.RateFull(ctx, e.Msg.RouteID, e.Msg.Destination, e.Msg.MCC, e.Msg.MNC, parts, mt)
+	sellCard, buyCard = billing.CardIDOf(rated.Detail, "sell"), billing.CardIDOf(rated.Detail, "buy")
+	q.MT = billing.PriceOf(rated)
 	if q.MT == nil {
 		// No price, no charge — for its receipt and its lookup too (D-130).
 		// They are left out of the quote, so nothing that reads it
 		// (summary_lookup's charged count, the lookup log) counts them.
-		return q, true
+		return q, true, sellCard, buyCard
 	}
 	// One receipt: the rule's receipt card, else the account's default one.
 	dlr := base
@@ -69,7 +87,7 @@ func (p RaterPricer) Quote(ctx context.Context, e *Envelope) (billing.Quote, boo
 		q.HLR = billing.PriceOf(p.R.RateFull(ctx, 0, e.Msg.Destination, e.Msg.MCC, e.Msg.MNC, 1,
 			billing.RateOpts{CompanyCurrency: e.Account.CompanyCurrency, CompanyID: e.Account.CompanyID, FX: p.FX, DefaultSellCard: e.Account.DefaultHLRSellCard}))
 	}
-	return q, true
+	return q, true, sellCard, buyCard
 }
 
 // Ready reports whether a message can be priced at all: the rate cards have

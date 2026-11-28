@@ -39,7 +39,8 @@ type sendRequest struct {
 	// [SCOPE P1-09]
 	Encoding string `json:"encoding"`
 
-	// Priority is THE priority input (1..9, lower = more urgent; default 9,
+	// Priority is THE priority input (1..9, lower = more urgent; default 5
+	// since 19 Nov 2026, so live traffic goes before bulk campaigns at 9;
 	// or a matched template's own default — see resolvePriority).
 	// The old `type` ladder (otp/transactional/default) was retired 2026-07-26
 	// — a `type` field in a request is now just an ignored unknown field.

@@ -10,6 +10,7 @@ import (
 
 	"github.com/yakugate/yakugate/internal/dal"
 	"github.com/yakugate/yakugate/internal/deployment"
+	"github.com/yakugate/yakugate/internal/model"
 )
 
 // DBReserver adapts the package-level Reserve/Refund functions to satisfy
@@ -121,7 +122,9 @@ func (r DBReserver) ReserveForBalance(ctx context.Context, accountID, companyID 
 // same book.
 type SQLReserver struct {
 	DBReserver
-	book *Booker
+	book    *Booker
+	bundles *Bundles
+	credit  *Credit
 }
 
 // NewSQLReserver is the SQL reserver of b (dal.OpenBilling with no Redis);
@@ -131,12 +134,40 @@ func NewSQLReserver(b *dal.Billing) *SQLReserver {
 	if b == nil || b.Store == nil || b.Live != nil || b.Book == nil || b.Queue == nil {
 		return nil
 	}
-	return &SQLReserver{DBReserver: DBReserver{DB: b.Store},
+	r := &SQLReserver{DBReserver: DBReserver{DB: b.Store},
 		book: NewSQLBooker(b.Book, b.Queue, deployment.Owner(), LanesFromEnv())}
+	r.SetCredit(SharedCredit(b, nil))
+	return r
+}
+
+// SetCredit gives the accept path the process's credit limits: its holds
+// count them, and its credit stage reads them (CreditReached).
+func (r *SQLReserver) SetCredit(c *Credit) {
+	r.credit = c
+	r.book.SetCredit(c)
+}
+
+// CreditReached says a stop company's credit limit is reached
+// (pipeline.CreditGate).
+func (r *SQLReserver) CreditReached(ctx context.Context, company int64, l model.CreditLimit) bool {
+	return r.credit.Reached(ctx, company, l)
 }
 
 // Booker is this reserver's booker.
 func (r *SQLReserver) Booker() *Booker { return r.book }
+
+// SetBundles gives the accept path the process's SMS bundles.
+func (r *SQLReserver) SetBundles(b *Bundles) { r.bundles = b }
+
+// CoverBundles, GiveBundles and PeekBundles are the accept path's door to
+// the SMS bundles (pipeline.BundleCoverer).
+func (r *SQLReserver) CoverBundles(ctx context.Context, q CoverReq) ([]BundleUse, int) {
+	return r.bundles.Cover(ctx, q)
+}
+func (r *SQLReserver) GiveBundles(ctx context.Context, us []BundleUse) { r.bundles.Give(ctx, us) }
+func (r *SQLReserver) PeekBundles(ctx context.Context, q CoverReq) int {
+	return r.bundles.PeekParts(ctx, q)
+}
 
 // TakeEvents is the accept path's hold with its events: what they take from
 // a prepaid balance (the message and its lookup) is taken with the events

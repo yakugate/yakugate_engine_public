@@ -649,12 +649,21 @@ func (w *AbuseWindows) read() *sql.DB { return hotReader(w.hot, w.rd) }
 // mtWhere returns the family-correct "this row is a countable MT accept"
 // predicate: the legacy records_* tables mix directions/statuses; an mt_
 // table IS the MT family (a message a vendor took; rejects live in rejects_).
+// Of an mt_ table only live traffic counts: a bulk campaign's messages are
+// left out (liveOnly).
 func mtWhere(table string) string {
 	if isMT(table) {
-		return "1=1"
+		return liveOnly
 	}
 	return "direction='MT' AND status<>'rejected'"
 }
+
+// liveOnly keeps a window to live traffic (bulk campaigns, Saleem 19 Nov
+// 2026: "the abuse monitor skips campaigns"): a campaign's messages
+// (bulk_id, hot/0088) are approved and sent by the gateway itself, never
+// judged as an account's abuse. A day table made before hot/0088 has no
+// bulk_id and holds no campaign message: query reads it with 1=1.
+const liveOnly = "bulk_id = 0"
 
 // isMT says a table name (with or without its index hint) is a day of
 // outgoing messages.
@@ -687,18 +696,30 @@ func (w *AbuseWindows) Drill(t string) string {
 // answers error 1176; the query is then run again without the hint and the
 // table (t, "" = not one table) is remembered, so the next sweep does not
 // ask twice.
+//
+// A day table made before hot/0088 (no bulk_id, not brought up to its
+// template yet) answers "Unknown column": the query is run again without
+// liveOnly (such a table holds no campaign message).
 func (w *AbuseWindows) query(ctx context.Context, t, q string) (*sql.Rows, error) {
 	rows, err := w.read().QueryContext(ctx, q)
-	if err == nil || !strings.Contains(q, drillHint) || !noSuchKey(err) {
-		return rows, err
-	}
-	if t != "" {
-		if w.noDrill == nil {
-			w.noDrill = map[string]bool{}
+	for try := 0; err != nil && try < 2; try++ {
+		switch {
+		case strings.Contains(q, drillHint) && noSuchKey(err):
+			if t != "" {
+				if w.noDrill == nil {
+					w.noDrill = map[string]bool{}
+				}
+				w.noDrill[t] = true
+			}
+			q = strings.ReplaceAll(q, drillHint, "")
+		case strings.Contains(q, liveOnly) && noBulkColumn(err):
+			q = strings.ReplaceAll(q, liveOnly, "1=1")
+		default:
+			return rows, err
 		}
-		w.noDrill[t] = true
+		rows, err = w.read().QueryContext(ctx, q)
 	}
-	return w.read().QueryContext(ctx, strings.ReplaceAll(q, drillHint, ""))
+	return rows, err
 }
 
 // noSuchKey reports MySQL's "Key … doesn't exist in table" (1176).

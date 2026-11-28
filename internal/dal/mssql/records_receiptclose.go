@@ -19,8 +19,22 @@ import (
 	"github.com/yakugate/yakugate/internal/model"
 )
 
-var stRecRefusedMany = RecordStmts.Add("record.receipt.close_many.refused", `SELECT TOP (100000) t.msg_id, COALESCE(t.account_id, 0), COALESCE(t.vendor_id, 0)
-	FROM `+rIDsFrom+`{rej} AS t ON t.msg_id = j.v`, true)
+// recRefusedManySQL reads the refusals of many messages for their receipts
+// ("" for the type with typed false: a day table made before hot/0086; 0
+// for the campaign with bulked false: one made before hot/0088), with their
+// networks (hot/0094).
+func recRefusedManySQL(typed, bulked bool) string {
+	return `SELECT TOP (100000) t.msg_id, COALESCE(t.account_id, 0), COALESCE(t.vendor_id, 0),
+	LEFT(COALESCE(t.sender_id, N''), 20), ` + recTypeCol("t.msg_type", typed) + `, ` + recBulkCol("t.bulk_id", typed && bulked) + `,
+	COALESCE(t.mcc, N''), COALESCE(t.mnc, N'')
+	FROM ` + rIDsFrom + `{rej} AS t ON t.msg_id = j.v`
+}
+
+var (
+	stRecRefusedMany        = RecordStmts.Add("record.receipt.close_many.refused", recRefusedManySQL(true, true), true)
+	stRecRefusedManyNoBulk  = RecordStmts.Add("record.receipt.close_many.refused_no_bulk", recRefusedManySQL(true, false), true)
+	stRecRefusedManyUntyped = RecordStmts.Add("record.receipt.close_many.refused_untyped", recRefusedManySQL(false, false), true)
+)
 
 // CloseWithReceipts is CloseWithReceipt for many final receipts (mayClose
 // true for each), in the order given: a message's first receipt in the
@@ -111,14 +125,22 @@ func (s *RecordStore) closeReceiptTable(ctx context.Context, table string, rs []
 		var refusedIDs []string
 		for _, id := range ids {
 			if r, ok := mts[id]; ok {
-				msgs[id] = recMessage{found: true, account: r.key.account, vendor: r.key.vendor, row: r}
+				msgs[id] = recMessageOfRow(r)
 				continue
 			}
 			refusedIDs = append(refusedIDs, id)
 		}
 		// No MT row: a refusal at submission, else no record at all.
 		if len(refusedIDs) > 0 {
-			rows, err := rQuery(ctx, tx, stRecRefusedMany, rOn(stRecRefusedMany.SQL, "rej", rejTable), rIDs(refusedIDs))
+			st, typed, bulked := stRecRefusedMany, true, true
+			rows, err := rQuery(ctx, tx, st, rOn(st.SQL, "rej", rejTable), rIDs(refusedIDs))
+			for try := 0; try < 2 && recDropMissingCol(err, &typed, &bulked); try++ {
+				st = stRecRefusedManyNoBulk
+				if !typed {
+					st = stRecRefusedManyUntyped
+				}
+				rows, err = rQuery(ctx, tx, st, rOn(st.SQL, "rej", rejTable), rIDs(refusedIDs))
+			}
 			if err != nil && !MissingTable(err) {
 				return err
 			}
@@ -126,10 +148,12 @@ func (s *RecordStore) closeReceiptTable(ctx context.Context, table string, rs []
 				for rows.Next() {
 					var id string
 					m := recMessage{found: true, rejected: true}
-					if err := rows.Scan(&id, &m.account, &m.vendor); err != nil {
+					if err := rows.Scan(&id, &m.account, &m.vendor, &m.sender, &m.msgType, &m.bulk, &m.mcc, &m.mnc); err != nil {
 						rows.Close()
 						return err
 					}
+					m.msgType = rTrim(m.msgType)
+					m.mcc, m.mnc = rTrim(m.mcc), rTrim(m.mnc)
 					msgs[rTrim(id)] = m
 				}
 				err = rows.Err()
@@ -180,14 +204,14 @@ func (s *RecordStore) closeReceiptTable(ctx context.Context, table string, rs []
 				status = e.FinalStatus
 			}
 			vals = append(vals, recReceiptRow(r.Ref.MsgID, msg.account, e, msg.vendor, status, final, deployment.ID(), sell, buy, fx, recArrivedAt(e)))
-			d.addReceipt(recArrivedAt(e), msg.account, msg.vendor, e.Stat, e.ErrorCode)
+			d.addReceipt(recArrivedAt(e), msg.account, msg.vendor, msg.mcc, msg.mnc, msg.sender, msg.msgType, msg.bulk, e.Stat, e.ErrorCode)
 			if mine && msg.row.msgID != "" {
 				row := msg.row
 				row.status = e.Status
 				if fs := e.FinalStatus; fs != "" {
 					row.status = fs
 				}
-				d.addMT(row.key, row.outcome())
+				d.addMT(row.key, row.closeCounts(recCloseUnits(e.BundleID, e.BundleUnits)))
 				opened = append(opened, r.Ref.MsgID)
 			}
 		}

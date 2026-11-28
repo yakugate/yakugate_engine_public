@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/yakugate/yakugate/internal/dal"
 	"github.com/yakugate/yakugate/internal/model"
 	"github.com/yakugate/yakugate/internal/pipeline"
 	"github.com/yakugate/yakugate/internal/platform/logging"
@@ -134,9 +135,16 @@ func (p *Process) recordReject(src *model.Message, acct *refdata.Account, rej *p
 		m.AccountID = acct.ID
 		m.CompanyID = acct.CompanyID // the refusal's table (D-136)
 		m.Username = acct.Username
+		// A refusal before the pipeline stamped it (validate is its first
+		// stage) still carries its sender's transaction type (hot/0086).
+		if m.MsgType == "" {
+			m.MsgType = acct.MsgTypeOf(m.Sender)
+		}
 	}
 	// The refused text, as the company's privacy keeps it (hot/0057).
 	pipeline.KeepRejectText(&m, acct)
+	// The wire log files the request under this refusal (wirelog.go).
+	wireTapOf(r).note(acct, rejectID(&m), dal.WireReject, m.RequestID)
 
 	p.putReject(m)
 }

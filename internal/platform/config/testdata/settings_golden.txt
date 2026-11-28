@@ -6,12 +6,15 @@ YAKU_ADMIN_ADDR_ABUSE_MONITOR	Admin/health port of the abuse-monitor role only (
 YAKU_ADMIN_ADDR_BACKUP	Admin/health port of the backup role only (beats YAKU_ADMIN_ADDR)
 YAKU_ADMIN_ADDR_BILLING	Admin/health port of the billing role only (beats YAKU_ADMIN_ADDR)
 YAKU_ADMIN_ADDR_BLACKHOLE	Admin/health port of the blackhole role only (beats YAKU_ADMIN_ADDR)
+YAKU_ADMIN_ADDR_BULK_PREP	Admin/health port of the bulk-prep role only (beats YAKU_ADMIN_ADDR)
+YAKU_ADMIN_ADDR_BULK_RUN	Admin/health port of the bulk-run role only (beats YAKU_ADMIN_ADDR)
 YAKU_ADMIN_ADDR_DB_WORKER	Admin/health port of the db-worker role only (beats YAKU_ADMIN_ADDR)
 YAKU_ADMIN_ADDR_DLR	Admin/health port of the dlr role only (beats YAKU_ADMIN_ADDR)
 YAKU_ADMIN_ADDR_EXPIRY	Admin/health port of the expiry role only (beats YAKU_ADMIN_ADDR)
 YAKU_ADMIN_ADDR_HTTP_SERVER	Admin/health port of the http-server role only (beats YAKU_ADMIN_ADDR)
 YAKU_ADMIN_ADDR_HTTP_VENDOR	Admin/health port of the http-vendor role only (beats YAKU_ADMIN_ADDR)
 YAKU_ADMIN_ADDR_MO	Admin/health port of the mo role only (beats YAKU_ADMIN_ADDR)
+YAKU_ADMIN_ADDR_PULL_VENDOR	Admin/health port of the pull-vendor role only (beats YAKU_ADMIN_ADDR)
 YAKU_ADMIN_ADDR_RETENTION	Admin/health port of the retention role only (beats YAKU_ADMIN_ADDR)
 YAKU_ADMIN_ADDR_RETRY	Admin/health port of the retry role only (beats YAKU_ADMIN_ADDR)
 YAKU_ADMIN_ADDR_SMPP_SERVER	Admin/health port of the smpp-server role only (beats YAKU_ADMIN_ADDR)
@@ -30,7 +33,7 @@ YAKU_AUTO_SEED	Add demo rows on first start (default off; dev boxes only)
 YAKU_BACKUP_INTERVAL_SEC	Seconds between backups (default 86400, once a day)
 YAKU_BACKUP_KEEP	Complete backups kept (default 7)
 YAKU_BACKUP_ROOT	Folder for backups (default ./backups)
-YAKU_BALANCE_REPLY_CACHE_MS	Ms a reply's balance read from MySQL is reused (2000; 0 = never)
+YAKU_BALANCE_REPLY_CACHE_MS	Ms a reply's balance read from the database is reused (2000; 0 = never)
 YAKU_BASE_CURRENCY	System base currency prices are compared in (USD)
 YAKU_BILLING_BATCH	Records priced per billing pass (default 1000)
 YAKU_BILLING_DRAIN_SEC	Retired 26 Oct 2026: nothing reads it
@@ -39,16 +42,30 @@ YAKU_BILLING_HOT_DAYS	Days of record tables the billing role reads on every swee
 YAKU_BILLING_INTERVAL_SEC	Retired 26 Oct 2026: nothing reads it
 YAKU_BILLING_MAX_RATING_ATTEMPTS	Failed pricing tries before a record is set aside (5)
 YAKU_BLACKHOLE_BATCH	Messages the test vendor takes per pass (default 500)
+YAKU_BULK_CLAIM_SEC	Seconds a campaign job is held without a renewal (60)
+YAKU_BULK_LOST_SEC	Seconds a campaign row stays sending before it is lost (600)
+YAKU_BULK_MAX_FILE_MB	Largest file of a bulk campaign, in MB (100)
+YAKU_BULK_MAX_FILE_ROWS	Most rows in one file of a bulk campaign (1000000)
+YAKU_BULK_PREP_BATCH	Uploaded rows bulk-prep prepares in one step (1000)
+YAKU_BULK_PREP_PARALLEL	Batches of one campaign bulk-prep judges at once, written in order (4)
+YAKU_BULK_PREP_WORKERS	Bulk campaigns one bulk-prep prepares at once (2)
+YAKU_BULK_RUN_BATCH	Most campaign rows bulk-run reads at once (200)
+YAKU_BULK_RUN_PARTS	Parts of a campaign batch bulk-run queues at once (4)
 YAKU_CACHE_REFRESH_SEC	Seconds between checks for changed settings (default 30)
+YAKU_CAMPAIGN_BACKEND	Campaign database: sqldatabase (default; MySQL or SQL Server by its DSN)
+YAKU_CAMPAIGN_DSN	The campaign database (bulk campaigns' rows); unset = campaigns off
+YAKU_CAMPAIGN_READ_DSN	Read DSN of the campaign database; unset = read where it is written
 YAKU_CAPTURE_MAX_RECORDS	Records the portal keeps per flow capture (20000)
-YAKU_COLD_BACKEND	Where old records are archived (mysql)
+YAKU_COLD_BACKEND	Where old records are archived (sqldatabase)
 YAKU_COLD_DSN	Connection string for the archive database
 YAKU_COLD_READ_DSN	Read DSN of the archive database; unset = read where it is written
-YAKU_CONCAT_ASSEMBLY_TIMEOUT_SEC	Seconds to wait for all parts of a long message (60)
-YAKU_CONCAT_MO_STORE	Where incoming (MO) long-message parts wait: mysql, redis, memory
-YAKU_CONCAT_MT_STORE	Where a client's long-message parts wait: mysql, redis, memory
+YAKU_CONCAT_ASSEMBLY_TIMEOUT_SEC	Seconds long-message parts wait, MT and MO, when their own is unset (60)
+YAKU_CONCAT_MO_STORE	Where incoming (MO) long-message parts wait: sqldatabase, redis, memory
+YAKU_CONCAT_MO_TIMEOUT_SEC	Seconds incoming (MO) long-message parts wait for each other (60)
+YAKU_CONCAT_MT_STORE	Where a client's long-message parts wait: sqldatabase, redis, memory
+YAKU_CONCAT_MT_TIMEOUT_SEC	Seconds a client's long-message parts wait for each other (60)
 YAKU_CONCAT_STALE_HOURS	Hours to keep part receipts that never all came (48)
-YAKU_CONFIG_BACKEND	Settings database type: mysql or mssql (unset = from its DSN)
+YAKU_CONFIG_BACKEND	Settings database: sqldatabase (default; MySQL or SQL Server by its DSN)
 YAKU_CONFIG_DSN	Connection string for the settings database
 YAKU_CONFIG_READ_DSN	Read DSN of the settings database; unset = read where it is written
 YAKU_CONSOLE_MENUS	Console menus: cursor (arrow keys) or numbers
@@ -57,10 +74,10 @@ YAKU_CORS_ORIGINS	Web sites allowed to call the API from a browser, comma list
 YAKU_CRYPTO_AT_REST	on = encrypt message text in new records
 YAKU_CRYPTO_FIELDS	Which fields are encrypted, comma list (default body)
 YAKU_CRYPTO_KEK_REF	Where the gateway's master key is kept (file:// or env://)
-YAKU_DB_IDLE_SEC	Seconds before an unused MySQL connection is closed (300)
+YAKU_DB_IDLE_SEC	Seconds before an unused database connection is closed (300)
 YAKU_DB_INTERPOLATE	Values put into a statement by the driver: 1 round trip, not 3 (on)
-YAKU_DB_MAX_IDLE	Unused MySQL connections a role keeps ready per database (8 or 4)
-YAKU_DB_MAX_OPEN	Most MySQL connections one role keeps per database (16 or 8)
+YAKU_DB_MAX_IDLE	Unused connections a role keeps ready per database (8 or 4)
+YAKU_DB_MAX_OPEN	Most database connections one role keeps per database (16 or 8)
 YAKU_DB_QUEUE_LANES	Lists the billing events are spread over, 1 to 64 (4)
 YAKU_DEDUPE_TTL_SEC	Seconds a message is remembered to catch duplicates (1800)
 YAKU_DEFAULT_TTL_SEC	How long a message may wait to be sent, seconds (48 h)
@@ -68,10 +85,23 @@ YAKU_DEPLOYMENT_ID	This gateway's name (e.g. lhr-1); set = it keeps its own queu
 YAKU_DLR_ADDR	Port where vendors post delivery receipts (default :8090)
 YAKU_DLR_CORRELATE_GRACE_MS	Wait before a receipt is called unmatched, ms (250)
 YAKU_ENV	Label shown on monitoring, e.g. production or staging
+YAKU_FTP_BACKUP_CATCHUP_DAYS	Days back a missed or failed day is still sent (default 7)
+YAKU_FTP_BACKUP_FORMAT	dump, csv or both (default dump; a restore needs dump)
+YAKU_FTP_BACKUP_GRACE_MIN	Minutes after midnight UTC before a day is sent (default 30)
+YAKU_FTP_BACKUP_KINDS	Record kinds sent, comma-separated (default all)
+YAKU_FTP_BASE	Folder on the backup server the days go under
+YAKU_FTP_HOST	Backup server for the daily backup; unset = no daily backup, no restore
+YAKU_FTP_HOST_KEY	SFTP server key: ssh-keyscan line or SHA256: fingerprint
+YAKU_FTP_KEY_FILE	SFTP private key file
+YAKU_FTP_PASSWORD	Backup server password (sftp: or the key file's pass phrase)
+YAKU_FTP_PORT	Backup server port (default 22 sftp, 21 ftp/ftps)
+YAKU_FTP_PROTOCOL	Backup server: sftp, ftps (explicit TLS) or ftp (default sftp)
+YAKU_FTP_TLS_SKIP_VERIFY	1 = FTPS without checking the server certificate (warned)
+YAKU_FTP_USER	Backup server login
 YAKU_FX_TIMEOUT_MS	Longest one call to a currency rate provider may take, ms (3000)
 YAKU_GLOBAL_TPS	Gateway-wide limit, message parts per second; 0 = none
 YAKU_HEALTH_ADDR	Health-only port (/healthz, /readyz) of a role; unset = none
-YAKU_HLR_BACKEND	HLR database type: mysql or mssql (unset = from its DSN)
+YAKU_HLR_BACKEND	HLR database: sqldatabase (default; MySQL or SQL Server by its DSN)
 YAKU_HLR_CALL_LOG	Live lookups keeping the provider's raw call: all, failed, off (all)
 YAKU_HLR_DIP_MCC_FIELD	Field in the lookup answer holding the country code (mcc)
 YAKU_HLR_DIP_MNC_FIELD	Field in the lookup answer holding the network code (mnc)
@@ -82,7 +112,7 @@ YAKU_HLR_DIP_URL	Live number-lookup URL with {msisdn}; unset = data only
 YAKU_HLR_DSN	HLR data, vendor sessions; unset = the queue database
 YAKU_HLR_MAX_INFLIGHT	Most live lookups at once (default 64)
 YAKU_HLR_READ_DSN	Read DSN of the HLR database; unset = read where it is written
-YAKU_HOT_BACKEND	Record database type: mysql or mssql (unset = from its DSN)
+YAKU_HOT_BACKEND	Record database: sqldatabase (default; MySQL or SQL Server by its DSN)
 YAKU_HOT_DAYS	Days of records kept before archiving, unless a company sets its own
 YAKU_HOT_DSN	Connection string for the recent-records database
 YAKU_HOT_MONTHS	Retired: read as days (x 30) while YAKU_HOT_DAYS is unset
@@ -101,7 +131,7 @@ YAKU_LOG_REJECTS	off = do not record refused submits
 YAKU_LOG_RETENTION_DAYS	Delete log files older than this, days; 0 = keep (30)
 YAKU_LOSS_NO_RATE	Loss check when no exchange rate is known: refuse (default) or accept
 YAKU_MASK_MIN_DIGITS	Shortest digit run hidden when text is masked (default 4)
-YAKU_MAX_ATTEMPTS	Send tries per message before it fails (default 5)
+YAKU_MAX_ATTEMPTS	Retired 16 Nov 2026: a message's tries are its routing rule's
 YAKU_MAX_BATCH	Most items in a personalised messages[] list (default 500)
 YAKU_MAX_RECIPIENTS	Most recipients in one submit request (default 500)
 YAKU_MAX_SEGMENTS	Most parts in one long message; longer is refused (default 10)
@@ -112,16 +142,17 @@ YAKU_MONITOR_HISTORY	off = do not save monitoring history
 YAKU_MONITOR_HOLD	Intervals a condition must last to start or end an event (3)
 YAKU_MONITOR_LATENCY_MS	Event when acceptance p95 goes over this, in ms (50)
 YAKU_MONITOR_MEM_PCT	Event when host memory goes over this % (90)
-YAKU_MONITOR_MYSQL_CONN_PCT	MySQL connections over this % of max_connections is a warning (80)
+YAKU_MONITOR_MYSQL_CONN_PCT	Old name of YAKU_MONITOR_SQL_CONN_PCT, still read
 YAKU_MONITOR_QUEUE_AGE_SEC	Event when a queue's oldest ready message waits longer (300)
 YAKU_MONITOR_QUEUE_DEPTH	Event when more messages wait in one queue than this (10000)
 YAKU_MONITOR_REDIS_MEM_PCT	Redis memory over this % of maxmemory is a warning (80)
 YAKU_MONITOR_REJECT_MIN_TPS	Refusal share judged only at this many messages/s (1)
 YAKU_MONITOR_REJECT_PCT	Event when refused share of incoming goes over this % (20)
-YAKU_MONITOR_REPLICA_LAG_SEC	A MySQL replica further behind than this, in seconds, is a warning (30)
+YAKU_MONITOR_REPLICA_LAG_SEC	A database replica further behind than this, seconds, is a warning (30)
 YAKU_MONITOR_RETENTION_DAYS	Days every 5-second report is kept; 0 = all (3)
 YAKU_MONITOR_SPIKE_FACTOR	Event when incoming is this many times its usual level (3)
-YAKU_MONITOR_STORE_PING_MS	A MySQL or Redis round trip slower than this is a warning (100)
+YAKU_MONITOR_SQL_CONN_PCT	SQL database connections over this % of the most is a warning (80)
+YAKU_MONITOR_STORE_PING_MS	A database or Redis round trip slower than this is a warning (100)
 YAKU_MONITOR_SUMMARY_DAYS	Days monitoring day summaries and events are kept (10)
 YAKU_MONITOR_TRAFFIC_MIN_TPS	Traffic stop/spike judged above this messages/s (1)
 YAKU_MO_ADDR	Port where vendors post incoming messages (default :8091)
@@ -133,6 +164,11 @@ YAKU_PCAP_DIR	Folder for packet captures (default <log dir>/pcap)
 YAKU_PCAP_INTERFACE	Network interface tcpdump listens on (default any)
 YAKU_PCAP_MAX_MB	Stop a packet capture at this size, MB; 0 = none (256)
 YAKU_PCAP_TCPDUMP	tcpdump program name or full path (default tcpdump)
+YAKU_PRODUCT_CONTACT	Sales address shown in the console; none = not shown
+YAKU_PRODUCT_CREDIT	Who made it, in the console; none = not shown
+YAKU_PRODUCT_NAME	Product name people see (console, monitor); default Yakugate
+YAKU_PRODUCT_WEBSITE	Web address shown with the name; none = not shown
+YAKU_PULL_ADDR	Port where pull vendors fetch their messages (default :8092)
 YAKU_PUSH_BASE_DELAY_SEC	First wait before trying a client URL again, s (60)
 YAKU_PUSH_GIVE_UP_AFTER_SEC	Give up on a client URL after this many seconds (86400)
 YAKU_PUSH_MAX_ATTEMPTS	Tries to deliver a receipt/incoming to a client URL (30)
@@ -140,12 +176,12 @@ YAKU_PUSH_MAX_DELAY_SEC	Longest wait between tries, seconds (default 3600)
 YAKU_PUSH_MULTIPLIER	Each wait is this many times the last (default 2)
 YAKU_QUALITY_MIN_SAMPLE	Results a vendor needs before it is judged (default 20)
 YAKU_QUALITY_WINDOW_MIN	Minutes of results used to judge a vendor (default 60)
-YAKU_QUEUE_BACKEND	Where queues run: mysql (default), mssql, or redis (Redis only)
+YAKU_QUEUE_BACKEND	Where queues run: sqldatabase (default) or redis (Redis only)
 YAKU_QUEUE_BILLING_EVERY_MS	Ms between checks of the billing queue lanes, busy or idle (1000)
 YAKU_QUEUE_BILLING_PER_INTERVAL	Most items one check of the billing queue lanes takes (5000)
 YAKU_QUEUE_DLR_EVERY_MS	Ms between checks of the receipts for clients, busy or idle (1000)
 YAKU_QUEUE_DLR_PER_INTERVAL	Most items one check of the receipts for clients takes (5000)
-YAKU_QUEUE_DSN	The queue database (with YAKU_QUEUE_BACKEND=mysql or mssql)
+YAKU_QUEUE_DSN	The queue database (with YAKU_QUEUE_BACKEND=sqldatabase)
 YAKU_QUEUE_EXPIRY_EVERY_MS	Retired 27 Oct 2026 with the expiry role: nothing reads it
 YAKU_QUEUE_EXPIRY_PER_INTERVAL	Retired 27 Oct 2026 with the expiry role: nothing reads it
 YAKU_QUEUE_HANDOFF_EVERY_MS	Ms between checks of the hand-off lists, busy or idle (1000)
@@ -171,7 +207,7 @@ YAKU_QUEUE_REROUTE_PER_INTERVAL	Most items one check of the re-route inbox takes
 YAKU_QUEUE_RETRY_EVERY_MS	Retired 27 Oct 2026 with the retry role: nothing reads it
 YAKU_QUEUE_RETRY_PER_INTERVAL	Retired 27 Oct 2026 with the retry role: nothing reads it
 YAKU_RATE_HISTORY_HOURS	Hours back a message is priced by its accept-time rates (72; 0=off)
-YAKU_RECEIPTS_IN_REDIS	Receipts use Redis, MySQL written after in batches (on; 0 = off)
+YAKU_RECEIPTS_IN_REDIS	Receipts use Redis, the database written after in batches (on; 0 = off)
 YAKU_RECORDS_VIA	worker (default with Redis): the DB worker writes the records; direct
 YAKU_RECORD_LANES	Lists the record queue is spread over; a message keeps to one (4)
 YAKU_RECORD_QUEUE_MAX	Most records that may wait for the DB worker (2000000)
@@ -185,9 +221,10 @@ YAKU_REDIS_POOL_SIZE	Connections one Redis client keeps (default 10 a CPU)
 YAKU_REDIS_POOL_TIMEOUT_MS	Wait for a free Redis connection before failing, ms (4000)
 YAKU_REDIS_SENTINEL_ADDRS	Sentinels as host:port,host:port; set = Sentinel finds the main Redis
 YAKU_REDIS_SENTINEL_PASSWORD	Password for the Sentinels themselves, when they have one
-YAKU_REDIS_SYNC_SEC	Seconds between copying settings from MySQL to Redis (default 30)
+YAKU_REDIS_SYNC_SEC	Seconds between copying settings from the database to Redis (default 30)
 YAKU_REDIS_WATCH_SEC	Seconds between checks for new settings in Redis (default 3)
 YAKU_REROUTE	off = do not move messages off a vendor that is down
+YAKU_RESTORE_KEEP_HOURS	Hours restored tables are kept (default 24)
 YAKU_RETENTION_INTERVAL_SEC	Seconds between archiving passes (default 3600)
 YAKU_RETENTION_SKIP_CHECKSUM	true = archive on row count alone when checksum fails
 YAKU_ROLES	Roles the whole gateway runs, comma list; empty = all
@@ -199,15 +236,19 @@ YAKU_SMPP_DELIVER_MS	Retired: read for receipts and MO while YAKU_QUEUE_DLR/MO_*
 YAKU_SMPP_DELIVER_WINDOW	Receipts and MO one client bind may have unanswered (64)
 YAKU_SMPP_DRAIN_SEC	Seconds a vendor bind waits for answers when stopping (5)
 YAKU_SMPP_MAX_CONNS	Most client SMPP connections at once; 0 = no limit (2000)
+YAKU_SMPP_PART_RESEND_MAX	Most times one refused packet is sent again alone; 0 = never (3)
+YAKU_SMPP_PART_RESEND_SEC	Seconds a long message's refused part waits to go again alone (3)
+YAKU_SMPP_PART_RESEND_STORE	Where refused parts wait to go again: memory, redis, sqldatabase
 YAKU_SMPP_SERVER_MAX_IN_FLIGHT	Submits smpp-server works on at once; off = no limit (25 a connection)
 YAKU_SMPP_SERVER_OVER_LIMIT	Over that limit: hold (wait their turn) or throttle (0x58) (hold)
-YAKU_SMPP_THROTTLE_PAUSE_SEC	Pause after a vendor says throttled, when its own is unset (1)
+YAKU_SMPP_THROTTLE_PAUSE_SEC	Retired 25 Nov 2026: nothing reads it; each vendor's own pause stands
 YAKU_SMPP_TLS	off = no SMPP-over-TLS port even when the certificate is set
 YAKU_SMPP_TLS_ADDR	SMPP-over-TLS port for clients; unset = none
 YAKU_SMPP_TLS_CERT	Certificate file for the SMPP-over-TLS port
 YAKU_SMPP_TLS_CLIENT_CA	CA bundle; set = SMPP-TLS clients must show a certificate
 YAKU_SMPP_TLS_KEY	Private key file for the SMPP-over-TLS port
 YAKU_SMPP_VENDOR_INBOUND_WORKERS	Workers per vendor bind for receipts and incoming (4)
+YAKU_SMPP_WAIT_ANSWERS	Vendor batch waits for the last one's answers; a vendor's own wins (off)
 YAKU_SMPP_WINDOW	Messages one client bind may have in flight (default 16)
 YAKU_SMPP_WINDOW_GRACE_MS	Wait for a free window slot before refusing, ms (200)
 YAKU_SPRAY_DISTINCT_THRESHOLD	Different logins one IP may try before it is blocked (3)
@@ -269,7 +310,9 @@ YAKU_COLD_DSN
 YAKU_COLD_READ_DSN
 YAKU_CONCAT_ASSEMBLY_TIMEOUT_SEC
 YAKU_CONCAT_MO_STORE
+YAKU_CONCAT_MO_TIMEOUT_SEC
 YAKU_CONCAT_MT_STORE
+YAKU_CONCAT_MT_TIMEOUT_SEC
 YAKU_CONCAT_STALE_HOURS
 YAKU_CONFIG_BACKEND
 YAKU_CONFIG_DSN
@@ -348,6 +391,7 @@ YAKU_MONITOR_QUEUE_AGE_SEC
 YAKU_MONITOR_QUEUE_DEPTH
 YAKU_MONITOR_STORE_PING_MS
 YAKU_MONITOR_MYSQL_CONN_PCT
+YAKU_MONITOR_SQL_CONN_PCT
 YAKU_MONITOR_REDIS_MEM_PCT
 YAKU_MONITOR_REPLICA_LAG_SEC
 YAKU_MONITOR_REJECT_MIN_TPS
@@ -420,6 +464,9 @@ YAKU_SMPP_DELIVER_BATCH
 YAKU_SMPP_DELIVER_MS
 YAKU_SMPP_DRAIN_SEC
 YAKU_SMPP_MAX_CONNS
+YAKU_SMPP_PART_RESEND_MAX
+YAKU_SMPP_PART_RESEND_SEC
+YAKU_SMPP_PART_RESEND_STORE
 YAKU_SMPP_SERVER_MAX_IN_FLIGHT
 YAKU_SMPP_SERVER_OVER_LIMIT
 YAKU_SMPP_THROTTLE_PAUSE_SEC
@@ -442,8 +489,43 @@ YAKU_VENDOR_RELOAD_SEC
 YAKU_VERSION
 YAKU_WEBHOOK_RELOAD_SEC
 YAKU_WORKER_CHARGES
+YAKU_ADMIN_ADDR_BULK_PREP
+YAKU_ADMIN_ADDR_BULK_RUN
+YAKU_ADMIN_ADDR_PULL_VENDOR
+YAKU_BULK_CLAIM_SEC
+YAKU_BULK_LOST_SEC
+YAKU_BULK_MAX_FILE_MB
+YAKU_BULK_MAX_FILE_ROWS
+YAKU_BULK_PREP_BATCH
+YAKU_BULK_PREP_PARALLEL
+YAKU_BULK_PREP_WORKERS
+YAKU_BULK_RUN_BATCH
+YAKU_BULK_RUN_PARTS
+YAKU_CAMPAIGN_BACKEND
+YAKU_CAMPAIGN_DSN
+YAKU_CAMPAIGN_READ_DSN
+YAKU_FTP_BACKUP_CATCHUP_DAYS
+YAKU_FTP_BACKUP_FORMAT
+YAKU_FTP_BACKUP_GRACE_MIN
+YAKU_FTP_BACKUP_KINDS
+YAKU_FTP_BASE
+YAKU_FTP_HOST
+YAKU_FTP_HOST_KEY
+YAKU_FTP_KEY_FILE
+YAKU_FTP_PASSWORD
+YAKU_FTP_PORT
+YAKU_FTP_PROTOCOL
+YAKU_FTP_TLS_SKIP_VERIFY
+YAKU_FTP_USER
 YAKU_HLR_CALL_LOG
 YAKU_MIGRATE_SKIP_TRIGGERS
+YAKU_PRODUCT_CONTACT
+YAKU_PRODUCT_CREDIT
+YAKU_PRODUCT_NAME
+YAKU_PRODUCT_WEBSITE
+YAKU_PULL_ADDR
+YAKU_RESTORE_KEEP_HOURS
+YAKU_SMPP_WAIT_ANSWERS
 YAKU_VENDOR_CALL_LOG
 YAKU_WEBHOOK_CALL_LOG
 # typos: a name, Known, Suggest and Describe of it
@@ -480,6 +562,14 @@ YAKU_ADMIN_ADDR_BLACKHOL	false	YAKU_ADMIN_ADDR_BLACKHOLE
 YAKU_DMIN_ADDR_BLACKHOLE	false	YAKU_ADMIN_ADDR_BLACKHOLE	
 yaku_admin_addr_blackhole	false	YAKU_ADMIN_ADDR_BLACKHOLE	
 YAKU_ADMIN_AQDR_BLACKHOLE	false	YAKU_ADMIN_ADDR_BLACKHOLE	
+YAKU_ADMIN_ADDR_BULK_PRE	false	YAKU_ADMIN_ADDR_BULK_PREP	
+YAKU_DMIN_ADDR_BULK_PREP	false	YAKU_ADMIN_ADDR_BULK_PREP	
+yaku_admin_addr_bulk_prep	false	YAKU_ADMIN_ADDR_BULK_PREP	
+YAKU_ADMIN_AQDR_BULK_PREP	false	YAKU_ADMIN_ADDR_BULK_PREP	
+YAKU_ADMIN_ADDR_BULK_RU	false	YAKU_ADMIN_ADDR_BULK_RUN	
+YAKU_DMIN_ADDR_BULK_RUN	false	YAKU_ADMIN_ADDR_BULK_RUN	
+yaku_admin_addr_bulk_run	false	YAKU_ADMIN_ADDR_BULK_RUN	
+YAKU_ADMIN_AQDR_BULK_RUN	false	YAKU_ADMIN_ADDR_BULK_RUN	
 YAKU_ADMIN_ADDR_DB_WORKE	false	YAKU_ADMIN_ADDR_DB_WORKER	
 YAKU_DMIN_ADDR_DB_WORKER	false	YAKU_ADMIN_ADDR_DB_WORKER	
 yaku_admin_addr_db_worker	false	YAKU_ADMIN_ADDR_DB_WORKER	
@@ -504,6 +594,10 @@ YAKU_ADMIN_ADDR_M	false	YAKU_ADMIN_ADDR_MO
 YAKU_DMIN_ADDR_MO	false	YAKU_ADMIN_ADDR_MO	
 yaku_admin_addr_mo	false	YAKU_ADMIN_ADDR_MO	
 YAKU_ADMIQ_ADDR_MO	false	YAKU_ADMIN_ADDR_MO	
+YAKU_ADMIN_ADDR_PULL_VENDO	false	YAKU_ADMIN_ADDR_PULL_VENDOR	
+YAKU_DMIN_ADDR_PULL_VENDOR	false	YAKU_ADMIN_ADDR_PULL_VENDOR	
+yaku_admin_addr_pull_vendor	false	YAKU_ADMIN_ADDR_PULL_VENDOR	
+YAKU_ADMIN_ADQR_PULL_VENDOR	false	YAKU_ADMIN_ADDR_PULL_VENDOR	
 YAKU_ADMIN_ADDR_RETENTIO	false	YAKU_ADMIN_ADDR_RETENTION	
 YAKU_DMIN_ADDR_RETENTION	false	YAKU_ADMIN_ADDR_RETENTION	
 yaku_admin_addr_retention	false	YAKU_ADMIN_ADDR_RETENTION	
@@ -612,10 +706,58 @@ YAKU_BLACKHOLE_BATC	false	YAKU_BLACKHOLE_BATCH
 YAKU_LACKHOLE_BATCH	false	YAKU_BLACKHOLE_BATCH	
 yaku_blackhole_batch	false	YAKU_BLACKHOLE_BATCH	
 YAKU_BLACKQOLE_BATCH	false	YAKU_BLACKHOLE_BATCH	
+YAKU_BULK_CLAIM_SE	false	YAKU_BULK_CLAIM_SEC	
+YAKU_ULK_CLAIM_SEC	false	YAKU_BULK_CLAIM_SEC	
+yaku_bulk_claim_sec	false	YAKU_BULK_CLAIM_SEC	
+YAKU_BULKQCLAIM_SEC	false	YAKU_BULK_CLAIM_SEC	
+YAKU_BULK_LOST_SE	false	YAKU_BULK_LOST_SEC	
+YAKU_ULK_LOST_SEC	false	YAKU_BULK_LOST_SEC	
+yaku_bulk_lost_sec	false	YAKU_BULK_LOST_SEC	
+YAKU_BULKQLOST_SEC	false	YAKU_BULK_LOST_SEC	
+YAKU_BULK_MAX_FILE_M	false	YAKU_BULK_MAX_FILE_MB	
+YAKU_ULK_MAX_FILE_MB	false	YAKU_BULK_MAX_FILE_MB	
+yaku_bulk_max_file_mb	false	YAKU_BULK_MAX_FILE_MB	
+YAKU_BULK_QAX_FILE_MB	false	YAKU_BULK_MAX_FILE_MB	
+YAKU_BULK_MAX_FILE_ROW	false	YAKU_BULK_MAX_FILE_ROWS	
+YAKU_ULK_MAX_FILE_ROWS	false	YAKU_BULK_MAX_FILE_ROWS	
+yaku_bulk_max_file_rows	false	YAKU_BULK_MAX_FILE_ROWS	
+YAKU_BULK_MQX_FILE_ROWS	false	YAKU_BULK_MAX_FILE_ROWS	
+YAKU_BULK_PREP_BATC	false	YAKU_BULK_PREP_BATCH	
+YAKU_ULK_PREP_BATCH	false	YAKU_BULK_PREP_BATCH	
+yaku_bulk_prep_batch	false	YAKU_BULK_PREP_BATCH	
+YAKU_BULK_QREP_BATCH	false	YAKU_BULK_PREP_BATCH	
+YAKU_BULK_PREP_PARALLE	false	YAKU_BULK_PREP_PARALLEL	
+YAKU_ULK_PREP_PARALLEL	false	YAKU_BULK_PREP_PARALLEL	
+yaku_bulk_prep_parallel	false	YAKU_BULK_PREP_PARALLEL	
+YAKU_BULK_PQEP_PARALLEL	false	YAKU_BULK_PREP_PARALLEL	
+YAKU_BULK_PREP_WORKER	false	YAKU_BULK_PREP_WORKERS	
+YAKU_ULK_PREP_WORKERS	false	YAKU_BULK_PREP_WORKERS	
+yaku_bulk_prep_workers	false	YAKU_BULK_PREP_WORKERS	
+YAKU_BULK_PQEP_WORKERS	false	YAKU_BULK_PREP_WORKERS	
+YAKU_BULK_RUN_BATC	false	YAKU_BULK_RUN_BATCH	
+YAKU_ULK_RUN_BATCH	false	YAKU_BULK_RUN_BATCH	
+yaku_bulk_run_batch	false	YAKU_BULK_RUN_BATCH	
+YAKU_BULKQRUN_BATCH	false	YAKU_BULK_RUN_BATCH	
+YAKU_BULK_RUN_PART	false	YAKU_BULK_RUN_PARTS	
+YAKU_ULK_RUN_PARTS	false	YAKU_BULK_RUN_PARTS	
+yaku_bulk_run_parts	false	YAKU_BULK_RUN_PARTS	
+YAKU_BULKQRUN_PARTS	false	YAKU_BULK_RUN_PARTS	
 YAKU_CACHE_REFRESH_SE	false	YAKU_CACHE_REFRESH_SEC	
 YAKU_ACHE_REFRESH_SEC	false	YAKU_CACHE_REFRESH_SEC	
 yaku_cache_refresh_sec	false	YAKU_CACHE_REFRESH_SEC	
 YAKU_CACHE_QEFRESH_SEC	false	YAKU_CACHE_REFRESH_SEC	
+YAKU_CAMPAIGN_BACKEN	false	YAKU_CAMPAIGN_BACKEND	
+YAKU_AMPAIGN_BACKEND	false	YAKU_CAMPAIGN_BACKEND	
+yaku_campaign_backend	false	YAKU_CAMPAIGN_BACKEND	
+YAKU_CAMPAQGN_BACKEND	false	YAKU_CAMPAIGN_BACKEND	
+YAKU_CAMPAIGN_DS	false	YAKU_CAMPAIGN_DSN	
+YAKU_AMPAIGN_DSN	false	YAKU_CAMPAIGN_DSN	
+yaku_campaign_dsn	false	YAKU_CAMPAIGN_DSN	
+YAKU_CAMQAIGN_DSN	false	YAKU_CAMPAIGN_DSN	
+YAKU_CAMPAIGN_READ_DS	false	YAKU_CAMPAIGN_READ_DSN	
+YAKU_AMPAIGN_READ_DSN	false	YAKU_CAMPAIGN_READ_DSN	
+yaku_campaign_read_dsn	false	YAKU_CAMPAIGN_READ_DSN	
+YAKU_CAMPAIQN_READ_DSN	false	YAKU_CAMPAIGN_READ_DSN	
 YAKU_CAPTURE_MAX_RECORD	false	YAKU_CAPTURE_MAX_RECORDS	
 YAKU_APTURE_MAX_RECORDS	false	YAKU_CAPTURE_MAX_RECORDS	
 yaku_capture_max_records	false	YAKU_CAPTURE_MAX_RECORDS	
@@ -640,10 +782,18 @@ YAKU_CONCAT_MO_STOR	false	YAKU_CONCAT_MO_STORE
 YAKU_ONCAT_MO_STORE	false	YAKU_CONCAT_MO_STORE	
 yaku_concat_mo_store	false	YAKU_CONCAT_MO_STORE	
 YAKU_CONCAQ_MO_STORE	false	YAKU_CONCAT_MO_STORE	
+YAKU_CONCAT_MO_TIMEOUT_SE	false	YAKU_CONCAT_MO_TIMEOUT_SEC	
+YAKU_ONCAT_MO_TIMEOUT_SEC	false	YAKU_CONCAT_MO_TIMEOUT_SEC	
+yaku_concat_mo_timeout_sec	false	YAKU_CONCAT_MO_TIMEOUT_SEC	
+YAKU_CONCAT_MQ_TIMEOUT_SEC	false	YAKU_CONCAT_MO_TIMEOUT_SEC	
 YAKU_CONCAT_MT_STOR	false	YAKU_CONCAT_MT_STORE	
 YAKU_ONCAT_MT_STORE	false	YAKU_CONCAT_MT_STORE	
 yaku_concat_mt_store	false	YAKU_CONCAT_MT_STORE	
 YAKU_CONCAQ_MT_STORE	false	YAKU_CONCAT_MT_STORE	
+YAKU_CONCAT_MT_TIMEOUT_SE	false	YAKU_CONCAT_MT_TIMEOUT_SEC	
+YAKU_ONCAT_MT_TIMEOUT_SEC	false	YAKU_CONCAT_MT_TIMEOUT_SEC	
+yaku_concat_mt_timeout_sec	false	YAKU_CONCAT_MT_TIMEOUT_SEC	
+YAKU_CONCAT_MQ_TIMEOUT_SEC	false	YAKU_CONCAT_MO_TIMEOUT_SEC	
 YAKU_CONCAT_STALE_HOUR	false	YAKU_CONCAT_STALE_HOURS	
 YAKU_ONCAT_STALE_HOURS	false	YAKU_CONCAT_STALE_HOURS	
 yaku_concat_stale_hours	false	YAKU_CONCAT_STALE_HOURS	
@@ -728,6 +878,58 @@ YAKU_EN	false	YAKU_ENV
 YAKU_NV	false	YAKU_ENV	
 yaku_env	false	YAKU_ENV	
 YAKUQENV	false	YAKU_ENV	
+YAKU_FTP_BACKUP_CATCHUP_DAY	false	YAKU_FTP_BACKUP_CATCHUP_DAYS	
+YAKU_TP_BACKUP_CATCHUP_DAYS	false	YAKU_FTP_BACKUP_CATCHUP_DAYS	
+yaku_ftp_backup_catchup_days	false	YAKU_FTP_BACKUP_CATCHUP_DAYS	
+YAKU_FTP_BACKUQ_CATCHUP_DAYS	false	YAKU_FTP_BACKUP_CATCHUP_DAYS	
+YAKU_FTP_BACKUP_FORMA	false	YAKU_FTP_BACKUP_FORMAT	
+YAKU_TP_BACKUP_FORMAT	false	YAKU_FTP_BACKUP_FORMAT	
+yaku_ftp_backup_format	false	YAKU_FTP_BACKUP_FORMAT	
+YAKU_FTP_BAQKUP_FORMAT	false	YAKU_FTP_BACKUP_FORMAT	
+YAKU_FTP_BACKUP_GRACE_MI	false	YAKU_FTP_BACKUP_GRACE_MIN	
+YAKU_TP_BACKUP_GRACE_MIN	false	YAKU_FTP_BACKUP_GRACE_MIN	
+yaku_ftp_backup_grace_min	false	YAKU_FTP_BACKUP_GRACE_MIN	
+YAKU_FTP_BACQUP_GRACE_MIN	false	YAKU_FTP_BACKUP_GRACE_MIN	
+YAKU_FTP_BACKUP_KIND	false	YAKU_FTP_BACKUP_KINDS	
+YAKU_TP_BACKUP_KINDS	false	YAKU_FTP_BACKUP_KINDS	
+yaku_ftp_backup_kinds	false	YAKU_FTP_BACKUP_KINDS	
+YAKU_FTP_BQCKUP_KINDS	false	YAKU_FTP_BACKUP_KINDS	
+YAKU_FTP_BAS	false	YAKU_FTP_BASE	
+YAKU_TP_BASE	false	YAKU_FTP_BASE	
+yaku_ftp_base	false	YAKU_FTP_BASE	
+YAKU_FQP_BASE	false	YAKU_FTP_BASE	
+YAKU_FTP_HOS	false	YAKU_FTP_HOST	
+YAKU_TP_HOST	false	YAKU_FTP_HOST	
+yaku_ftp_host	false	YAKU_FTP_HOST	
+YAKU_FQP_HOST	false	YAKU_FTP_HOST	
+YAKU_FTP_HOST_KE	false	YAKU_FTP_HOST_KEY	
+YAKU_TP_HOST_KEY	false	YAKU_FTP_HOST_KEY	
+yaku_ftp_host_key	false	YAKU_FTP_HOST_KEY	
+YAKU_FTPQHOST_KEY	false	YAKU_FTP_HOST_KEY	
+YAKU_FTP_KEY_FIL	false	YAKU_FTP_KEY_FILE	
+YAKU_TP_KEY_FILE	false	YAKU_FTP_KEY_FILE	
+yaku_ftp_key_file	false	YAKU_FTP_KEY_FILE	
+YAKU_FTPQKEY_FILE	false	YAKU_FTP_KEY_FILE	
+YAKU_FTP_PASSWOR	false	YAKU_FTP_PASSWORD	
+YAKU_TP_PASSWORD	false	YAKU_FTP_PASSWORD	
+yaku_ftp_password	false	YAKU_FTP_PASSWORD	
+YAKU_FTPQPASSWORD	false	YAKU_FTP_PASSWORD	
+YAKU_FTP_POR	false	YAKU_FTP_PORT	
+YAKU_TP_PORT	false	YAKU_FTP_PORT	
+yaku_ftp_port	false	YAKU_FTP_PORT	
+YAKU_FQP_PORT	false	YAKU_FTP_PORT	
+YAKU_FTP_PROTOCO	false	YAKU_FTP_PROTOCOL	
+YAKU_TP_PROTOCOL	false	YAKU_FTP_PROTOCOL	
+yaku_ftp_protocol	false	YAKU_FTP_PROTOCOL	
+YAKU_FTPQPROTOCOL	false	YAKU_FTP_PROTOCOL	
+YAKU_FTP_TLS_SKIP_VERIF	false	YAKU_FTP_TLS_SKIP_VERIFY	
+YAKU_TP_TLS_SKIP_VERIFY	false	YAKU_FTP_TLS_SKIP_VERIFY	
+yaku_ftp_tls_skip_verify	false	YAKU_FTP_TLS_SKIP_VERIFY	
+YAKU_FTP_TLSQSKIP_VERIFY	false	YAKU_FTP_TLS_SKIP_VERIFY	
+YAKU_FTP_USE	false	YAKU_FTP_USER	
+YAKU_TP_USER	false	YAKU_FTP_USER	
+yaku_ftp_user	false	YAKU_FTP_USER	
+YAKU_FQP_USER	false	YAKU_FTP_USER	
 YAKU_FX_TIMEOUT_M	false	YAKU_FX_TIMEOUT_MS	
 YAKU_X_TIMEOUT_MS	false	YAKU_FX_TIMEOUT_MS	
 yaku_fx_timeout_ms	false	YAKU_FX_TIMEOUT_MS	
@@ -940,6 +1142,10 @@ YAKU_MONITOR_SPIKE_FACTO	false	YAKU_MONITOR_SPIKE_FACTOR
 YAKU_ONITOR_SPIKE_FACTOR	false	YAKU_MONITOR_SPIKE_FACTOR	
 yaku_monitor_spike_factor	false	YAKU_MONITOR_SPIKE_FACTOR	
 YAKU_MONITORQSPIKE_FACTOR	false	YAKU_MONITOR_SPIKE_FACTOR	
+YAKU_MONITOR_SQL_CONN_PC	false	YAKU_MONITOR_SQL_CONN_PCT	
+YAKU_ONITOR_SQL_CONN_PCT	false	YAKU_MONITOR_SQL_CONN_PCT	
+yaku_monitor_sql_conn_pct	false	YAKU_MONITOR_SQL_CONN_PCT	
+YAKU_MONITORQSQL_CONN_PCT	false	YAKU_MONITOR_SQL_CONN_PCT	
 YAKU_MONITOR_STORE_PING_M	false	YAKU_MONITOR_STORE_PING_MS	
 YAKU_ONITOR_STORE_PING_MS	false	YAKU_MONITOR_STORE_PING_MS	
 yaku_monitor_store_ping_ms	false	YAKU_MONITOR_STORE_PING_MS	
@@ -988,6 +1194,26 @@ YAKU_PCAP_TCPDUM	false	YAKU_PCAP_TCPDUMP
 YAKU_CAP_TCPDUMP	false	YAKU_PCAP_TCPDUMP	
 yaku_pcap_tcpdump	false	YAKU_PCAP_TCPDUMP	
 YAKU_PCAQ_TCPDUMP	false	YAKU_PCAP_TCPDUMP	
+YAKU_PRODUCT_CONTAC	false	YAKU_PRODUCT_CONTACT	
+YAKU_RODUCT_CONTACT	false	YAKU_PRODUCT_CONTACT	
+yaku_product_contact	false	YAKU_PRODUCT_CONTACT	
+YAKU_PRODUQT_CONTACT	false	YAKU_PRODUCT_CONTACT	
+YAKU_PRODUCT_CREDI	false	YAKU_PRODUCT_CREDIT	
+YAKU_RODUCT_CREDIT	false	YAKU_PRODUCT_CREDIT	
+yaku_product_credit	false	YAKU_PRODUCT_CREDIT	
+YAKU_PRODQCT_CREDIT	false	YAKU_PRODUCT_CREDIT	
+YAKU_PRODUCT_NAM	false	YAKU_PRODUCT_NAME	
+YAKU_RODUCT_NAME	false	YAKU_PRODUCT_NAME	
+yaku_product_name	false	YAKU_PRODUCT_NAME	
+YAKU_PROQUCT_NAME	false	YAKU_PRODUCT_NAME	
+YAKU_PRODUCT_WEBSIT	false	YAKU_PRODUCT_WEBSITE	
+YAKU_RODUCT_WEBSITE	false	YAKU_PRODUCT_WEBSITE	
+yaku_product_website	false	YAKU_PRODUCT_WEBSITE	
+YAKU_PRODUQT_WEBSITE	false	YAKU_PRODUCT_WEBSITE	
+YAKU_PULL_ADD	false	YAKU_PULL_ADDR	
+YAKU_ULL_ADDR	false	YAKU_PULL_ADDR	
+yaku_pull_addr	false	YAKU_PULL_ADDR	
+YAKU_PUQL_ADDR	false	YAKU_PULL_ADDR	
 YAKU_PUSH_BASE_DELAY_SE	false	YAKU_PUSH_BASE_DELAY_SEC	
 YAKU_USH_BASE_DELAY_SEC	false	YAKU_PUSH_BASE_DELAY_SEC	
 yaku_push_base_delay_sec	false	YAKU_PUSH_BASE_DELAY_SEC	
@@ -1208,6 +1434,10 @@ YAKU_REROUT	false	YAKU_REROUTE
 YAKU_EROUTE	false	YAKU_REROUTE	
 yaku_reroute	false	YAKU_REROUTE	
 YAKU_RQROUTE	false	YAKU_REROUTE	
+YAKU_RESTORE_KEEP_HOUR	false	YAKU_RESTORE_KEEP_HOURS	
+YAKU_ESTORE_KEEP_HOURS	false	YAKU_RESTORE_KEEP_HOURS	
+yaku_restore_keep_hours	false	YAKU_RESTORE_KEEP_HOURS	
+YAKU_RESTORQ_KEEP_HOURS	false	YAKU_RESTORE_KEEP_HOURS	
 YAKU_RETENTION_INTERVAL_SE	false	YAKU_RETENTION_INTERVAL_SEC	
 YAKU_ETENTION_INTERVAL_SEC	false	YAKU_RETENTION_INTERVAL_SEC	
 yaku_retention_interval_sec	false	YAKU_RETENTION_INTERVAL_SEC	
@@ -1252,6 +1482,18 @@ YAKU_SMPP_MAX_CONN	false	YAKU_SMPP_MAX_CONNS
 YAKU_MPP_MAX_CONNS	false	YAKU_SMPP_MAX_CONNS	
 yaku_smpp_max_conns	false	YAKU_SMPP_MAX_CONNS	
 YAKU_SMPPQMAX_CONNS	false	YAKU_SMPP_MAX_CONNS	
+YAKU_SMPP_PART_RESEND_MA	false	YAKU_SMPP_PART_RESEND_MAX	
+YAKU_MPP_PART_RESEND_MAX	false	YAKU_SMPP_PART_RESEND_MAX	
+yaku_smpp_part_resend_max	false	YAKU_SMPP_PART_RESEND_MAX	
+YAKU_SMPP_PAQT_RESEND_MAX	false	YAKU_SMPP_PART_RESEND_MAX	
+YAKU_SMPP_PART_RESEND_SE	false	YAKU_SMPP_PART_RESEND_SEC	
+YAKU_MPP_PART_RESEND_SEC	false	YAKU_SMPP_PART_RESEND_SEC	
+yaku_smpp_part_resend_sec	false	YAKU_SMPP_PART_RESEND_SEC	
+YAKU_SMPP_PAQT_RESEND_SEC	false	YAKU_SMPP_PART_RESEND_SEC	
+YAKU_SMPP_PART_RESEND_STOR	false	YAKU_SMPP_PART_RESEND_STORE	
+YAKU_MPP_PART_RESEND_STORE	false	YAKU_SMPP_PART_RESEND_STORE	
+yaku_smpp_part_resend_store	false	YAKU_SMPP_PART_RESEND_STORE	
+YAKU_SMPP_PARQ_RESEND_STORE	false	YAKU_SMPP_PART_RESEND_STORE	
 YAKU_SMPP_SERVER_MAX_IN_FLIGH	false	YAKU_SMPP_SERVER_MAX_IN_FLIGHT	
 YAKU_MPP_SERVER_MAX_IN_FLIGHT	false	YAKU_SMPP_SERVER_MAX_IN_FLIGHT	
 yaku_smpp_server_max_in_flight	false	YAKU_SMPP_SERVER_MAX_IN_FLIGHT	
@@ -1288,6 +1530,10 @@ YAKU_SMPP_VENDOR_INBOUND_WORKER	false	YAKU_SMPP_VENDOR_INBOUND_WORKERS
 YAKU_MPP_VENDOR_INBOUND_WORKERS	false	YAKU_SMPP_VENDOR_INBOUND_WORKERS	
 yaku_smpp_vendor_inbound_workers	false	YAKU_SMPP_VENDOR_INBOUND_WORKERS	
 YAKU_SMPP_VENDORQINBOUND_WORKERS	false	YAKU_SMPP_VENDOR_INBOUND_WORKERS	
+YAKU_SMPP_WAIT_ANSWER	false	YAKU_SMPP_WAIT_ANSWERS	
+YAKU_MPP_WAIT_ANSWERS	false	YAKU_SMPP_WAIT_ANSWERS	
+yaku_smpp_wait_answers	false	YAKU_SMPP_WAIT_ANSWERS	
+YAKU_SMPP_WQIT_ANSWERS	false	YAKU_SMPP_WAIT_ANSWERS	
 YAKU_SMPP_WINDO	false	YAKU_SMPP_WINDOW	
 YAKU_MPP_WINDOW	false	YAKU_SMPP_WINDOW	
 yaku_smpp_window	false	YAKU_SMPP_WINDOW	
@@ -1346,13 +1592,13 @@ yaku_worker_charges	false	YAKU_WORKER_CHARGES
 YAKU_WORKQR_CHARGES	false	YAKU_WORKER_CHARGES	
 # groups: describe's lines in their groups
 [Stores]
-YAKU_CONFIG_BACKEND	Settings database type: mysql or mssql (unset = from its DSN)
+YAKU_CONFIG_BACKEND	Settings database: sqldatabase (default; MySQL or SQL Server by its DSN)
 YAKU_CONFIG_DSN	Connection string for the settings database
 YAKU_CONFIG_READ_DSN	Read DSN of the settings database; unset = read where it is written
-YAKU_QUEUE_BACKEND	Where queues run: mysql (default), mssql, or redis (Redis only)
-YAKU_QUEUE_DSN	The queue database (with YAKU_QUEUE_BACKEND=mysql or mssql)
+YAKU_QUEUE_BACKEND	Where queues run: sqldatabase (default) or redis (Redis only)
+YAKU_QUEUE_DSN	The queue database (with YAKU_QUEUE_BACKEND=sqldatabase)
 YAKU_QUEUE_READ_DSN	Read DSN of the queue database; unset = read where it is written
-YAKU_HLR_BACKEND	HLR database type: mysql or mssql (unset = from its DSN)
+YAKU_HLR_BACKEND	HLR database: sqldatabase (default; MySQL or SQL Server by its DSN)
 YAKU_QUEUE_REDIS_ADDR	The queues' own Redis, host:port; unset = the main Redis
 YAKU_QUEUE_REDIS_PASSWORD	Password of the queues' own Redis
 YAKU_QUEUE_REDIS_DB	Database number on the queues' own Redis (default 0)
@@ -1362,12 +1608,15 @@ YAKU_QUEUE_REDIS_MASTER_NAME	Name those Sentinels monitor the queues' Redis by
 YAKU_QUEUE_REDIS_SENTINEL_PASSWORD	Password of the queue Redis's Sentinels, if any
 YAKU_HLR_DSN	HLR data, vendor sessions; unset = the queue database
 YAKU_HLR_READ_DSN	Read DSN of the HLR database; unset = read where it is written
-YAKU_HOT_BACKEND	Record database type: mysql or mssql (unset = from its DSN)
+YAKU_HOT_BACKEND	Record database: sqldatabase (default; MySQL or SQL Server by its DSN)
 YAKU_HOT_DSN	Connection string for the recent-records database
 YAKU_HOT_READ_DSN	Read DSN of the record database; unset = read where it is written
-YAKU_COLD_BACKEND	Where old records are archived (mysql)
+YAKU_COLD_BACKEND	Where old records are archived (sqldatabase)
 YAKU_COLD_DSN	Connection string for the archive database
 YAKU_COLD_READ_DSN	Read DSN of the archive database; unset = read where it is written
+YAKU_CAMPAIGN_DSN	The campaign database (bulk campaigns' rows); unset = campaigns off
+YAKU_CAMPAIGN_READ_DSN	Read DSN of the campaign database; unset = read where it is written
+YAKU_CAMPAIGN_BACKEND	Campaign database: sqldatabase (default; MySQL or SQL Server by its DSN)
 YAKU_AUTO_MIGRATE	Create and upgrade the databases at start (default on)
 YAKU_AUTO_SEED	Add demo rows on first start (default off; dev boxes only)
 YAKU_MIGRATE_SKIP_TRIGGERS	MySQL: skip triggers this login may not create (no audit hash chain)
@@ -1381,15 +1630,15 @@ YAKU_REDIS_DB	Redis database number (default 0)
 YAKU_REDIS_POOL_SIZE	Connections one Redis client keeps (default 10 a CPU)
 YAKU_REDIS_POOL_TIMEOUT_MS	Wait for a free Redis connection before failing, ms (4000)
 YAKU_REDIS_BALANCE_TIMEOUT_MS	Wait for Redis in a balance deduction (connection + answer), ms (30000)
-YAKU_REDIS_SYNC_SEC	Seconds between copying settings from MySQL to Redis (default 30)
+YAKU_REDIS_SYNC_SEC	Seconds between copying settings from the database to Redis (default 30)
 YAKU_REDIS_WATCH_SEC	Seconds between checks for new settings in Redis (default 3)
 [Whole gateway and roles]
 YAKU_ROLES	Roles the whole gateway runs, comma list; empty = all
 YAKU_CONTROL_ADDR	Local port the console uses to start/stop roles (127.0.0.1:8099)
 YAKU_DEPLOYMENT_ID	This gateway's name (e.g. lhr-1); set = it keeps its own queues
-YAKU_DB_MAX_OPEN	Most MySQL connections one role keeps per database (16 or 8)
-YAKU_DB_MAX_IDLE	Unused MySQL connections a role keeps ready per database (8 or 4)
-YAKU_DB_IDLE_SEC	Seconds before an unused MySQL connection is closed (300)
+YAKU_DB_MAX_OPEN	Most database connections one role keeps per database (16 or 8)
+YAKU_DB_MAX_IDLE	Unused connections a role keeps ready per database (8 or 4)
+YAKU_DB_IDLE_SEC	Seconds before an unused database connection is closed (300)
 YAKU_DB_INTERPOLATE	Values put into a statement by the driver: 1 round trip, not 3 (on)
 YAKU_RECORDS_VIA	worker (default with Redis): the DB worker writes the records; direct
 YAKU_WORKER_CHARGES	Retired 26 Oct 2026: nothing reads it
@@ -1422,12 +1671,17 @@ YAKU_SUPERVISED	Set by the gateway on the roles it starts; not a file setting
 YAKU_CONSOLE_MENUS	Console menus: cursor (arrow keys) or numbers
 YAKU_CACHE_REFRESH_SEC	Seconds between checks for changed settings (default 30)
 YAKU_WEBHOOK_RELOAD_SEC	Seconds between checks for changed customer webhooks (3)
-YAKU_BALANCE_REPLY_CACHE_MS	Ms a reply's balance read from MySQL is reused (2000; 0 = never)
+YAKU_BALANCE_REPLY_CACHE_MS	Ms a reply's balance read from the database is reused (2000; 0 = never)
+YAKU_PRODUCT_NAME	Product name people see (console, monitor); default Yakugate
+YAKU_PRODUCT_WEBSITE	Web address shown with the name; none = not shown
+YAKU_PRODUCT_CONTACT	Sales address shown in the console; none = not shown
+YAKU_PRODUCT_CREDIT	Who made it, in the console; none = not shown
 [Listeners]
 YAKU_API_ADDR	Submit API port for clients (default :8080)
 YAKU_SMPP_ADDR	SMPP port for clients (default :2775); off = no plain port, TLS only
 YAKU_DLR_ADDR	Port where vendors post delivery receipts (default :8090)
 YAKU_MO_ADDR	Port where vendors post incoming messages (default :8091)
+YAKU_PULL_ADDR	Port where pull vendors fetch their messages (default :8092)
 YAKU_ADMIN_ADDR	Health/admin port of a role: /healthz, /readyz, /status; unset = none
 YAKU_HEALTH_ADDR	Health-only port (/healthz, /readyz) of a role; unset = none
 YAKU_HTTP_IDLE_PER_HOST	Idle connections kept per host for vendor calls and webhooks (512)
@@ -1468,6 +1722,15 @@ YAKU_SPRAY_DISTINCT_THRESHOLD	Different logins one IP may try before it is block
 YAKU_LOG_REJECTS	off = do not record refused submits
 YAKU_REROUTE	off = do not move messages off a vendor that is down
 YAKU_MASK_MIN_DIGITS	Shortest digit run hidden when text is masked (default 4)
+YAKU_BULK_MAX_FILE_ROWS	Most rows in one file of a bulk campaign (1000000)
+YAKU_BULK_MAX_FILE_MB	Largest file of a bulk campaign, in MB (100)
+YAKU_BULK_PREP_WORKERS	Bulk campaigns one bulk-prep prepares at once (2)
+YAKU_BULK_PREP_BATCH	Uploaded rows bulk-prep prepares in one step (1000)
+YAKU_BULK_PREP_PARALLEL	Batches of one campaign bulk-prep judges at once, written in order (4)
+YAKU_BULK_RUN_BATCH	Most campaign rows bulk-run reads at once (200)
+YAKU_BULK_RUN_PARTS	Parts of a campaign batch bulk-run queues at once (4)
+YAKU_BULK_CLAIM_SEC	Seconds a campaign job is held without a renewal (60)
+YAKU_BULK_LOST_SEC	Seconds a campaign row stays sending before it is lost (600)
 [HLR]
 YAKU_HLR_DIP_URL	Live number-lookup URL with {msisdn}; unset = data only
 YAKU_HLR_DIP_TIMEOUT_MS	Longest wait for one live lookup, ms (default 300)
@@ -1487,14 +1750,20 @@ YAKU_SMPP_SERVER_OVER_LIMIT	Over that limit: hold (wait their turn) or throttle 
 YAKU_SMPP_DELIVER_BATCH	Receipts/incoming taken per pass for SMPP clients (200)
 YAKU_SMPP_DELIVER_MS	Retired: read for receipts and MO while YAKU_QUEUE_DLR/MO_* are unset
 YAKU_SMPP_DRAIN_SEC	Seconds a vendor bind waits for answers when stopping (5)
-YAKU_SMPP_THROTTLE_PAUSE_SEC	Pause after a vendor says throttled, when its own is unset (1)
+YAKU_SMPP_THROTTLE_PAUSE_SEC	Retired 25 Nov 2026: nothing reads it; each vendor's own pause stands
+YAKU_SMPP_WAIT_ANSWERS	Vendor batch waits for the last one's answers; a vendor's own wins (off)
+YAKU_SMPP_PART_RESEND_SEC	Seconds a long message's refused part waits to go again alone (3)
+YAKU_SMPP_PART_RESEND_MAX	Most times one refused packet is sent again alone; 0 = never (3)
+YAKU_SMPP_PART_RESEND_STORE	Where refused parts wait to go again: memory, redis, sqldatabase
 YAKU_SMPP_VENDOR_INBOUND_WORKERS	Workers per vendor bind for receipts and incoming (4)
-YAKU_RECEIPTS_IN_REDIS	Receipts use Redis, MySQL written after in batches (on; 0 = off)
+YAKU_RECEIPTS_IN_REDIS	Receipts use Redis, the database written after in batches (on; 0 = off)
 YAKU_VENDOR_RELOAD_SEC	Seconds between re-reading vendor settings (default 30)
 YAKU_VENDOR_CALL_LOG	HTTP vendor answers keeping their raw call: all, failed, off (all)
-YAKU_CONCAT_ASSEMBLY_TIMEOUT_SEC	Seconds to wait for all parts of a long message (60)
-YAKU_CONCAT_MO_STORE	Where incoming (MO) long-message parts wait: mysql, redis, memory
-YAKU_CONCAT_MT_STORE	Where a client's long-message parts wait: mysql, redis, memory
+YAKU_CONCAT_ASSEMBLY_TIMEOUT_SEC	Seconds long-message parts wait, MT and MO, when their own is unset (60)
+YAKU_CONCAT_MO_STORE	Where incoming (MO) long-message parts wait: sqldatabase, redis, memory
+YAKU_CONCAT_MO_TIMEOUT_SEC	Seconds incoming (MO) long-message parts wait for each other (60)
+YAKU_CONCAT_MT_STORE	Where a client's long-message parts wait: sqldatabase, redis, memory
+YAKU_CONCAT_MT_TIMEOUT_SEC	Seconds a client's long-message parts wait for each other (60)
 YAKU_CONCAT_STALE_HOURS	Hours to keep part receipts that never all came (48)
 YAKU_BLACKHOLE_BATCH	Messages the test vendor takes per pass (default 500)
 [Receipts and incoming]
@@ -1512,7 +1781,7 @@ YAKU_PUSH_MAX_DELAY_SEC	Longest wait between tries, seconds (default 3600)
 YAKU_PUSH_GIVE_UP_AFTER_SEC	Give up on a client URL after this many seconds (86400)
 YAKU_WEBHOOK_CALL_LOG	Webhook tries keeping their request and answer: all, failed, off (all)
 [Retry and quality]
-YAKU_MAX_ATTEMPTS	Send tries per message before it fails (default 5)
+YAKU_MAX_ATTEMPTS	Retired 16 Nov 2026: a message's tries are its routing rule's
 YAKU_QUALITY_WINDOW_MIN	Minutes of results used to judge a vendor (default 60)
 YAKU_QUALITY_MIN_SAMPLE	Results a vendor needs before it is judged (default 20)
 [Billing and abuse]
@@ -1532,6 +1801,20 @@ YAKU_RETENTION_SKIP_CHECKSUM	true = archive on row count alone when checksum fai
 YAKU_BACKUP_ROOT	Folder for backups (default ./backups)
 YAKU_BACKUP_INTERVAL_SEC	Seconds between backups (default 86400, once a day)
 YAKU_BACKUP_KEEP	Complete backups kept (default 7)
+YAKU_FTP_PROTOCOL	Backup server: sftp, ftps (explicit TLS) or ftp (default sftp)
+YAKU_FTP_HOST	Backup server for the daily backup; unset = no daily backup, no restore
+YAKU_FTP_PORT	Backup server port (default 22 sftp, 21 ftp/ftps)
+YAKU_FTP_USER	Backup server login
+YAKU_FTP_PASSWORD	Backup server password (sftp: or the key file's pass phrase)
+YAKU_FTP_KEY_FILE	SFTP private key file
+YAKU_FTP_BASE	Folder on the backup server the days go under
+YAKU_FTP_HOST_KEY	SFTP server key: ssh-keyscan line or SHA256: fingerprint
+YAKU_FTP_TLS_SKIP_VERIFY	1 = FTPS without checking the server certificate (warned)
+YAKU_FTP_BACKUP_FORMAT	dump, csv or both (default dump; a restore needs dump)
+YAKU_FTP_BACKUP_KINDS	Record kinds sent, comma-separated (default all)
+YAKU_FTP_BACKUP_GRACE_MIN	Minutes after midnight UTC before a day is sent (default 30)
+YAKU_FTP_BACKUP_CATCHUP_DAYS	Days back a missed or failed day is still sent (default 7)
+YAKU_RESTORE_KEEP_HOURS	Hours restored tables are kept (default 24)
 [Logs, monitoring, captures]
 YAKU_LOG_DIR	Folder for log files (default /var/log/yakugate)
 YAKU_FX_TIMEOUT_MS	Longest one call to a currency rate provider may take, ms (3000)
@@ -1553,10 +1836,11 @@ YAKU_MONITOR_LATENCY_MS	Event when acceptance p95 goes over this, in ms (50)
 YAKU_MONITOR_MEM_PCT	Event when host memory goes over this % (90)
 YAKU_MONITOR_QUEUE_AGE_SEC	Event when a queue's oldest ready message waits longer (300)
 YAKU_MONITOR_QUEUE_DEPTH	Event when more messages wait in one queue than this (10000)
-YAKU_MONITOR_STORE_PING_MS	A MySQL or Redis round trip slower than this is a warning (100)
-YAKU_MONITOR_MYSQL_CONN_PCT	MySQL connections over this % of max_connections is a warning (80)
+YAKU_MONITOR_STORE_PING_MS	A database or Redis round trip slower than this is a warning (100)
+YAKU_MONITOR_SQL_CONN_PCT	SQL database connections over this % of the most is a warning (80)
+YAKU_MONITOR_MYSQL_CONN_PCT	Old name of YAKU_MONITOR_SQL_CONN_PCT, still read
 YAKU_MONITOR_REDIS_MEM_PCT	Redis memory over this % of maxmemory is a warning (80)
-YAKU_MONITOR_REPLICA_LAG_SEC	A MySQL replica further behind than this, in seconds, is a warning (30)
+YAKU_MONITOR_REPLICA_LAG_SEC	A database replica further behind than this, seconds, is a warning (30)
 YAKU_MONITOR_REJECT_MIN_TPS	Refusal share judged only at this many messages/s (1)
 YAKU_MONITOR_REJECT_PCT	Event when refused share of incoming goes over this % (20)
 YAKU_MONITOR_SPIKE_FACTOR	Event when incoming is this many times its usual level (3)

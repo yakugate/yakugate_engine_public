@@ -4,6 +4,7 @@
 package refdata
 
 import (
+	"github.com/yakugate/yakugate/internal/model"
 	"time"
 
 	"github.com/yakugate/yakugate/internal/deployment"
@@ -219,6 +220,31 @@ type Account struct {
 	// that was already accepted.
 	DefaultDLRSellCard int64
 	DefaultHLRSellCard int64
+	// DefaultMTPromoSellCard and DefaultMOPromoSellCard price the account's
+	// Promotional messages (default_mt_promo_rate_card_id,
+	// default_mo_promo_rate_card_id, config/0186, customer scope PF-01). 0 = none:
+	// a Promotional message no Promotional card prices is sent, not charged.
+	DefaultMTPromoSellCard int64 `json:",omitempty"`
+	DefaultMOPromoSellCard int64 `json:",omitempty"`
+	// BundleUse is how the account pays (sms_service_config.bundle_use,
+	// config/0192; billing.NormalBundleUse): bundle_only or balance_only;
+	// "" = bundle first (a store without the column, a snapshot written
+	// before).
+	BundleUse string `json:",omitempty"`
+	// Campaign is the account's Campaigns tab with every default filled
+	// (sms_service_config.campaign_config, config/0195, bulk campaigns;
+	// model.CampaignConfigOf). Read it through Campaigns(): a snapshot
+	// written by an older engine has none (the zero value).
+	Campaign model.CampaignConfig `json:",omitempty"`
+	// OptOutCompany (opt_out_company, config/0195): a recipient's STOP
+	// blocks the number for the account's whole company, not the account.
+	OptOutCompany bool `json:",omitempty"`
+	// CompanyCampaignApproval is companies.campaign_approval (config/0196):
+	// who approves the company's campaigns; "" = ADMIN.
+	CompanyCampaignApproval string `json:",omitempty"`
+	// CompanyCredit is the company's credit limit (config/0196): On only
+	// for a postpaid company that turned it on.
+	CompanyCredit model.CreditLimit `json:",omitempty"`
 	// ChargeFailedHLR (sms_service_config.charge_failed_hlr): a live lookup
 	// that found nothing is charged too. With the message's network source it
 	// says at acceptance whether its lookup is one the billing role charges
@@ -320,6 +346,65 @@ type Account struct {
 	// the defaults today.
 	ShowMessage  bool
 	ShowSegments bool
+
+	// PromoSenders are the account's senders stored as promotional
+	// (sender_msg_types, config/0183, customer scope PF-03): every other sender
+	// is transactional. nil = none.
+	PromoSenders map[string]bool `json:",omitempty"`
+
+	// SenderCards are the account's cards per short code (sender_rate_cards,
+	// config/0194, Saleem 19 Nov 2026): sender -> {MT, MO} selling card (0 =
+	// none). A short code's card prices its messages before the plan
+	// vendor's, the rule's and the account's default (after the rule's own
+	// card for the short code, Route.SenderCards), whatever their type.
+	SenderCards map[string][2]int64 `json:",omitempty"`
+}
+
+// MTSenderCard is the account's MT card for a short code (the message's
+// AccountSender); 0 = none.
+func (a Account) MTSenderCard(sender string) int64 { return a.SenderCards[sender][0] }
+
+// MOSenderCard is the account's MO card for a short code (an incoming
+// message's destination); 0 = none.
+func (a Account) MOSenderCard(sender string) int64 { return a.SenderCards[sender][1] }
+
+// MTSellCardFor is the account's default MT selling card for a message of
+// msgType: its Promotional card for a Promotional one (0 = none — never the
+// Transactional card), else its MT card.
+func (a Account) MTSellCardFor(msgType string) int64 {
+	if msgType == model.MsgPromotional {
+		return a.DefaultMTPromoSellCard
+	}
+	return a.DefaultMTSellCard
+}
+
+// MsgTypeOf is the transaction type a message sent (or received) with this
+// sender is stamped with (model.MsgPromotional or model.MsgTransactional):
+// promotional only when the account stores the sender as such, compared
+// exactly as senders are.
+func (a Account) MsgTypeOf(sender string) string {
+	if a.PromoSenders[sender] {
+		return model.MsgPromotional
+	}
+	return model.MsgTransactional
+}
+
+// Campaigns is the account's Campaigns tab, every default filled: the
+// defaults when the cache holds none (a snapshot of an older engine).
+func (a Account) Campaigns() model.CampaignConfig {
+	if a.Campaign.TPS == 0 {
+		return model.DefaultCampaignConfig()
+	}
+	return a.Campaign
+}
+
+// CampaignApproval is who approves the company's campaigns (ADMIN when the
+// company set none).
+func (a Account) CampaignApproval() string {
+	if a.CompanyCampaignApproval == "" {
+		return "ADMIN"
+	}
+	return a.CompanyCampaignApproval
 }
 
 // Prepaid reports whether this API client settles against a prepaid balance —
@@ -345,6 +430,13 @@ func (a Account) EffectiveBalance() float64 {
 // client or its owning tenant is disabled. Disabling a company suspends every
 // account under it in one action.
 func (a Account) Suspended() bool { return a.Disabled || a.CompanyDisabled }
+
+// Off says nothing of the account may be sent now: suspended (it or its
+// company) or past its expiry (accounts.account_expiry) — what the doors
+// refuse at login. Bulk campaigns judge it themselves (19 Nov 2026).
+func (a Account) Off(now time.Time) bool {
+	return a.Suspended() || (a.AccountExpiry != nil && a.AccountExpiry.Before(now))
+}
 
 // nativeSendPath is the default submit URL every account without a custom path
 // uses. Kept here (not imported from httpserver) to avoid a package cycle —

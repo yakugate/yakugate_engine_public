@@ -26,6 +26,7 @@ import (
 	"github.com/yakugate/yakugate/internal/dal/runtimequeue"
 	"github.com/yakugate/yakugate/internal/deployment"
 	dlrsvc "github.com/yakugate/yakugate/internal/dlr"
+	"github.com/yakugate/yakugate/internal/giveup"
 	"github.com/yakugate/yakugate/internal/handoff"
 	mosvc "github.com/yakugate/yakugate/internal/mo"
 	"github.com/yakugate/yakugate/internal/model"
@@ -37,9 +38,11 @@ import (
 	"github.com/yakugate/yakugate/internal/receiptfacts"
 	"github.com/yakugate/yakugate/internal/receiptpolicy"
 	"github.com/yakugate/yakugate/internal/recordq"
+	"github.com/yakugate/yakugate/internal/throttlectl"
 	"github.com/yakugate/yakugate/internal/vendorgroup"
 	"github.com/yakugate/yakugate/internal/vendorhealth"
 	"github.com/yakugate/yakugate/internal/vendorstatus"
+	"github.com/yakugate/yakugate/internal/wire"
 	"github.com/yakugate/yakugate/lib/smpp/session"
 )
 
@@ -72,6 +75,9 @@ type Process struct {
 	// partBooks are each session's long messages waiting for every part's
 	// answer (parts.go): sessionKey -> *partsBook.
 	partBooks sync.Map
+	// lines are each session's window and record writer, kept across its
+	// binds (line.go): sessionKey -> *sessionLine.
+	lines sync.Map
 	// recs is where this role's records go: the record store itself, or —
 	// with YAKU_RECORDS_VIA=worker — the queue the DB worker writes out
 	// (recordq). recQ is that queue's client, nil when the role writes its own.
@@ -92,6 +98,10 @@ type Process struct {
 	// comes in on a carrier's RX row is matched against what its TX row sent.
 	// Loaded with the vendors.
 	groups *vendorgroup.Groups
+	// retries is every routing rule's retries, read with the vendors: how
+	// many times a message is sent and how long it waits between, by its
+	// rule (giveup.Retries; Saleem 16 Nov 2026: "rule always").
+	retries giveup.Retries
 	// mt is how often each session checks its vendor's queue and how much
 	// one check takes (YAKU_QUEUE_MT_*, internal/queuecheck; issue 7). Zero
 	// in a Process a test builds by hand: see mtCheck.
@@ -122,8 +132,6 @@ type Process struct {
 	state map[sessionKey]*vendorState // per-session live status (bind, window, counters)
 	sup   map[sessionKey]*supHandle   // running session goroutines (cancel + done + fingerprint)
 
-	// rate paces sends per vendor against that deployment's share. In
-	// memory, so the limit is PER PROCESS by ruling — see vendorConn.submitTPS.
 	// rate paces calls to a vendor. It is the shared limiter when the
 	// counters are kept (the main Redis, else the SQL database), so every
 	// vendor process in this deployment draws from one bucket (config/0124);
@@ -137,6 +145,17 @@ type Process struct {
 	// rateShared: rate is the shared limiter (every process of the
 	// deployment draws from one bucket), not this process's own.
 	rateShared bool
+	// owed is the packets sent past a grant (a long message's parts after
+	// its first), paid out of the next budget (sendBudget, oweParts).
+	owed ratelimit.Owed
+	// dealers share each vendor's grant equally between its sessions
+	// (tpscount.go).
+	dealMu  sync.Mutex
+	dealers map[int64]*dealer
+	// throttleCtls lower and raise each vendor's TPS when it throttles us in
+	// reduce mode (throttle.go).
+	throttleMu   sync.Mutex
+	throttleCtls map[int64]*throttlectl.Controller
 
 	current map[int64]vendorConn // latest loaded config per vendor id (command surface + cross-session lookups)
 	// vstatus is the shared vendor_status_codes cache (submit leg here, and
@@ -163,6 +182,23 @@ type Process struct {
 	reloadEvery  time.Duration // how often to re-scan the vendors table
 	reloadNow    chan struct{} // admin-triggered immediate reconcile ("reload now" command)
 	drainTimeout time.Duration // graceful-shutdown window drain budget
+	// waitAnswers is YAKU_SMPP_WAIT_ANSWERS (default off): for a vendor whose
+	// protocol_config.wait_answers names neither yes nor no, a session sends
+	// its next batch only once every submit_sm of the last one is answered
+	// or timed out (answersOut; Saleem, 28 Nov 2026).
+	waitAnswers bool
+	// meters is each session's packets of the last second, for the vendors
+	// that send evenly (even.go): sessionKey -> *packetMeter.
+	meters sync.Map
+
+	// Long messages' refused parts (partresend.go): how long one waits
+	// (YAKU_SMPP_PART_RESEND_SEC), where they are also kept
+	// (YAKU_SMPP_PART_RESEND_STORE; nil = memory only) and this process's
+	// name in what it keeps there.
+	resendWait  time.Duration
+	resendMax   *int // YAKU_SMPP_PART_RESEND_MAX; nil = the default
+	partStore   dal.PartResends
+	partOwnerID string
 
 	// acks makes a refused queue ack again (see ack); built on first use.
 	acks     *ackkeep.Keeper
@@ -222,6 +258,10 @@ func New(cfg config.Config) worker.Worker {
 		reloadEvery:  envSeconds("YAKU_VENDOR_RELOAD_SEC", 30),
 		reloadNow:    make(chan struct{}, 1),
 		drainTimeout: envSeconds("YAKU_SMPP_DRAIN_SEC", 5),
+		waitAnswers:  waitAnswersOn(),
+		resendWait:   partResendWait(),
+		resendMax:    ptr(partResendMax()),
+		partOwnerID:  partOwner(),
 	}
 	if q, err := dal.OpenSQLQueues(cfg); err == nil {
 		p.mysqlQ = q // the queue database itself
@@ -236,7 +276,7 @@ func New(cfg config.Config) worker.Worker {
 	var qredis *redisstore.Store // the receipts' write-behind needs the Redis queue itself
 	if q, on, err := dal.OpenQueues(cfg); err == nil {
 		qs, p.queue = q, q
-		if qredis, _ = q.(*redisstore.Store); qredis != nil {
+		if qredis, _ = dal.InstallQueues(q).(*redisstore.Store); qredis != nil {
 			if err := qredis.Ping(context.Background()); err != nil {
 				p.log.Printf("REDIS UNREACHABLE at %s: %v — vendor claims will fail until it returns", cfg.ForQueueRedis().RedisWhere(), err)
 			}
@@ -263,6 +303,7 @@ func New(cfg config.Config) worker.Worker {
 	if h, err := dal.OpenRecordStore(cfg); err == nil {
 		p.hot = h
 		p.recs, p.recQ = recordq.ForRole(context.Background(), cfg, h, p.log.Printf)
+		wire.Use(p.recs, p.log.Printf) // the wire log (12 Nov 2026)
 		var pusher dlrsvc.ClientPusher
 		if qredis != nil && p.recQ != nil {
 			// With the DB worker, a receipt's database work is a task on the
@@ -383,13 +424,26 @@ func New(cfg config.Config) worker.Worker {
 	// that gets the last part joins it. Grouped under the vendor's company,
 	// so a carrier's TX and RX rows meet. The DAL opens it (the main Redis,
 	// or the queue database's pool).
-	p.moParts = concat.OpenFor(cfg, true, envSeconds("YAKU_CONCAT_ASSEMBLY_TIMEOUT_SEC", 60), p.log.Printf)
+	// How long they wait: YAKU_CONCAT_MO_TIMEOUT_SEC, else the shared
+	// YAKU_CONCAT_ASSEMBLY_TIMEOUT_SEC, else 60 s (concat.TimeoutSetting).
+	moWait, moWaitFrom := concat.TimeoutSetting(true)
+	if moWaitFrom == "" {
+		moWaitFrom = "default"
+	}
+	p.log.Printf("incoming long-message parts wait %s for each other (%s)", moWait, moWaitFrom)
+	p.moParts = concat.OpenFor(cfg, true, moWait, p.log.Printf)
+	p.log.Printf("refused parts of long messages are sent again alone after %s (%s), at most %d time(s) each (%s); then the whole message goes again",
+		p.resendWait, partResendSecName, p.partMax(), partResendMaxName)
+	p.partStore = openPartStore(cfg, p.log.Printf)
 	if p.moParts != nil {
 		concat.SetScope(p.moParts, func(v int64) int64 { return p.groups.Scope(v) })
 	}
 	if cs, err := dal.OpenDataKeys(cfg); err == nil {
 		if c, err := crypto.FromEnv(context.Background(), cs, config.Secrets); err == nil {
 			p.cry = c
+			if c != nil {
+				wire.UseSealer(c)
+			}
 			// Encrypted companies (PO 2026-09-13): their MO is encrypted
 			// before staging, and their receipts keep the text: part
 			// encrypted. Without crypto here both are refused/removed rather

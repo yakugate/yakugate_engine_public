@@ -79,6 +79,20 @@ func (t *Tracker) Fail(id int64, detail string) {
 	s.detail = detail
 }
 
+// FailSince records that the vendor has not been working since `since`, a
+// moment already past: a pull vendor that has not fetched while messages
+// wait for it (23 Nov 2026), whose outage began at its last fetch, not when
+// the role looked. An outage already counted keeps its older start.
+func (t *Tracker) FailSince(id int64, since time.Time, detail string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	s := t.get(id)
+	if s.failingSince.IsZero() || since.Before(s.failingSince) {
+		s.failingSince = since
+	}
+	s.detail = detail
+}
+
 // NotReadyPrefix opens the detail of a vendor that is not READY rather than
 // down: it needs a session and none could be got (its login fails, or has not
 // answered yet). The vendor was never asked to send anything, so nothing says

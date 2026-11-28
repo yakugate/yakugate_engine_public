@@ -3,6 +3,7 @@ package mssql
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"sync"
 
 	"github.com/yakugate/yakugate/internal/dal"
@@ -57,15 +58,37 @@ type HLRShardWriter struct {
 	db *sql.DB
 	// memOpt says, by table, whether a shard is memory-optimized (asked once).
 	memOpt sync.Map
+	// clones makes a shard no number has used yet, from hlr_template.
+	clones *Cloner
 }
 
 // NewHLRShardWriter wraps the HLR store's handle.
-func NewHLRShardWriter(db *sql.DB) *HLRShardWriter { return &HLRShardWriter{db: db} }
+func NewHLRShardWriter(db *sql.DB) *HLRShardWriter {
+	return &HLRShardWriter{db: db, clones: NewCloner(db)}
+}
 
 // PutShard upserts the entry into hlr_<shard>. The table name is derived from
 // a validated (digit) shard, never user input; values are always parameters.
-// A shard that is not there is an error (208), as on MySQL.
+//
+// A shard no number has used yet is made from hlr_template and the write is
+// made again (go-live test on SQL Server only, 13–14 Nov 2026: "MNP was not
+// updated from HLR Lookup response, required pre existing shard table"). It
+// was an error (208): a live lookup's answer for a number of a new range was
+// never kept, so every message to it paid for a new lookup.
 func (w *HLRShardWriter) PutShard(ctx context.Context, shard string, r dal.HLRRow) error {
+	err := w.put(ctx, shard, r)
+	if n, ok := ErrorNumber(err); ok && n == 208 && dal.ShardMayBeMade(shard) { // Invalid object name: no such shard yet (made only for digits)
+		table := "hlr_" + shard
+		if cerr := w.clones.CreateLike(ctx, "hlr_template", table); cerr != nil {
+			return fmt.Errorf("%w (and making %s: %v)", err, table, cerr)
+		}
+		w.memOpt.Delete(table)
+		err = w.put(ctx, shard, r)
+	}
+	return err
+}
+
+func (w *HLRShardWriter) put(ctx context.Context, shard string, r dal.HLRRow) error {
 	table := "hlr_" + shard
 	args := []any{sql.Named("msisdn", Varchar(r.MSISDN)), sql.Named("mcc", r.MCC), sql.Named("mnc", r.MNC), sql.Named("ported", cfgBool(r.Ported)),
 		sql.Named("operator_name", nullTrim(r.OperatorName)), sql.Named("ccc", nullTrim(r.CCC))}
@@ -88,7 +111,8 @@ func (w *HLRShardWriter) PutShard(ctx context.Context, shard string, r dal.HLRRo
 }
 
 // memoryOptimized says the shard is a memory-optimized table. A table that
-// is not there reads as a disk table (its write then fails with 208).
+// is not there reads as a disk table (its write then fails with 208, and
+// PutShard makes it); that answer is not kept.
 func (w *HLRShardWriter) memoryOptimized(ctx context.Context, table string) (bool, error) {
 	if v, ok := w.memOpt.Load(table); ok {
 		return v.(bool), nil
@@ -96,7 +120,7 @@ func (w *HLRShardWriter) memoryOptimized(ctx context.Context, table string) (boo
 	var mem bool
 	err := w.db.QueryRowContext(ctx, stHLRShardKind.SQL, quoteIdent(table)).Scan(&mem)
 	if err == sql.ErrNoRows {
-		return false, nil
+		return false, nil // not there yet: asked again once it is made
 	}
 	if err != nil {
 		return false, err

@@ -129,6 +129,12 @@ type Envelope struct {
 	// cache's old copy of the balance (QA API-004, BILL-005).
 	Charged      float64
 	BalanceAfter *float64
+	// CreditShort says the credit stage let through a message of a prepaid
+	// company with nothing on its balance because bundles cover PART of it
+	// (bundle_first, 19 Nov 2026): the price was not known there. The enqueue
+	// stage refuses it (402) unless the parts the balance would pay have no
+	// price, or the hold at acceptance decides.
+	CreditShort bool
 	// Notes are things a stage noticed and let pass — a check it could not
 	// make, a vendor left out of a comparison. "Will this send?" shows them
 	// on the stage that added them; real traffic logs them (rarely).
@@ -513,7 +519,7 @@ func submitStages(d SubmitDeps, dry *DryRunOptions) []Stage {
 	// Rate-limit sits AFTER encoding (PO 2026-07-26): its unit is
 	// segments/second, and the real segment count only exists once
 	// auto-replace has rewritten the body and encoding has planned it.
-	return []Stage{
+	stages := []Stage{
 		validateStage{},                          //  1 [P1-01] (+ picks the sender: client → account default)
 		ipAllow,                                  //  2 [P1-02]
 		deploymentStage{id: deployment.ID()},     // 2b [P1-02D] is this account served by THIS gateway (config/0122)
@@ -532,7 +538,7 @@ func submitStages(d SubmitDeps, dry *DryRunOptions) []Stage {
 		rateLimit,                    // 10 [P1-03] gateway-global + company-shared + per-country, in segments
 		spamStage{ref: d.Ref},        // 11 [P1-10]
 		senderIDStage{},              // 12 [P1-11]
-		creditStage{fresh: newFreshBalance(d.Reserve)}, // 13 [P1-12] (a refusal looks at the balance as it stands)
+		creditStage{fresh: newFreshBalance(d.Reserve), bundles: bundleCovererOf(d.Reserve), credit: creditGateOf(d.Reserve)}, // 13 [P1-12] (a refusal looks at the balance as it stands, then the bundles)
 		// Quota runs twice (PO 2026-09-21: quotas count the vendor's parts):
 		// a one-part precheck here so a customer at the limit costs no HLR
 		// dip, and the real check after the route, with the vendor's count.
@@ -546,6 +552,18 @@ func submitStages(d SubmitDeps, dry *DryRunOptions) []Stage {
 		dedup,                                  // 18 [P1-16]
 		enqueue,                                // 19 [P1-17]
 	}
+	if dry != nil && dry.Campaign {
+		// A campaign's prepare (19 Nov 2026): these are judged when the
+		// campaign is approved or sent, or not at all — in place, so the
+		// order stays the one order.
+		for i, st := range stages {
+			switch st.Name() {
+			case "ip-allow", "quiet-hours", "credit", "quota-precheck", "destcap", "quota":
+				stages[i] = notChecked{name: st.Name(), why: NotCheckedCampaign}
+			}
+		}
+	}
+	return stages
 }
 
 // Pricer prices one message the way the billing role will: the sell charge
@@ -589,6 +607,25 @@ type EventBooker interface {
 	// never reached the queue.
 	GiveBackEvents(ctx context.Context, companyID int64, evs []billing.Event) error
 }
+
+// BundleCoverer is an optional Reserver capability (both billing
+// reservers): the SMS bundles (18 Nov 2026). CoverBundles takes the parts
+// the bundles that cover a message can pay for (an account charged at
+// acceptance), GiveBundles gives them back (the message never reached its
+// queue), PeekBundles says without taking how many of its parts they cover
+// (0..q.Parts; the credit gate of a prepaid company with nothing on its
+// balance, and of a bundle_only account).
+type BundleCoverer interface {
+	CoverBundles(ctx context.Context, q billing.CoverReq) (uses []billing.BundleUse, payg int)
+	GiveBundles(ctx context.Context, uses []billing.BundleUse)
+	PeekBundles(ctx context.Context, q billing.CoverReq) int
+}
+
+// Both billing reservers are the bundles' door.
+var (
+	_ BundleCoverer = (*billing.SQLReserver)(nil)
+	_ BundleCoverer = (*billing.RedisReserver)(nil)
+)
 
 // BalanceReserver is a LedgerReserver that also says the company's balance
 // right after the hold (nil = not known) — what the send reply shows as

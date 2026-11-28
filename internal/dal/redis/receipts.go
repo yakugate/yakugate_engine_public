@@ -2,6 +2,7 @@ package redis
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -131,6 +132,40 @@ func (s *ReceiptFacts) CountPart(ctx context.Context, key string, n int64, life 
 		_ = s.c.Expire(ctx, key, life).Err() // made just now: it lives as long as the message's facts
 	}
 	return got, nil
+}
+
+// countPartOnce notes a part in KEYS[2] and adds ARGV[1] to KEYS[1] only the
+// first time; a repeat answers the counter as it is. Each key made here is
+// given ARGV[3] ms of life.
+var countPartOnce = redis.NewScript(`
+if redis.call('SADD', KEYS[2], ARGV[2]) == 0 then
+  return {tonumber(redis.call('GET', KEYS[1]) or '0'), 0}
+end
+if redis.call('PTTL', KEYS[2]) < 0 then
+  redis.call('PEXPIRE', KEYS[2], ARGV[3])
+end
+local n = redis.call('INCRBY', KEYS[1], ARGV[1])
+if redis.call('PTTL', KEYS[1]) < 0 then
+  redis.call('PEXPIRE', KEYS[1], ARGV[3])
+end
+return {n, 1}
+`)
+
+// CountPartOnce is one script: SADD the part, then INCRBY only when it was
+// new (NEWC-F3, 23 Nov 2026).
+func (s *ReceiptFacts) CountPartOnce(ctx context.Context, key, seenKey string, part int, n int64, life time.Duration) (int64, bool, error) {
+	ms := life.Milliseconds()
+	if ms <= 0 {
+		ms = 1
+	}
+	got, err := countPartOnce.Run(ctx, s.c, []string{key, seenKey}, n, part, ms).Int64Slice()
+	if err != nil {
+		return 0, false, err
+	}
+	if len(got) != 2 {
+		return 0, false, fmt.Errorf("part counter: answer %v", got)
+	}
+	return got[0], got[1] == 1, nil
 }
 
 // Gone is one EXISTS a key, in one round trip.

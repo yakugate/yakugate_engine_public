@@ -56,6 +56,12 @@ func (p *Process) Step(ctx context.Context) error {
 		p.looked = true
 		p.readDisk(now)
 	}
+	// The restores asked from the portal and the daily backup to the
+	// backup server (18 Nov 2026) come first, a bounded piece each Step.
+	p.dayWork(ctx)
+	if ctx.Err() != nil {
+		return nil
+	}
 	if !p.nextAt.IsZero() && now.Before(p.nextAt) {
 		return nil // not due
 	}
@@ -169,6 +175,18 @@ func (p *Process) Step(ctx context.Context) error {
 	p.log.Printf("backup %s: %d tables, %d rows -> %s; verify %s", stamp, tables, rows, runDir, verify)
 	p.rotate()
 	return nil
+}
+
+// dayWork is one Step's piece of the restore job and of the daily backup
+// to the backup server: one table of a restore (or the next request), then
+// one company-day.
+func (p *Process) dayWork(ctx context.Context) {
+	if p.restore != nil {
+		p.restore.tick(ctx)
+	}
+	if p.push != nil && ctx.Err() == nil {
+		p.push.tick(ctx)
+	}
 }
 
 // The backup's schedule when something stands in its way (2026-10-18).
@@ -363,6 +381,12 @@ func (p *Process) dumpDB(ctx context.Context, t target, runDir string, fileRows 
 	}
 	var nTables, nRows int
 	for _, tbl := range names {
+		// A table a restore brought back from the backup server
+		// (rst_…, restorejob.go) is a copy of a backup, kept for hours: not
+		// backed up again.
+		if t.name == "hot" && dal.RestoredTable.MatchString(tbl) {
+			continue
+		}
 		path := filepath.Join(dir, tbl+".jsonl.gz")
 		r, err := p.dumpTable(ctx, db, tbl, path)
 		// The database went away in the middle (2026-10-18, go-live P8 E3: a

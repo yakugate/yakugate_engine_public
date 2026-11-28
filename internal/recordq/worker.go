@@ -669,7 +669,7 @@ func (w *Worker) apply(ctx context.Context, tasks []Task, repeat bool) (failed m
 		}
 	}
 	for _, round := range rounds {
-		var accepted, terminal, batch, answers, rejects, orphans, matched, lookups, mos, tries, single []int
+		var accepted, terminal, batch, answers, rejects, orphans, matched, lookups, mos, tries, wires, doors, single []int
 		for _, i := range round {
 			t := tasks[i]
 			if held[t.ID] {
@@ -697,6 +697,10 @@ func (w *Worker) apply(ctx context.Context, tasks []Task, repeat bool) (failed m
 				mos = append(mos, i)
 			case KindTry, KindMOOutcome:
 				tries = append(tries, i)
+			case KindWire:
+				wires = append(wires, i)
+			case KindDoorReject:
+				doors = append(doors, i)
 			default:
 				single = append(single, i)
 			}
@@ -724,6 +728,8 @@ func (w *Worker) apply(ctx context.Context, tasks []Task, repeat bool) (failed m
 			// final try rides a later round anyway: one task a message a round).
 			{mos, func(ts []Task) error { return w.writeMOs(ctx, ts, repeat) }},
 			{tries, func(ts []Task) error { return w.writeTries(ctx, ts, repeat) }},
+			{wires, func(ts []Task) error { return w.writeWire(ctx, ts, repeat) }},
+			{doors, func(ts []Task) error { return w.writeDoorRejects(ctx, ts, repeat) }},
 			{matched, func(ts []Task) error { return w.writeMatched(ctx, ts) }},
 		} {
 			if len(g.idx) == 0 {
@@ -1014,6 +1020,48 @@ func (w *Worker) writeTries(ctx context.Context, ts []Task, repeat bool) error {
 	return sink.WriteClientTries(ctx, tries, careful)
 }
 
+// writeWire files wire rows, many in one go (the wire log, 12 Nov 2026).
+func (w *Worker) writeWire(ctx context.Context, ts []Task, repeat bool) error {
+	sink, ok := w.sink.(dal.WireRows)
+	if !ok {
+		return &badTask{"this record store cannot write the wire log"}
+	}
+	rows := make([]dal.WireRow, 0, len(ts))
+	careful := repeat
+	for _, t := range ts {
+		careful = careful || t.Once
+		var r dal.WireRow
+		if err := json.Unmarshal(t.D, &r); err != nil {
+			return &badTask{fmt.Sprintf("task of %s cannot be read: %v", t.ID, err)}
+		}
+		if r.CompanyID == 0 {
+			r.CompanyID = t.Co
+		}
+		rows = append(rows, r)
+	}
+	return sink.WriteWire(ctx, rows, careful)
+}
+
+// writeDoorRejects files the doors' refused calls, many in one go (24 Nov
+// 2026).
+func (w *Worker) writeDoorRejects(ctx context.Context, ts []Task, repeat bool) error {
+	sink, ok := w.sink.(dal.DoorRejectRows)
+	if !ok {
+		return &badTask{"this record store cannot write the doors' refused calls"}
+	}
+	rows := make([]dal.DoorReject, 0, len(ts))
+	careful := repeat
+	for _, t := range ts {
+		careful = careful || t.Once
+		var r dal.DoorReject
+		if err := json.Unmarshal(t.D, &r); err != nil {
+			return &badTask{fmt.Sprintf("task of %s cannot be read: %v", t.ID, err)}
+		}
+		rows = append(rows, r)
+	}
+	return sink.WriteDoorRejects(ctx, rows, careful)
+}
+
 // outcomeTry is an MO's outcome as an older build queued it, as a final try:
 // its try id the MO's own (written once however often it is read).
 func outcomeTry(m model.Message) dal.ClientTry {
@@ -1176,6 +1224,10 @@ func kindName(k string) string {
 		return "incoming_messages"
 	case KindTry:
 		return "client_tries"
+	case KindWire:
+		return "wire_log"
+	case KindDoorReject:
+		return "door_refusals"
 	case KindRawDLR:
 		return "receipt_rows"
 	case KindReceipt:

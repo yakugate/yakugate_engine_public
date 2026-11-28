@@ -44,15 +44,15 @@ func (v *monView) gatewayLabel() string {
 }
 
 // hotDB opens the hot store once, for the monitoring history (read through
-// the MySQL DAL's history statements).
+// the DAL of its database, MySQL or SQL Server).
 func (p *Process) hotDB() (dal.MonitorStatements, error) {
 	if p.hot != nil {
 		return p.hot, nil
 	}
-	if p.cfg.HotBackend != config.BackendMySQL || p.cfg.HotDSN == "" {
-		return nil, fmt.Errorf("this needs the monitoring history, kept in a MySQL hot store; this gateway has none set")
+	if (p.cfg.HotBackend != config.BackendMySQL && p.cfg.HotBackend != config.BackendMSSQL) || p.cfg.HotDSN == "" {
+		return nil, fmt.Errorf("this needs the monitoring history, kept in the record database (MySQL or SQL Server); this gateway has none set")
 	}
-	h, err := dal.OpenMonitorReader(config.BackendMySQL, p.cfg.HotDSN)
+	h, err := dal.OpenMonitorReader(p.cfg.HotBackend, p.cfg.HotDSN)
 	if err != nil {
 		return nil, err
 	}

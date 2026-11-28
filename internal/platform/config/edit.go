@@ -322,14 +322,19 @@ func namesMentioned(lines []string) map[string]bool {
 
 // ── values ───────────────────────────────────────────────────────────────────
 
+// sqldatabase is the word (13 Nov 2026): MySQL or SQL Server, read from the
+// store's DSN. mysql and mssql are the old words, still taken so a file
+// written before can be edited without changing them.
 var backends = map[string][]string{
-	"YAKU_QUEUE_BACKEND":  {"mysql", "redis", "mssql"},
-	"YAKU_CONFIG_BACKEND": {"mysql", "mssql", "mongo"},
-	"YAKU_HOT_BACKEND":    {"mysql", "mssql", "mongo"},
-	"YAKU_COLD_BACKEND":   {"mysql", "mssql"},
+	"YAKU_QUEUE_BACKEND":  {"sqldatabase", "redis", "mysql", "mssql"},
+	"YAKU_CONFIG_BACKEND": {"sqldatabase", "mongo", "mysql", "mssql"},
+	"YAKU_HOT_BACKEND":    {"sqldatabase", "mongo", "mysql", "mssql"},
+	"YAKU_COLD_BACKEND":   {"sqldatabase", "mysql", "mssql"},
 	// The HLR store (D-124): its own database, of the install's one SQL
-	// type. Empty is allowed too: mysql, as the loader reads it.
-	"YAKU_HLR_BACKEND": {"mysql", "mssql"},
+	// type. Empty is allowed too: sqldatabase, as the loader reads it.
+	"YAKU_HLR_BACKEND": {"sqldatabase", "mysql", "mssql"},
+	// The campaign store (bulk campaigns, 19 Nov 2026): the same.
+	"YAKU_CAMPAIGN_BACKEND": {"sqldatabase", "mysql", "mssql"},
 }
 
 // sqlDSNs are the store DSNs a SQL Server DSN may stand in: one in the
@@ -337,6 +342,7 @@ var backends = map[string][]string{
 var sqlDSNs = map[string]bool{
 	"YAKU_CONFIG_DSN": true, "YAKU_HOT_DSN": true, "YAKU_QUEUE_DSN": true, "YAKU_HLR_DSN": true, "YAKU_COLD_DSN": true,
 	"YAKU_CONFIG_READ_DSN": true, "YAKU_HOT_READ_DSN": true, "YAKU_QUEUE_READ_DSN": true, "YAKU_HLR_READ_DSN": true, "YAKU_COLD_READ_DSN": true,
+	"YAKU_CAMPAIGN_DSN": true, "YAKU_CAMPAIGN_READ_DSN": true,
 }
 
 // offAddrs are the listen addresses that may be "off": the port is not opened

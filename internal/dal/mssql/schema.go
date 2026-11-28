@@ -284,6 +284,15 @@ func (s *schema) Seed(ctx context.Context, marker, seedSQL string) (bool, error)
 	return true, nil
 }
 
+// Mark writes version into schema_migrations when it is not there
+// (dal.Schema).
+func (s *schema) Mark(ctx context.Context, version string) error {
+	if _, err := s.db.ExecContext(ctx, stSchemaMark.SQL, version); err != nil {
+		return fmt.Errorf("bootstrap: record %s: %w", version, err)
+	}
+	return nil
+}
+
 // createLikeLines reads a batch made only of comment lines, at least one of
 // them "-- yaku:create-like T N": each such line's template and new table.
 func createLikeLines(batch string) ([][2]string, bool) {

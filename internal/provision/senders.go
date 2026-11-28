@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -131,6 +132,12 @@ func (s Store) ApprovedSenders(ctx context.Context, id int64) ([]string, error) 
 // setAllowedSenders replaces an account's allowed senders, after the
 // default-sender rule, and audits it as the Admin API does (accounts.update).
 func (s Store) setAllowedSenders(ctx context.Context, cur AccountDetail, value string) error {
+	// Each new sender comes with its transaction type (config/0183):
+	// "ACME:promotional, 8585:transactional".
+	value, given, err := splitTypedSenders(value)
+	if err != nil {
+		return err
+	}
 	list, err := ParseSenderList(value)
 	if err != nil {
 		return err
@@ -138,8 +145,50 @@ func (s Store) setAllowedSenders(ctx context.Context, cur AccountDetail, value s
 	if err := s.assertDefaultKept(ctx, cur.ID, cur.DefaultSender, list); err != nil {
 		return err
 	}
+	// A sender taken from the account loses its master number (config/0181)
+	// in the same transaction: a number kept for a sender that is no longer
+	// the account's would match nothing.
+	drop, err := s.mastersToDrop(ctx, cur, list)
+	if err != nil {
+		return err
+	}
+	// A new sender needs its type; a sender taken away loses it.
+	putTypes, dropTypes, err := s.typesForList(ctx, cur, list, given)
+	if err != nil {
+		return err
+	}
+	// ... and its cards, on the account and on its rules (config/0194).
+	dropCards, err := s.cardsToDrop(ctx, cur, list)
+	if err != nil {
+		return err
+	}
 	b, _ := json.Marshal(list)
-	if err := s.DB.SetAccountAllowedSenders(ctx, cur.ID, string(b)); err != nil {
+	err = dal.WithTx(ctx, s.DB, func(tx dal.ConfigTx) error {
+		if err := tx.SetAccountAllowedSenders(ctx, cur.ID, string(b)); err != nil {
+			return err
+		}
+		if _, err := tx.DeleteSenderMasters(ctx, cur.ID, drop); err != nil {
+			return err
+		}
+		if _, err := tx.DeleteSenderTypes(ctx, cur.ID, dropTypes); err != nil {
+			return err
+		}
+		if len(dropCards) > 0 {
+			if _, err := tx.DeleteSenderCards(ctx, cur.ID, dropCards); err != nil {
+				return err
+			}
+			if _, err := tx.DeleteAccountRouteSenderCards(ctx, cur.ID, dropCards); err != nil {
+				return err
+			}
+		}
+		for _, v := range sortedKeys(putTypes) {
+			if err := tx.PutSenderType(ctx, cur.ID, v, putTypes[v], "console"); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
 		return fmt.Errorf("update account %d: %w", cur.ID, err)
 	}
 	before := cur.AllowedSenders
@@ -155,11 +204,7 @@ func (s Store) setAllowedSenders(ctx context.Context, cur AccountDetail, value s
 		AccountID: cur.ID, CompanyID: cur.CompanyID, CompanyName: company,
 		Label:   cur.Username,
 		Summary: "Updated account " + cur.Username + " from the console",
-		Detail: map[string]any{
-			"fields": []string{"allowed_sender_ids"},
-			"before": map[string]any{"allowed_sender_ids": before},
-			"after":  map[string]any{"allowed_sender_ids": list},
-		},
+		Detail:  withSenderCards(withSenderTypes(senderListDetail(before, list, drop), putTypes, dropTypes), dropCards),
 	})
 }
 
@@ -194,4 +239,48 @@ func (s Store) assertDefaultKept(ctx context.Context, id int64, def string, list
 		return refusef(`%q is this account's default sender — choose another default, or clear it, before removing it from the allowed senders. An empty list allows every sender, but does not name the default: give "*" to allow every sender and keep it`, def)
 	}
 	return refusef("%q is this account's default sender — choose another default, or clear it, before removing it from the allowed senders", def)
+}
+
+// withSenderTypes adds to an allowed-list change's audit detail the
+// transaction types it set and the senders whose types went with them.
+func withSenderTypes(d map[string]any, put map[string]string, dropped []string) map[string]any {
+	if len(put) > 0 {
+		d["sender_types_set"] = put
+	}
+	if len(dropped) > 0 {
+		d["sender_types_removed"] = dropped
+	}
+	return d
+}
+
+// withSenderCards adds to an allowed-list change's audit detail the short
+// codes whose cards (on the account and its rules) went with them.
+func withSenderCards(d map[string]any, dropped []string) map[string]any {
+	if len(dropped) > 0 {
+		d["sender_cards_removed"] = dropped
+	}
+	return d
+}
+
+func sortedKeys(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// senderListDetail is the audit detail of an allowed-list change, naming the
+// senders whose master numbers went with them.
+func senderListDetail(before, after, dropped []string) map[string]any {
+	d := map[string]any{
+		"fields": []string{"allowed_sender_ids"},
+		"before": map[string]any{"allowed_sender_ids": before},
+		"after":  map[string]any{"allowed_sender_ids": after},
+	}
+	if len(dropped) > 0 {
+		d["sender_masters_removed"] = dropped
+	}
+	return d
 }

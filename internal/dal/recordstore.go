@@ -142,6 +142,9 @@ type ReceiptRow struct {
 	// is the fee's conversion into the company's currency.
 	SellRateID, BuyRateID int64
 	FX                    float64
+	// What SMS bundles paid for the message the receipt delivered
+	// (hot/0087): on the closing row only.
+	BundleID, BundleUnits, BundleLeft int64
 	// Charge is what an older build put here. Read by nothing now.
 	Charge string
 	// Ref is the caller's own mark for the row; it comes back untouched on a
@@ -216,6 +219,15 @@ type LookupRow struct {
 	// Call is the call the lookup made to its HLR provider (6 Nov 2026,
 	// hot/0080); nil = none kept. An older worker ignores it.
 	Call *model.LookupCall `json:"call,omitempty"`
+	// A lookup charged on its own, before its message is sent (a bulk
+	// campaign's prepare, 19 Nov 2026): Quote is its price (a billing.Quote
+	// whose HLR is set; "" = not charged), Sender and MsgType the campaign's
+	// and BulkID the campaign. The log row keeps the rate; summary_lookup
+	// counts it under them, charged. An older worker ignores them.
+	Quote   string `json:"q,omitempty"`
+	Sender  string `json:"sd,omitempty"`
+	MsgType string `json:"ty,omitempty"`
+	BulkID  int64  `json:"bk,omitempty"`
 }
 
 // LookupCallCols are the columns of an HLR provider's call on a lookup's
@@ -381,6 +393,15 @@ type AwaitingReceipts interface {
 	SweepOpenMessages(ctx context.Context, limit int) (int64, error)
 }
 
+// ToldOnce is what a message's client was told in the vendor's place, kept
+// once (dlr.Teller): the first claim of a message wins and only it tells the
+// client (hot/0091 told_once, MIG-F7, Saleem 24 Nov 2026). Used on an install
+// without Redis, where nothing else keeps it; both SQL record stores have it.
+type ToldOnce interface {
+	SetTold(ctx context.Context, ref model.RecordRef, st model.Status, errCode, by string) (bool, error)
+	ToldStatus(ctx context.Context, ref model.RecordRef) (string, error)
+}
+
 // Orphans is the incoming messages no route owns and the receipts that
 // matched no message, and their later matches.
 type Orphans interface {
@@ -411,6 +432,33 @@ type MORecords interface {
 	ClientTries
 }
 
+// ReceiptMessage is what a receipt's webhook may tell of its message beside
+// the receipt itself (Saleem, 24 Nov 2026: "add vendor cid into dlr request
+// mapping and also add operator … also add account username/account id …
+// also other necessary message information"): read from the message's
+// record when its receipt is pushed, so nothing more rides the receipt
+// queues. The text is never among them.
+type ReceiptMessage struct {
+	// Reference is the client's own id for the message (ClientRefsFor's).
+	Reference string
+	AccountID int64
+	// MCC and MNC are the network the gateway sent to, as it knew it at
+	// acceptance (HLR, the client's operator, or none).
+	MCC, MNC string
+	// HLRSource says where the network came from ("" = not known);
+	// Ported counts only when it is set.
+	HLRSource string
+	Ported    bool
+	Segments  int
+	Encoding  string // gsm7, ucs2, latin1
+	MsgType   string // T (transactional) or P (promotional); "" on a day before hot/0086
+	Priority  int
+	Channel   string // how the client sent it: http or smpp
+	// VendorID is the vendor that took the message (its latest accepted
+	// sub_ row), else the last one tried; 0 = never sent.
+	VendorID int64
+}
+
 // RecordStatus is a message's status as GET /messages/{id} and the client
 // receipts read it.
 type RecordStatus interface {
@@ -420,6 +468,11 @@ type RecordStatus interface {
 	StatusByIDFresh(ctx context.Context, ref model.RecordRef) (MsgStatus, bool, error)
 	StatusByReference(ctx context.Context, accountID, companyID int64, ref string) (MsgStatus, bool, error)
 	ClientRefsFor(ctx context.Context, refs []model.RecordRef) (map[string]string, error)
+	// ReceiptMessagesFor is what a receipt's webhook may tell of each
+	// message (ReceiptMessage), by our message id, for one claimed batch: its
+	// mt_ row, and the vendor of its sub_ rows. A message with no record is
+	// missing from the map; a day with no sub_ table leaves VendorID 0.
+	ReceiptMessagesFor(ctx context.Context, refs []model.RecordRef) (map[string]ReceiptMessage, error)
 	// ReadsApart says the store's reads go to a read instance of its own.
 	ReadsApart() bool
 }

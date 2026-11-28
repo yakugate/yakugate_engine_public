@@ -85,11 +85,15 @@ func (p *Process) writeLooseAnswers(ctx context.Context, cid string, as []model.
 // submission charge is booked, and the message goes back on its queue. It
 // answers the messages that have no tries left: they fail.
 func (p *Process) retryRefused(ctx context.Context, v vendorAdapter, ms []model.Message, sendErr error, sent sendFacts) []model.Message {
-	max := p.maxAttempts(v.cid)
+	if isRuledRefusal(sendErr) {
+		// The vendor's Status Codes say this code fails at once (Saleem,
+		// 14 Nov 2026: "Permanent = fail at once"): no tries.
+		return ms
+	}
 	var fail []model.Message
 	var loose []model.SubmitAnswer
 	for _, m := range ms {
-		if !giveup.HasTriesLeft(m, max) {
+		if !giveup.HasTriesLeft(m, &p.retries) {
 			fail = append(fail, m)
 			continue
 		}

@@ -5,11 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/yakugate/yakugate/internal/brand"
 	"os"
 	"strconv"
 	"unicode/utf8"
 
-	"github.com/yakugate/yakugate/internal/platform/config"
 	"github.com/yakugate/yakugate/internal/provision"
 )
 
@@ -47,9 +47,10 @@ func (p *Process) Run(ctx context.Context) error {
 		}
 		// A console that cannot reach its databases opens on the setup
 		// screen instead of exiting (Saleem 2026-10-02): settings are what
-		// the console is for. Only a non-MySQL config store is beyond it.
+		// the console is for. Only a config store that is not SQL (Mongo) is
+		// beyond it.
 		if err != nil {
-			if p.cfg.ConfigBackend != config.BackendMySQL {
+			if !sqlConfig(p.cfg) {
 				return err
 			}
 			if !p.setupStores(ctx, sc, err) {
@@ -137,7 +138,11 @@ func (p *Process) Run(ctx context.Context) error {
 // of the banner; piped output (scripts, tests, a log) gets the plain text,
 // and NO_COLOR (no-color.org) turns the colour off. (PO request 2026-09-21.)
 func (p *Process) salesLine() string {
-	const lead, addr = "Prefer a web portal to this console? Contact ", "sales@yakugate.com"
+	const lead = "Prefer a web portal to this console? Contact "
+	addr := brand.Contact() // YAKU_PRODUCT_CONTACT; none = no line
+	if addr == "" {
+		return ""
+	}
 	if p.tty == nil || os.Getenv("NO_COLOR") != "" {
 		return "  " + lead + addr
 	}
@@ -153,8 +158,12 @@ func (p *Process) creditLine() string {
 		star  = "✦"
 		heart = "❤"
 	)
+	team := brand.Credit() // YAKU_PRODUCT_CREDIT; none = no line
+	if team == "" {
+		return ""
+	}
 	if p.tty == nil || os.Getenv("NO_COLOR") != "" {
-		return "  " + rule + " " + star + "  Developed with " + heart + " by Team YakuGate  " + star + " " + rule
+		return "  " + rule + " " + star + "  Developed with " + heart + " by " + team + "  " + star + " " + rule
 	}
 	const (
 		dim     = "\x1b[2m"
@@ -165,7 +174,7 @@ func (p *Process) creditLine() string {
 	)
 	return "  " + dim + rule + escReset + " " + yellow + star + escReset +
 		"  " + italic + "Developed with " + escReset + redBold + heart + escReset +
-		italic + " by " + escReset + magBold + "Team YakuGate" + escReset +
+		italic + " by " + escReset + magBold + team + escReset +
 		"  " + yellow + star + escReset + " " + dim + rule + escReset
 }
 

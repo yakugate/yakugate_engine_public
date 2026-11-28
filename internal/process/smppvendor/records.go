@@ -37,6 +37,13 @@ type outcome struct {
 	// part's answer after its message was decided): written as rows of
 	// their own. An outcome carrying loose answers carries no message.
 	loose []model.SubmitAnswer
+	// factsLater: the message's receipt facts were not filed at its answer,
+	// because its client is owed a submit notice; the batch writer files
+	// them right after the notice is queued (noticesFirst, LOAD-F5b).
+	factsLater bool
+	// noticed: its notice (and its facts) are done; a batch written again
+	// after a failed write does not queue them twice.
+	noticed bool
 }
 
 // batchWriter drains outcomes and persists them in batches: one multi-row
@@ -102,6 +109,10 @@ func (p *Process) batchWriter(ctx context.Context, v vendorConn, outc <-chan out
 		} else {
 			flushSize = 500
 		}
+		// The submit notices first, then the facts filed late, before the
+		// records: a final can only be matched once its notice is queued,
+		// and a record store in trouble does not hold either back (LOAD-F5b).
+		p.noticesFirst(opCtx, v, buf)
 		recs := make([]dal.TerminalRecord, len(buf))
 		ids := make([]string, len(buf))
 		for i, o := range buf {
@@ -144,18 +155,9 @@ func (p *Process) batchWriter(ctx context.Context, v vendorConn, outc <-chan out
 		// the client an intermediate ACCEPTD notification. Per message ULID —
 		// so an SMPP-ingress multipart group yields one per part.
 		if p.svc != nil {
+			// The notices went first (noticesFirst); then what the client
+			// is told of an outcome.
 			for _, o := range buf {
-				// registered_delivery bit 4 (PO 2026-09-03): the client asked
-				// for this notice separately from the final outcome; default
-				// off per spec, unlike HTTP ingress which has no such bit.
-				// Or the account's progress receipt (ACCEPTD / ENROUTE) in its
-				// place, when its receipt policy has one (2026-09-29).
-				if o.msg.Status == model.StatusSent {
-					if st, d, ok := dlrsvc.SubmitNotice(p.levels(o.msg.AccountID), p.policies.For(o.msg.AccountID),
-						o.msg.WantsIntermediateReceipt(), v.ownIntermediateDLR); ok {
-						p.svc.PushNotice(opCtx, o.msg, st, d)
-					}
-				}
 				// A submit the vendor refused outright is a terminal outcome the
 				// client asked to hear about, the same as an UNDELIV receipt or
 				// the retry role's give-up. Until 2026-09-17 it was the one
@@ -204,6 +206,93 @@ func (p *Process) batchWriter(ctx context.Context, v vendorConn, outc <-chan out
 			flush()
 		}
 	}
+}
+
+// pushNotices queues the submit notices of one written batch in a few round
+// trips for all of them (dlr.Service.PushMany), as the HTTP and pull vendor
+// roles do, and then books the gateway's own ACCEPTDs (all_levels).
+//
+// registered_delivery bit 4 (PO 2026-09-03): the client asked for this notice
+// separately from the final outcome; default off per spec, unlike HTTP
+// ingress which has no such bit. Or the account's progress receipt (ACCEPTD /
+// ENROUTE) in its place, when its receipt policy has one (2026-09-29).
+//
+// They were pushed one message at a time, two Redis round trips each. After
+// a short stall of the queue Redis (an AOF rewrite starting) a batch of a few
+// hundred took most of a second to push, and the vendor's final receipt of a
+// message near its end, read meanwhile, reached the client's queue first:
+// smpp-server then rightly dropped the late ACCEPTD (LOAD-F5, release run of
+// 23-24 Nov 2026).
+func (p *Process) pushNotices(ctx context.Context, v vendorConn, buf []outcome) {
+	var pushes []dlrsvc.Push
+	var own []model.Message // the gateway's own ACCEPTD, booked as PushSubmitDLR did
+	for _, o := range buf {
+		if o.msg.Status != model.StatusSent || dlrsvc.CampaignSilent(o.msg) {
+			continue
+		}
+		st, d, ok := dlrsvc.SubmitNotice(p.levels(o.msg.AccountID), p.policies.For(o.msg.AccountID),
+			o.msg.WantsIntermediateReceipt(), v.ownIntermediateDLR)
+		if !ok {
+			continue
+		}
+		pushes = append(pushes, dlrsvc.Push{AccountID: o.msg.AccountID, Receipt: dlrsvc.NoticeReceipt(o.msg, st, d)})
+		if st == dlrsvc.StatAccptd && d == 0 {
+			own = append(own, o.msg)
+		}
+	}
+	if len(pushes) == 0 || p.svc.Pusher() == nil {
+		return
+	}
+	p.svc.PushMany(ctx, pushes)
+	for _, m := range own {
+		p.svc.BookNotice(ctx, m)
+	}
+}
+
+// noticesFirst queues the submit notices of the outcomes of a batch not yet
+// noticed (pushNotices), then files the receipt facts the answers left for
+// later (factsLater), and marks them done. Before the records are written:
+// the facts are what lets the vendor's final be matched, so with them filed
+// only after the notice is in the client's queue, the final is always behind
+// it (LOAD-F5b, 24 Nov 2026: with FIXL's round-1 fix an ACCEPTD queued more
+// than one claim pass after its final was handed out was still dropped by
+// smpp-server, 2 in 178,675 at 1,000 msg/s with Redis paused 600 ms every
+// 10 s). A notice is told before its record exists: the vendor has taken the
+// message, which is all ACCEPTD says.
+func (p *Process) noticesFirst(ctx context.Context, v vendorConn, buf []outcome) {
+	var fresh []outcome
+	for i := range buf {
+		if !buf[i].noticed {
+			fresh = append(fresh, buf[i])
+		}
+	}
+	if len(fresh) == 0 {
+		return
+	}
+	if p.svc != nil {
+		p.pushNotices(ctx, v, fresh)
+	}
+	for i := range buf {
+		o := &buf[i]
+		if o.noticed {
+			continue
+		}
+		o.noticed = true
+		if o.factsLater && p.svc != nil {
+			p.noteSent(ctx, v.id, o.vendorMsgID, o.msg)
+		}
+	}
+}
+
+// noticeOwed says a message just taken will have a submit notice queued for
+// its client by the batch writer (pushNotices' own test).
+func (p *Process) noticeOwed(v vendorConn, m model.Message) bool {
+	if p.svc == nil || p.svc.Pusher() == nil || m.Status != model.StatusSent || dlrsvc.CampaignSilent(m) {
+		return false
+	}
+	_, _, ok := dlrsvc.SubmitNotice(p.levels(m.AccountID), p.policies.For(m.AccountID),
+		m.WantsIntermediateReceipt(), v.ownIntermediateDLR)
+	return ok
 }
 
 // recordRetryFor is how long a batch of sent messages is kept and written

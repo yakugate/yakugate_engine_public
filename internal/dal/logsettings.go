@@ -10,7 +10,7 @@ import (
 
 // The log settings and flow captures every role keeps (internal/logcfg,
 // plan of 29 Oct 2026): the per-account, per-vendor and system log_config
-// columns, each account's company master number, the captures running and
+// columns, the master number of each sender of each account, the captures running and
 // due to be purged, and the capture records carried to the portal
 // (log_capture_records). How a setting is read and applied stays in logcfg.
 
@@ -47,14 +47,19 @@ type CaptureRecord struct {
 
 // LogSettings is what logcfg reads and writes.
 type LogSettings interface {
+	// WireSwitches is the accounts and the vendors that keep their wire log
+	// (config/0176-0177, 12 Nov 2026), by id. A store without the columns
+	// answers an error; the reader keeps what it had (none at first).
+	WireSwitches(ctx context.Context) (accounts, vendors []int64, err error)
 	// AccountLogConfigs and VendorLogConfigs read every account's
 	// (username) and vendor's (cid) log_config. A row that would not scan,
 	// or a read cut short, ends the read with that error.
 	AccountLogConfigs(ctx context.Context) ([]NamedLogConfig, error)
 	VendorLogConfigs(ctx context.Context) ([]NamedLogConfig, error)
-	// AccountMasters is username -> the master number of the account's
-	// company, only for companies that have one.
-	AccountMasters(ctx context.Context) (map[string]string, error)
+	// SenderMasters is username -> sender -> master number
+	// (sender_master_numbers, config/0181), only for senders that have one.
+	// A store without the table answers its error.
+	SenderMasters(ctx context.Context) (map[string]map[string]string, error)
 	// SystemLogConfig is the system row's log_config. ErrNoRows: no row.
 	SystemLogConfig(ctx context.Context) (NullString, error)
 

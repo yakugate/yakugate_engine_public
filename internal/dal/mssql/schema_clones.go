@@ -31,6 +31,11 @@ var (
 		WHERE o.name LIKE @p1 ESCAPE '\' AND o.name <> @p2
 		  AND NOT EXISTS (SELECT 1 FROM sys.indexes i WHERE i.object_id = o.object_id AND i.name = @p3)
 		ORDER BY o.name`, false)
+	// Every check of a family's clones, in one scan (widenCloneChecks).
+	stCloneTableChecks = SchemaStmts.Add("schema.clone_table_checks", `SELECT o.name, k.name, k.definition
+		FROM sys.tables o
+		JOIN sys.check_constraints k ON k.parent_object_id = o.object_id
+		WHERE o.name LIKE @p1 ESCAPE '\' AND o.name <> @p2`, false)
 	stColumnDefault = SchemaStmts.Add("schema.column_default", `SELECT dc.name FROM sys.default_constraints dc
 		JOIN sys.columns c ON c.object_id = dc.parent_object_id AND c.column_id = dc.parent_column_id
 		WHERE dc.parent_object_id = OBJECT_ID(@p1) AND c.name = @p2`, false)
@@ -59,6 +64,8 @@ var cloneFamilies = map[string][]struct {
 		{template: "tpl_day_orphans", pattern: `orphans\_%`, match: recordKind("orphans")},
 		{template: "tpl_day_mo_sub", pattern: `mo\_sub\_%`, match: recordKind("mo_sub")},
 		{template: "tpl_day_dlr_sub", pattern: `dlr\_sub\_%`, match: recordKind("dlr_sub")},
+		{template: "tpl_day_wire", pattern: `wire\_%`, match: recordKind("wire")},
+		{template: "tpl_day_door_rejects", pattern: `door\_rejects\_%`, match: recordKind("door_rejects")},
 	},
 }
 
@@ -117,6 +124,11 @@ func syncClones(ctx context.Context, db *sql.DB, store string, log dal.Printer) 
 		}
 		if err := widenClones(ctx, db, f, log); err != nil {
 			return err
+		}
+		if checkFamilies[fam.template] {
+			if err := widenCloneChecks(ctx, db, fam.template, fam.pattern, f, log); err != nil {
+				return err
+			}
 		}
 		if err := dropCloneColumns(ctx, db, fam.template, f, log); err != nil {
 			return err
@@ -251,6 +263,100 @@ func widenClones(ctx context.Context, db *sql.DB, f *cloneFamily, log dal.Printe
 		}
 	}
 	return nil
+}
+
+// checkFamilies are the templates whose clones' checks are kept in step
+// (widenCloneChecks): the vendor queues, whose transport check gained 'pull'
+// (queue/0055). Not the day tables: hundreds of them, checks never widened.
+var checkFamilies = map[string]bool{"queue_template": true}
+
+// widenCloneChecks gives a clone its template's check where the template's
+// allows every value the clone's does and more: a vendor queue made before
+// queue/0055 kept CHECK (transport IN ('smpp','http','soap','blackhole')),
+// so a vendor changed to a pull vendor could not queue (REGB-F5, 23 Nov
+// 2026). The clone's check is dropped and made again from the template's,
+// in one transaction; any other difference is left alone.
+func widenCloneChecks(ctx context.Context, db *sql.DB, template, pattern string, f *cloneFamily, log dal.Printer) error {
+	if f == nil || len(f.tables) == 0 || len(f.template.checks) == 0 {
+		return nil
+	}
+	rows, err := db.QueryContext(ctx, stCloneTableChecks.SQL, pattern, template)
+	if err != nil {
+		return fmt.Errorf("bootstrap: read checks of %s's clones: %w", template, err)
+	}
+	have := map[string]string{} // clone + "\x00" + check name -> definition
+	for rows.Next() {
+		var t, name, def string
+		if err := rows.Scan(&t, &name, &def); err != nil {
+			rows.Close()
+			return err
+		}
+		have[t+"\x00"+name] = def
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, table := range f.tables {
+		for _, ck := range f.template.checks {
+			name := renameConstraint(ck[0], template, table)
+			got, ok := have[table+"\x00"+name]
+			if !ok || got == ck[1] || !checkWidens(got, ck[1]) {
+				continue
+			}
+			q := "BEGIN TRAN; ALTER TABLE " + schemaQuote(table) + " DROP CONSTRAINT " + schemaQuote(name) +
+				"; ALTER TABLE " + schemaQuote(table) + " ADD CONSTRAINT " + schemaQuote(name) + " CHECK " + ck[1] + "; COMMIT;"
+			if _, err := db.ExecContext(ctx, "SET XACT_ABORT ON; "+q); err != nil {
+				return fmt.Errorf("bootstrap: widen check %s.%s: %w", table, name, err)
+			}
+			log.Printf("schema sync: widened check %s.%s to the template's", table, name)
+		}
+	}
+	return nil
+}
+
+// checkLiteral is one quoted value in a check's definition (N'…' or '…').
+var checkLiteral = regexp.MustCompile(`N?'((?:[^']|'')*)'`)
+
+// checkColumn is a column a check's definition names.
+var checkColumn = regexp.MustCompile(`\[[^\]]+\]`)
+
+// checkWidens says the template's check `want` names the same columns as a
+// clone's `have` and allows every value `have` does and at least one more
+// (SQL Server keeps an IN list as a chain of ORs, in its own order).
+func checkWidens(have, want string) bool {
+	cols := func(d string) string {
+		set := map[string]bool{}
+		for _, c := range checkColumn.FindAllString(strings.ToLower(d), -1) {
+			set[c] = true
+		}
+		m := make([]string, 0, len(set))
+		for c := range set {
+			m = append(m, c)
+		}
+		sort.Strings(m)
+		return strings.Join(m, ",")
+	}
+	if cols(have) == "" || cols(have) != cols(want) {
+		return false
+	}
+	vals := func(d string) map[string]bool {
+		out := map[string]bool{}
+		for _, m := range checkLiteral.FindAllStringSubmatch(d, -1) {
+			out[m[1]] = true
+		}
+		return out
+	}
+	h, w := vals(have), vals(want)
+	if len(h) == 0 || len(w) <= len(h) {
+		return false
+	}
+	for v := range h {
+		if !w[v] {
+			return false
+		}
+	}
+	return true
 }
 
 // chars is a text column's length in characters (-1 = MAX).
